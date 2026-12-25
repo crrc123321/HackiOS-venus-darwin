@@ -2573,6 +2573,18 @@ bool gmemClearWords(const FormatInfo& f, const double rgba[4], uint32_t out[4]) 
     for (int c = 0; c < 4; c++) {
         if (!finite(rgba[c])) return false;
     }
+    if (f.fmt6 == FMT6_8_UNORM && f.bytesPerPixel == 1 && f.element == kElemFloat) {
+        const double v = f.srgb ? linearToSrgb(float(rgba[0])) : rgba[0];
+        out[0] = unorm8Of(float(v));
+        return true;
+    }
+    if (f.fmt6 == FMT6_8_8_UNORM && f.bytesPerPixel == 2 && f.element == kElemFloat) {
+        for (int c = 0; c < 2; c++) {
+            const double v = f.srgb ? linearToSrgb(float(rgba[c])) : rgba[c];
+            out[0] |= unorm8Of(float(v)) << (8 * c);
+        }
+        return true;
+    }
     if (f.fmt6 == FMT6_8_8_8_8_UNORM && f.bytesPerPixel == 4 && f.element == kElemFloat) {
         for (int c = 0; c < 4; c++) {
             const double v = f.srgb && c < 3 ? linearToSrgb(float(rgba[c])) : rgba[c];
@@ -2580,9 +2592,32 @@ bool gmemClearWords(const FormatInfo& f, const double rgba[4], uint32_t out[4]) 
         }
         return true;
     }
+    if (f.fmt6 == FMT6_16_FLOAT && f.bytesPerPixel == 2) {
+        out[0] = halfOf(float(rgba[0]));
+        return true;
+    }
+    if (f.fmt6 == FMT6_16_16_FLOAT && f.bytesPerPixel == 4) {
+        out[0] = halfOf(float(rgba[0])) | (halfOf(float(rgba[1])) << 16);
+        return true;
+    }
     if (f.fmt6 == FMT6_16_16_16_16_FLOAT && f.bytesPerPixel == 8) {
-        out[0] = halfOf(float(rgba[0])) | halfOf(float(rgba[1])) << 16;
-        out[1] = halfOf(float(rgba[2])) | halfOf(float(rgba[3])) << 16;
+        out[0] = halfOf(float(rgba[0])) | (halfOf(float(rgba[1])) << 16);
+        out[1] = halfOf(float(rgba[2])) | (halfOf(float(rgba[3])) << 16);
+        return true;
+    }
+    if (f.fmt6 == FMT6_32_FLOAT && f.bytesPerPixel == 4) {
+        const float v = float(rgba[0]);
+        std::memcpy(&out[0], &v, 4);
+        return true;
+    }
+    if (f.fmt6 == FMT6_32_32_FLOAT && f.bytesPerPixel == 8) {
+        const float v[2] = {float(rgba[0]), float(rgba[1])};
+        std::memcpy(out, v, 8);
+        return true;
+    }
+    if (f.fmt6 == FMT6_32_32_32_32_FLOAT && f.bytesPerPixel == 16) {
+        const float v[4] = {float(rgba[0]), float(rgba[1]), float(rgba[2]), float(rgba[3])};
+        std::memcpy(out, v, 16);
         return true;
     }
     if ((f.fmt6 == FMT6_16_16_UINT || f.fmt6 == FMT6_16_16_SINT) && f.bytesPerPixel == 4) {
@@ -3994,11 +4029,28 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
                 const LoadAction la = i == 0 ? pass.load : pass.more[i - 1].load;
                 const double* cc = i == 0 ? pass.clearColor : pass.more[i - 1].clearColor;
-                if (t != nullptr && la == LoadAction::kClear && render::gmemClearWords(t->info(), cc, gmemClearWords_[i])) gmemClears_ |= 1u << i;
+                if (t != nullptr && la == LoadAction::kClear && ((plan.unplanned >> i) & 1) == 0 &&
+                    render::gmemClearWords(t->info(), cc, gmemClearWords_[i])) {
+                    gmemClears_ |= 1u << i;
+                }
             }
             // (a GMEM plan has the depth and stencil only in their bins: their Clear is there too)
             if (pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) gmemClears_ |= 1u << render::kGmemClearDepthBit;
             if (pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) gmemClears_ |= 1u << render::kGmemClearStencilBit;
+            // Any cleared attachment that could not be cleared on-chip in GMEM (unplanned or format not handled
+            // by gmemClearWords) will be cleared in DRAM by encodeBegin()->clearAll() and loaded into GMEM later:
+            // materialize it before encodeBegin() so clearAll() never targets address 0x0 or leaves an unzeroed BO.
+            for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+                const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
+                const LoadAction la = i == 0 ? pass.load : pass.more[i - 1].load;
+                if (t != nullptr && la == LoadAction::kClear && ((gmemClears_ >> i) & 1) == 0 && t->buffer()->isMemoryless()) {
+                    if (!t->buffer()->materialize(&why)) {
+                        gmemClears_ = 0;
+                        return fail(why);
+                    }
+                    use(*t->buffer(), true);
+                }
+            }
         }
         render::Options passOpts = options;
         if (hwInited_ && options.gmem) passOpts.batchQuick = true;
@@ -4609,8 +4661,9 @@ void CommandBuffer::closePass(bool flushCache) {
             const StoreAction sa = i == 0 ? open_->pass.store : open_->pass.more[i - 1].store;
             // (a Load of undefined memory loads nothing, as DontCare: Buffer::discarded)
             const bool undefinedLoad = la == LoadAction::kLoad && ((open_->undefined >> i) & 1) != 0;
-            if (!cleared && (every || !((la == LoadAction::kDontCare || undefinedLoad) && inside))) load |= 1u << i;
-            if ((every || cleared || ((open_->written >> i) & 1)) && (sa != StoreAction::kDontCare || open_->goesOn)) store |= 1u << i;
+            const bool willStore = (every || cleared || ((open_->written >> i) & 1)) && (sa != StoreAction::kDontCare || open_->goesOn);
+            if (willStore) store |= 1u << i;
+            if (!cleared && (every || !((la == LoadAction::kDontCare || undefinedLoad) && (inside || !willStore)))) load |= 1u << i;
         }
         // Binned only with the grid's corner at the window's: the hardware bins the binning pass's primitives on a grid from
         // the window's corner, and a pass tiled over its render area alone (gmemTiles: the corner at the area's, aligned
@@ -4812,20 +4865,25 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     // Skip clearing unbacked memoryless DontCare attachments in a draw-less pass (dead work),
     // and lazily materialize any remaining attachment that truly clears into DRAM.
     RenderPass cp = pass;
+    bool skippedMemoryless = false;
     if (cp.color0 != nullptr && cp.load == LoadAction::kClear && cp.store == StoreAction::kDontCare && cp.color0->buffer()->isMemoryless()) {
         cp.load = LoadAction::kDontCare;
+        skippedMemoryless = true;
     }
     for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
         if (cp.more[i].texture != nullptr && cp.more[i].load == LoadAction::kClear && cp.more[i].store == StoreAction::kDontCare &&
             cp.more[i].texture->buffer()->isMemoryless()) {
             cp.more[i].load = LoadAction::kDontCare;
+            skippedMemoryless = true;
         }
     }
     if (cp.depth != nullptr && cp.depthLoad == LoadAction::kClear && cp.depthStore == StoreAction::kDontCare && cp.depth->buffer()->isMemoryless()) {
         cp.depthLoad = LoadAction::kDontCare;
+        skippedMemoryless = true;
     }
     if (cp.stencil != nullptr && cp.stencilLoad == LoadAction::kClear && cp.stencilStore == StoreAction::kDontCare && cp.stencil->buffer()->isMemoryless()) {
         cp.stencilLoad = LoadAction::kDontCare;
+        skippedMemoryless = true;
     }
     bool anyLeft = (cp.color0 != nullptr && cp.load == LoadAction::kClear) ||
                    (cp.depth != nullptr && cp.depthLoad == LoadAction::kClear) ||
@@ -4833,7 +4891,7 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     for (uint32_t i = 0; !anyLeft && i < kMaxColorOutputs - 1; i++) {
         if (cp.more[i].texture != nullptr && cp.more[i].load == LoadAction::kClear) anyLeft = true;
     }
-    if (!anyLeft) {
+    if (!anyLeft && skippedMemoryless) {
         return true;
     }
     if (cp.color0 != nullptr && cp.load == LoadAction::kClear && cp.color0->buffer()->isMemoryless() && !cp.color0->buffer()->materialize(&why)) return fail(why);

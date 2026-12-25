@@ -6655,10 +6655,11 @@ TEST(a_dontcare_attachment_is_loaded_only_when_the_granules_pass_its_last_row) {
 
 // A Clear in a GMEM pass is done in each tile by the event blit (RB_BLIT_CLEAR_COLOR, packed RGBA as the base format)
 // rather than by the 2D engine into memory and loaded back. What the tiles store must be what the fill writes: the
-// same bytes for BGRA8 (whose swap the store puts back), sRGB RGBA8 and RGBA16Float. A format gmemClearWords does not
-// pack (R32Float) is filled as before and loaded.
+// same bytes for BGRA8 (whose swap the store puts back), sRGB RGBA8, RGBA16Float, RG16Float and R32Float. A format
+// gmemClearWords does not pack (RGB10A2Unorm) is filled as before and loaded.
 TEST(a_clear_in_gmem_comes_out_as_the_fill_does) {
-    for (const PixelFormat f : {PixelFormat::kBGRA8Unorm, PixelFormat::kRGBA8UnormSrgb, PixelFormat::kRGBA16Float, PixelFormat::kR32Float}) {
+    for (const PixelFormat f :
+         {PixelFormat::kBGRA8Unorm, PixelFormat::kRGBA8UnormSrgb, PixelFormat::kRGBA16Float, PixelFormat::kRG16Float, PixelFormat::kR32Float, PixelFormat::kRGB10A2Unorm}) {
         std::vector<uint8_t> got[2];
         uint32_t clears = 0, fills = 0;
         for (int gm = 0; gm < 2; gm++) {
@@ -6683,9 +6684,57 @@ TEST(a_clear_in_gmem_comes_out_as_the_fill_does) {
             if (gm) clears = r.fake->stats().tileClears, fills = r.fake->stats().fills;
         }
         CHECK(got[0] == got[1]);
-        const bool packed = f != PixelFormat::kR32Float;
+        const bool packed = f != PixelFormat::kRGB10A2Unorm;
         CHECK_EQ(clears, packed ? 1u : 0u);
         CHECK_EQ(fills, packed ? 0u : 1u);
+    }
+}
+
+namespace arcturus::engine {
+std::shared_ptr<Texture> makeMemorylessTexture(Gpu& gpu, const TextureDesc& desc, std::string* why);
+}
+
+// Memoryless attachments cleared in GMEM: packed formats (such as RenderBox's RG16Float coverage target) clear
+// purely on-chip with zero DRAM allocation; unpacked formats (such as RGB10A2Unorm) materialize before encodeBegin()
+// so the 2D clear never targets address 0x0 or loads an unzeroed BO into GMEM.
+TEST(a_memoryless_clear_in_gmem_never_writes_zero_or_loads_garbage) {
+    for (const PixelFormat f : {PixelFormat::kRG16Float, PixelFormat::kRGB10A2Unorm}) {
+        Rig r;
+        auto c0 = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        TextureDesc md;
+        md.format = f;
+        md.width = 64;
+        md.height = 64;
+        md.usage = kTextureUsageRenderTarget;
+        std::string why;
+        auto c1 = arcturus::engine::makeMemorylessTexture(*r.gpu, md, &why);
+        CHECK(c1 != nullptr);
+        if (c1 == nullptr) return;
+        CHECK(c1->buffer()->isMemoryless());
+
+        RenderPass a;
+        a.color0 = c0.get();
+        a.load = LoadAction::kClear;
+        a.store = StoreAction::kStore;
+        a.more[0].texture = c1.get();
+        a.more[0].load = LoadAction::kClear;
+        a.more[0].store = StoreAction::kDontCare;
+        a.more[0].clearColor[0] = 0.0;
+        a.more[0].clearColor[1] = 0.0;
+
+        render::Options o;
+        o.gmem = true;
+        auto cb = drawOnce(r, flatProgram(), a, wholeDraw(3, 64, 64), o);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        if (f == PixelFormat::kRG16Float) {
+            CHECK(c1->buffer()->isMemoryless());
+            CHECK_EQ(r.fake->stats().fills, 0u);
+            CHECK(r.fake->stats().tileClears >= 2u);
+        } else {
+            CHECK(!c1->buffer()->isMemoryless());
+            CHECK_EQ(r.fake->stats().fills, 1u);
+        }
     }
 }
 
