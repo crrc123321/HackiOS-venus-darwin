@@ -7,7 +7,6 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
-#include <pexpert/device_tree.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
 
@@ -49,17 +48,10 @@ pause_us(unsigned us)
 }
 
 static bool
-platform_ok(void)
+platform_ok(const struct darwin_board *board)
 {
-	DTEntry entry;
-	const void *value;
-	unsigned size;
-	const struct darwin_board *board = darwin_board();
-
 	return board != NULL && board->wifi.radio_model == 1 &&
-	       SecureDTLookupEntry(NULL, "/arm-io", &entry) == kSuccess &&
-	       SecureDTGetProperty(entry, "device_type", &value, &size) == kSuccess &&
-	       size == sizeof("venus") && !memcmp(value, "venus", size);
+	       board->rpmh.rsc != 0 && board->rpmh.cmd_db != 0;
 }
 
 struct radio_db_slave {
@@ -109,10 +101,10 @@ supply_address(const char *name)
 }
 
 static bool
-supply_on_locked(const char *name, unsigned millivolts)
+supply_on_locked(const struct darwin_board *board, const char *name, unsigned millivolts)
 {
 	uint32_t address = supply_address(name);
-	vm_offset_t t = rsc + 0xd00;
+	vm_offset_t t = rsc + board->rpmh.tcs_offset;
 	unsigned vote = 0, empty = 32;
 	uint32_t old_irq, old_control, old_wait, old_enable;
 	uint32_t old_commands[3][3];
@@ -216,22 +208,20 @@ bool
 darwin_wifi_pcie_radio_supply_on(const char *name, unsigned millivolts)
 {
 	const struct darwin_board *board = darwin_board();
-	uint64_t rsc_phys, db_phys;
 	bool ok;
 
-	if (!name || !name[0] || strlen(name) > 7 || !millivolts || millivolts > 3300 || !platform_ok()) {
+	if (!name || !name[0] || strlen(name) > 7 || !millivolts || millivolts > 3300 || !platform_ok(board)) {
 		return false;
 	}
-	rsc_phys = (board != NULL && board->rpmh.rsc != 0) ? board->rpmh.rsc : 0x18220000ull;
-	db_phys = (board != NULL && board->rpmh.cmd_db != 0) ? board->rpmh.cmd_db : 0x80860000ull;
 	darwin_rpmh_lock();
 	if (!unavailable && !rsc) {
-		rsc = ml_io_map_unmappable(rsc_phys, 0x10000, VM_WIMG_IO);
+		rsc = ml_io_map_unmappable(board->rpmh.rsc, 0x10000, VM_WIMG_IO);
 	}
 	if (!unavailable && !database) {
-		database = ml_io_map_unmappable(db_phys, 0x20000, VM_WIMG_WCOMB);
+		database = ml_io_map_unmappable(board->rpmh.cmd_db,
+		    board->rpmh.cmd_db_size ? board->rpmh.cmd_db_size : 0x20000, VM_WIMG_WCOMB);
 	}
-	ok = !unavailable && rsc && database && supply_on_locked(name, millivolts);
+	ok = !unavailable && rsc && database && supply_on_locked(board, name, millivolts);
 	darwin_rpmh_unlock();
 	return ok;
 }

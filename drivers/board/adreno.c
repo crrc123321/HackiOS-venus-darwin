@@ -4578,37 +4578,6 @@ darwin_display_scan_start(void)
 	need(&disp_intf);
 	scan_ready = disp_intf.base != 0;
 	scan_video = scan_ready && rd(disp_intf.base + INTF_TIMING_ENGINE_EN) != 0;   /* (its own timing: a video panel) */
-	{
-		uint32_t probe = 0;
-		if (scan_ready && PE_parse_boot_argn("dpu_probe", &probe, sizeof(probe)) && probe != 0) {
-			static const uint64_t vig_phys[2] = { 0x0ae05000, 0x0ae07000 };
-			for (unsigned i = 0; i < 2; i++) {
-				vm_offset_t p = ml_io_map(vig_phys[i], 0x1000);
-				if (p) {
-					uint32_t src_xy = rd(p + 0x08), out_xy = rd(p + 0x10);
-					uint32_t qseed = rd(p + 0xa00);
-					printf("dpu_probe: VIG%u: src_xy=%u,%u out_xy=%u,%u qseed=%#x\n",
-					    i, src_xy & 0xffff, src_xy >> 16, out_xy & 0xffff, out_xy >> 16, qseed);
-				}
-			}
-			if (darwin_board() != NULL && darwin_board()->smmu.apps != 0) {
-				vm_offset_t s = ml_io_map(darwin_board()->smmu.apps, 0x100000);
-				if (s) {
-					uint32_t idr0 = rd(s + 0x20), idr1 = rd(s + 0x24);
-					uint32_t pg = (idr1 >> 31) ? 0x10000 : 0x1000;
-					uint32_t pages = 2u << ((idr1 >> 28) & 7);
-					uint32_t cb4 = (pages + 4) * pg;
-					uint32_t cbar4 = rd(s + pg + 0x0 + 4 * 4);
-					uint32_t cba2r4 = rd(s + pg + 0x800 + 4 * 4);
-					uint32_t sctlr = rd(s + cb4 + 0x0), tcr = rd(s + cb4 + 0x30);
-					uint64_t ttbr0 = (uint64_t)rd(s + cb4 + 0x24) << 32 | rd(s + cb4 + 0x20);
-					uint32_t fsr = rd(s + cb4 + 0x58);
-					printf("dpu_probe: smmu idr0=%#x idr1=%#x pg=%#x pages=%u cbar4=%#x cba2r4=%#x cb4_sctlr=%#x tcr=%#x ttbr0=%#llx fsr=%#x\n",
-					    idr0, idr1, pg, pages, cbar4, cba2r4, sctlr, tcr, ttbr0, fsr);
-				}
-			}
-		}
-	}
 	return scan_ready;
 }
 
@@ -4667,13 +4636,28 @@ static const uint32_t flip_vig_save_offs[13] = {
 };
 static uint32_t flip_vig_saved[2][13];
 
+static inline void
+dpu_dsb_sy(void)
+{
+#if defined(__aarch64__)
+	__asm__ volatile ("dsb sy" ::: "memory");
+#else
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 static void
 dpu_dcache_clean(vm_offset_t start, vm_size_t len)
 {
+#if defined(__aarch64__)
 	for (uintptr_t line = start & ~(uintptr_t)63; line < start + len; line += 64) {
 		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
 	}
-	__asm__ volatile ("dsb sy" ::: "memory");
+#else
+	(void)start;
+	(void)len;
+#endif
+	dpu_dsb_sy();
 }
 
 static void
@@ -4735,14 +4719,16 @@ darwin_display_flip_init(void)
 	if (flip_ready) {
 		return true;
 	}
+	const struct darwin_board *board = darwin_board();
 	if (!darwin_display_scan_start() || PE_state.video.v_baseAddr == 0 || (PE_state.video.v_baseAddr >> 32) != 0 ||
-	    darwin_board() == NULL || darwin_board()->smmu.apps == 0) {
+	    board == NULL || board->smmu.apps == 0 ||
+	    board->display.scanout_pipe == 0 || board->display.scanout_pipe1 == 0 || board->display.ctl0 == 0) {
 		return false;
 	}
-	flip_vig0 = ml_io_map(0x0ae05000, 0x1000);
-	flip_vig1 = ml_io_map(0x0ae07000, 0x1000);
-	flip_ctl0 = ml_io_map(0x0ae16000, 0x1000);
-	flip_smmu = ml_io_map(darwin_board()->smmu.apps, 0x100000);
+	flip_vig0 = ml_io_map(board->display.scanout_pipe, 0x1000);
+	flip_vig1 = ml_io_map(board->display.scanout_pipe1, 0x1000);
+	flip_ctl0 = ml_io_map(board->display.ctl0, 0x1000);
+	flip_smmu = ml_io_map(board->smmu.apps, 0x100000);
 	if (!flip_vig0 || !flip_vig1 || !flip_ctl0 || !flip_smmu) {
 		return false;
 	}
@@ -4869,11 +4855,11 @@ darwin_display_autorefresh_set(bool on)
 		}
 		autorefresh_saved = cur;
 		wr(disp_intf.base + INTF_TEAR_AUTOREFRESH, cur & ~INTF_AUTOREFRESH_ENABLE);
-		__asm__ volatile("dsb sy" ::: "memory");
+		dpu_dsb_sy();
 		autorefresh_paused = true;
 	} else if (autorefresh_paused) {
 		wr(disp_intf.base + INTF_TEAR_AUTOREFRESH, autorefresh_saved);
-		__asm__ volatile("dsb sy" ::: "memory");
+		dpu_dsb_sy();
 		autorefresh_paused = false;
 	}
 }
@@ -4894,7 +4880,7 @@ darwin_display_flip_scaled(uint64_t iova_addr, uint32_t src_w, uint32_t src_h, u
 		flip_ready = false;
 		return false;
 	}
-	__asm__ volatile ("dsb sy" ::: "memory");
+	dpu_dsb_sy();
 	bool want_scaled = (src_w != 1440 || src_h != 3200 || stride != 5760);
 	if (src_w != cur_w || src_h != cur_h || stride != cur_stride || want_scaled != cur_scaled) {
 		if (!want_scaled) {

@@ -1,17 +1,10 @@
 /*
- * Venus (Xiaomi 11) / SM8350 PCIe Wi-Fi bring-up, stages 1..24.
- * Independent port of the lemonade QCA6490 board driver (b1ackm4x/hackios-xnu-kernel)
- * for the wifi-lemonade-port plan; it does not touch the existing wifi_venus path.
- * Stages 2..13 keep endpoint DMA off; stage 12 reads TCSR_SOC_HW_VERSION (venus
- * measured 0x400c0110 = major 1); 14 routes BDF 01:00.0 -> SID 0x1c01; 15 claims
- * one SMMU match/context with a privately owned page table; 16 proves a real
- * unmapped-guard DMA fault from SID 0x1c01 before any firmware is allowed.
- * 17 transfers the device-collected BHI prefix; 18 owns MSI (polling mailbox,
- * no CPU IRQ) and reaches MHI M0; 19 boots the full amss.bin via BHIE; 20 brings
- * up IPCR 20/21 and QRTR/WLFW discovery. Firmware stages require the bootarg
- * vlmd_g=1 (mode via vlmd_w=N). No ath11k/QMI/networking code is reachable yet.
- * The 75-entry PHY table was compared entry-by-entry against the venus Android DT
- * (pcie0 qcom,phy-sequence) and is identical to the lemonade board table.
+ * SM8350 / QCA6490 PCIe Wi-Fi host transport (PCIe0 root complex, Apps SMMU
+ * stage-1 DMA, BHI/BHIE firmware loading, MHI polling transport, and QRTR
+ * bridge into the LinuxKPI ath11k driver).
+ *
+ * The 75-entry QMP PCIe v3 PHY table matches the SM8350 / venus DT
+ * (pcie0 qcom,phy-sequence).
  */
 #include <kern/clock.h>
 #include <kern/kalloc.h>
@@ -22,7 +15,6 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
-#include <pexpert/device_tree.h>
 #include <sys/board/input.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
@@ -59,16 +51,14 @@ extern lck_mtx_t darwin_smmu_lock;
 static void dma_restore(void);
 static void driver_quiesce(void);
 static bool driver_receive(const uint8_t *, unsigned);
-static bool driver_probe(void);
-static void driver_quiesce(void);
-static LCK_GRP_DECLARE(wifi_pcie_group, "venus-lmd-wifi");
+static bool driver_start(void);
+static LCK_GRP_DECLARE(wifi_pcie_group, "wifi-pcie");
 static LCK_MTX_DECLARE(wifi_pcie_mhi_lock, &wifi_pcie_group);
 static LCK_MTX_DECLARE(wifi_pcie_window_lock, &wifi_pcie_group);
 static LCK_MTX_DECLARE(wifi_pcie_wait_lock, &wifi_pcie_group);
 static LCK_MTX_DECLARE(wifi_pcie_stop_lock, &wifi_pcie_group);
-static volatile bool pcie_whole, pcie_whole_runs, pcie_ending;
+static volatile bool pcie_bringup_runs, pcie_ending;
 static bool wifi_pcie_stopped;
-static unsigned wifi_mode;
 struct wifi_pcie_packet { struct wifi_pcie_packet *next; unsigned length; uint8_t data[]; };
 static struct {
     volatile bool enabled, wanted, running, failed;
@@ -107,7 +97,7 @@ static bool wait_mask(vm_offset_t base, unsigned offset, uint32_t mask, uint32_t
         if ((rd(base, offset) & mask) == value) { return true; }
         pause_us(10);
     }
-    darwin_tl("wifi-venus-lmd: wait failed offset %#x mask %#x value %#x actual %#x\n",
+    darwin_tl("wifi-pcie: wait failed offset %#x mask %#x value %#x actual %#x\n",
         offset, mask, value, rd(base, offset));
     return false;
 }
@@ -164,11 +154,11 @@ void darwin_wifi_pcie_quiesce(void) {
         wr(pins + 64 * 0x1000 + 4, rd(pins, 64 * 0x1000 + 4) & ~2u);
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    darwin_tl("wifi-venus-lmd: emergency endpoint reset; DMA pages retained; Android reboot required\n");
+    darwin_tl("wifi-pcie: emergency endpoint reset; DMA pages retained; Android reboot required\n");
 }
 void darwin_wifi_pcie_stop(void) {
     pcie_ending = true;
-    for (unsigned ms = 0; pcie_whole_runs && ms < 40000; ms += 10) {
+    for (unsigned ms = 0; pcie_bringup_runs && ms < 40000; ms += 10) {
         pause_us(10000);
     }
     lck_mtx_lock(&wifi_pcie_stop_lock);
@@ -194,18 +184,17 @@ void darwin_wifi_pcie_stop(void) {
                     rd(config, msi_offset + 4) == msi_old_low && (rd(config, msi_data_offset) & 0xffff) == msi_old_data &&
                     (!(msi_old_control & 0x80) || rd(config, msi_offset + 8) == msi_old_high) &&
                     (!(msi_old_control & 0x100) || rd(config, msi_mask_offset) == msi_old_mask);
-                darwin_tl("wifi-venus-lmd: PCI MSI disabled and original configuration restored\n");
-                darwin_tl("wifi-venus-lmd: PCI MSI restore readback %s\n", restored ? "verified" : "failed");
+                darwin_tl("wifi-pcie: PCI MSI disabled and restored (%s)\n", restored ? "verified" : "failed");
                 msi_saved = false;
             }
             wr16(config + 4, endpoint_command_old & ~6u);
             if (bus_master_was_enabled) {
-                darwin_tl("wifi-venus-lmd: endpoint bus master clear %s\n", (rd(config, 4) & 4) ? "failed" : "verified");
+                darwin_tl("wifi-pcie: endpoint bus master clear %s\n", (rd(config, 4) & 4) ? "failed" : "verified");
             }
             wr(config + 0x14, bar1_old); wr(config + 0x10, bar0_old);
             wr16(config + 4, endpoint_command_old);
-            darwin_tl("wifi-venus-lmd: endpoint BAR and memory decode restored\n");
-        } else { darwin_tl("wifi-venus-lmd: endpoint link lost during cleanup; PERST reset required\n"); }
+            darwin_tl("wifi-pcie: endpoint BAR and memory decode restored\n");
+        } else { darwin_tl("wifi-pcie: endpoint link lost during cleanup; PERST reset required\n"); }
         bar_saved = false;
     }
     while (iatu_count) {
@@ -226,7 +215,7 @@ void darwin_wifi_pcie_stop(void) {
         for (unsigned i = 0; i < 256; i++) { wr(parf + 0x2000 + 4 * i, sid_table_old[i]); }
         wr(parf + 0x2c00, sid_cfg_old);
         sid_saved = false;
-        darwin_tl("wifi-venus-lmd: BDF/SID table restored after endpoint reset\n");
+        darwin_tl("wifi-pcie: BDF/SID table restored after endpoint reset\n");
     }
     while (dbi_count) {
         unsigned i = --dbi_count;
@@ -269,59 +258,19 @@ void darwin_wifi_pcie_stop(void) {
         wr(pins + 64 * 0x1000 + 4, radio_io); wr(pins + 64 * 0x1000, radio_cfg);
         wr(pins + 95 * 0x1000 + 4, clkreq_io); wr(pins + 95 * 0x1000, clkreq_cfg);
         radio_started = false;
-        darwin_tl("wifi-venus-lmd: WLAN_EN/CLKREQ restored; endpoint held off\n");
+        darwin_tl("wifi-pcie: WLAN_EN/CLKREQ restored; endpoint held off\n");
     }
-    darwin_tl("wifi-venus-lmd: GCC votes restored; RPMh supply votes retained until reboot; %s\n",
+    darwin_tl("wifi-pcie: GCC votes restored; RPMh supply votes retained until reboot; %s\n",
         bus_master_was_enabled ? "endpoint DMA stopped before unmap" : "DMA never enabled");
     lck_mtx_unlock(&wifi_pcie_stop_lock);
 }
 
-/* runtime worker declarations moved to top */
-static bool platform_is_venus(void) {
-    DTEntry entry;
-    const void *value;
-    unsigned size;
-    return SecureDTLookupEntry(NULL, "/arm-io", &entry) == kSuccess &&
-        SecureDTGetProperty(entry, "device_type", &value, &size) == kSuccess &&
-        size == sizeof("venus") && !memcmp(value, "venus", size);
-}
-
-static bool inspect(void) {
-    static const struct { const char *name; unsigned offset; } clocks[] = {
-        {"gdsc", 0x6b004}, {"core_reset", 0x6b000}, {"phy_reset", 0x6c01c},
-        {"vote0", 0x52000}, {"vote1", 0x52008}, {"collapse_vote", 0x52128},
-        {"cfg_ahb", 0x6b024}, {"aux", 0x6b028}, {"mstr_axi", 0x6b01c},
-        {"slv_axi", 0x6b014}, {"q2a_axi", 0x6b010}, {"pipe", 0x6b030},
-        {"clkref", 0x8c004}, {"rchng", 0x6b038}, {"tbu", 0x9000c},
-        {"ddrss", 0x8d080}, {"aggre0", 0x6b080}, {"aggre1", 0x8d084},
-        {"aux_src", 0x6b058}, {"aux_cfg", 0x6b05c}, {"pipe_src", 0x6b054},
-        {"rchng_src", 0x6b03c}, {"rchng_cfg", 0x6b040}
-    };
-    static const unsigned gpio[] = {64, 65, 94, 95, 96, 153};
-    gcc = ml_io_map_unmappable(0x100000, 0x100000, VM_WIMG_IO);
-    pins = ml_io_map_unmappable(0xf100000, 0x100000, VM_WIMG_IO);
-    if (!gcc || !pins) { return false; }
-    for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
-        darwin_tl("wifi-venus-lmd: GCC %s %#x = %#x\n", clocks[i].name,
-            clocks[i].offset, rd(gcc, clocks[i].offset));
-    }
-    for (unsigned i = 0; i < sizeof(gpio) / sizeof(gpio[0]); i++) {
-        darwin_tl("wifi-venus-lmd: GPIO%u cfg %#x io %#x irq %#x\n", gpio[i],
-            rd(pins, gpio[i] * 0x1000), rd(pins, gpio[i] * 0x1000 + 4),
-            rd(pins, gpio[i] * 0x1000 + 8));
-    }
-    /* A read of an unpowered interconnect can abort the CPU. */
-    if (!(rd(gcc, 0x6b004) & (1u << 31)) || (rd(gcc, 0x6b000) & 1) ||
-        ((rd(gcc, 0x6b024) | rd(gcc, 0x6b01c) | rd(gcc, 0x6b014)) & (1u << 31))) {
-        darwin_tl("wifi-venus-lmd: PCIe power/clocks not ready; PARF/DBI/endpoint not accessed\n");
-        return true;
-    }
-    parf = ml_io_map_unmappable(0x1c00000, 0x3000, VM_WIMG_IO);
-    if (!parf) { return false; }
-    darwin_tl("wifi-venus-lmd: PARF sys %#x pm %#x phy %#x ltssm %#x device_type %#x\n",
-        rd(parf, 0), rd(parf, 0x20), rd(parf, 0x40), rd(parf, 0x1b0), rd(parf, 0x1000));
-    darwin_tl("wifi-venus-lmd: inspection leaves DBI/endpoint untouched\n");
-    return true;
+static bool wifi_pcie_board_ready(const struct darwin_board *board) {
+    return board != NULL && board->wifi.radio_model == 1 &&
+        board->clocks.gcc != 0 && board->pins.tlmm != 0 &&
+        board->smmu.apps != 0 && board->smmu.wifi_stream[0] != 0 &&
+        board->pcie.parf != 0 && board->pcie.phy != 0 &&
+        board->pcie.dbi != 0 && board->pcie.config != 0 && board->pcie.bar != 0;
 }
 /* SM8350 QMP PCIe v3: board DT revision 21101, not the generic 10100 table.
  * Only non-unique controller initialization constants; no radio calibration. */
@@ -428,7 +377,8 @@ static bool route_endpoint(void) {
         if (rd(parf, 0x2000 + 4 * i) != (i == hash ? 0x01000100u : 0)) { return false; }
     }
     if (rd(parf, 0x2c00) & 1) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 14 BDF 0x100 -> SID 0x1c01 hash %#x table verified; bus master disabled\n", hash);
+    darwin_tl("wifi-pcie: BDF 0x100 -> SID %#x hash %#x table verified\n",
+        darwin_board()->smmu.wifi_stream[0], hash);
     return true;
 }
 
@@ -478,7 +428,7 @@ static void dma_restore(void) {
         if (!dma_tlb_sync()) {
             dma_space.retain_pages = true;
             lck_mtx_unlock(&darwin_smmu_lock);
-            darwin_tl("wifi-venus-lmd: DMA cleanup failed; tables retained with endpoint reset\n");
+            darwin_tl("wifi-pcie: DMA cleanup failed; tables retained with endpoint reset\n");
             return;
         }
         if (rd(dma_space.cb, 0x58) & WIFI_FSR_FAULT) { wr(dma_space.cb + 0x58, rd(dma_space.cb, 0x58) & WIFI_FSR_FAULT); }
@@ -496,7 +446,7 @@ static void dma_restore(void) {
         if (!cbar_ok && dma_space.cbar == 0 && cbar_after == 0x1f300 &&
             !(rd(dma_space.cb, 0) & 1) && !(dma_space.smr & (1u << 31))) {
             cbar_ok = true;
-            darwin_tl("wifi-venus-lmd: inactive CBAR stage-1 type retained until reboot; stream invalid and context disabled\n");
+            darwin_tl("wifi-pcie: inactive CBAR stage-1 type retained until reboot; stream invalid and context disabled\n");
         }
         bool restored = cbar_ok && rd(dma_space.mmio, 0x800 + 4 * dma_space.match) == dma_space.smr &&
             rd(dma_space.mmio, 0xc00 + 4 * dma_space.match) == dma_space.s2cr &&
@@ -504,12 +454,12 @@ static void dma_restore(void) {
         for (unsigned i = 0; i < 9; i++) {
             uint32_t actual = rd(dma_space.cb, dma_cb_offsets[i]);
             if (actual != dma_space.cb_old[i]) {
-                darwin_tl("wifi-venus-lmd: restore CB offset %#x expected %#x actual %#x\n", dma_cb_offsets[i], dma_space.cb_old[i], actual);
+                darwin_tl("wifi-pcie: restore CB offset %#x expected %#x actual %#x\n", dma_cb_offsets[i], dma_space.cb_old[i], actual);
                 restored = false;
             }
         }
         if (!restored) {
-            darwin_tl("wifi-venus-lmd: restore globals SMR %#x/%#x S2CR %#x/%#x CBAR %#x/%#x CBA2R %#x/%#x (actual/old)\n",
+            darwin_tl("wifi-pcie: restore globals SMR %#x/%#x S2CR %#x/%#x CBAR %#x/%#x CBA2R %#x/%#x (actual/old)\n",
                 rd(dma_space.mmio, 0x800 + 4 * dma_space.match), dma_space.smr,
                 rd(dma_space.mmio, 0xc00 + 4 * dma_space.match), dma_space.s2cr,
                 rd(dma_space.mmio, 0x1000 + 4 * dma_space.context), dma_space.cbar,
@@ -517,7 +467,7 @@ static void dma_restore(void) {
         }
         dma_space.owned = false;
         lck_mtx_unlock(&darwin_smmu_lock);
-        darwin_tl("wifi-venus-lmd: DMA context/stream release %s; translation registers restored after endpoint reset\n", restored ? "verified" : "failed");
+        darwin_tl("wifi-pcie: DMA context/stream release %s\n", restored ? "verified" : "failed");
         if (!restored) { dma_space.retain_pages = true; return; }
     }
     if (dma_space.control) { ml_io_unmap(dma_space.control, PAGE_SIZE); dma_space.control = 0; }
@@ -529,12 +479,6 @@ static void dma_restore(void) {
     if (dma_space.extra) { kmem_free(kernel_map, dma_space.extra, round_page(WIFI_MHI_SIZE)); dma_space.extra = 0; }
     if (dma_space.tables) { kmem_free(kernel_map, dma_space.tables, round_page(WIFI_TABLE_SIZE)); dma_space.tables = 0; }
     if (dma_space.data) { kmem_free(kernel_map, dma_space.data, round_page(WIFI_DMA_SIZE)); dma_space.data = 0; }
-}
-static bool dma_translate(uint64_t address, uint64_t *result) {
-    wr64(dma_space.cb + 0x800, address);
-    if (!wait_mask(dma_space.cb, 0x8f0, 1, 0)) { return false; }
-    *result = rd64(dma_space.cb + 0x50);
-    return true;
 }
 static bool dma_walk(uint64_t address, uint64_t *physical) {
     if (address >> 39) { return false; }
@@ -601,23 +545,25 @@ static bool dma_allocate(unsigned requested, bool coherent, vm_offset_t *memory,
     uint64_t unused = 0;
     if (!ok || dma_walk(iova - 4096, &unused) || dma_walk(iova + size, &unused)) { return false; }
     *memory = coherent ? uncached : cached; *address = iova;
-    darwin_tl("wifi-venus-lmd: owned DMA allocation %u requested %u mapped %u pages %u guards verified\n",
-        allocation, requested, size, size / 4096);
+    darwin_tl("wifi-pcie: DMA alloc %u size %u (%u pages)\n", allocation, size, size / 4096);
     return true;
 }
-static bool dma_prepare(bool extended) {
+static bool dma_prepare(const struct darwin_board *board) {
+    const uint32_t wifi_sid = board->smmu.wifi_stream[0];
     if ((rd(config, 4) | rd(dbi, 4)) & 4) { return false; }
-    dma_space.mmio = ml_io_map_unmappable(0x15000000, 0x100000, VM_WIMG_IO);
+    dma_space.mmio = ml_io_map_unmappable(board->smmu.apps, 0x100000, VM_WIMG_IO);
     if (!dma_space.mmio) { return false; }
     uint32_t scr = rd(dma_space.mmio, 0), id0 = rd(dma_space.mmio, 0x20), id1 = rd(dma_space.mmio, 0x24);
     unsigned matches = id0 & 255, contexts = id1 & 255, s2contexts = (id1 >> 16) & 255;
-    /* This probe supports only the exact MMU-500 register geometry observed. */
     if ((scr & 9) || !(scr & (1u << 10)) || !(id0 & (1u << 30)) ||
         (id1 & 0xf0000000u) != 0x60000000u || matches > 255 || !matches || contexts > 128 || !contexts ||
         rd(dma_space.mmio, 0x48)) { return false; }
-    if (kmem_alloc(kernel_map, &dma_space.tables, round_page(WIFI_TABLE_SIZE), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+    if (PAGE_SIZE != 16384 ||
+        kmem_alloc(kernel_map, &dma_space.tables, round_page(WIFI_TABLE_SIZE), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
         VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
         kmem_alloc(kernel_map, &dma_space.data, round_page(WIFI_DMA_SIZE), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+        VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
+        kmem_alloc(kernel_map, &dma_space.extra, round_page(WIFI_MHI_SIZE), KMA_KOBJECT | KMA_ZERO | KMA_DATA,
         VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) { return false; }
     uint64_t *l1 = (void *)dma_space.tables, *l2 = (void *)(dma_space.tables + 4096), *l3 = (void *)(dma_space.tables + 8192);
     l1[(WIFI_DMA_IOVA >> 30) & 511] = kvtophys((vm_offset_t)l2) | 3;
@@ -628,33 +574,28 @@ static bool dma_prepare(bool extended) {
         l3[((WIFI_DMA_IOVA + offset) >> 12) & 511] = physical |
             3ull | (1ull << 6) | (2ull << 8) | (1ull << 10) | (1ull << 11) | (1ull << 53) | (1ull << 54);
     }
-    if (extended) {
-        if (PAGE_SIZE != 16384 || kmem_alloc(kernel_map, &dma_space.extra, round_page(WIFI_MHI_SIZE),
-            KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) { return false; }
-        for (unsigned n = 0; n < 4; n++) {
-            uint64_t *leaf = (void *)(dma_space.tables + (3 + n) * 4096);
-            l2[((WIFI_MHI_IOVA >> 21) & 511) + n] = kvtophys((vm_offset_t)leaf) | 3;
-            for (unsigned page = 0; page < 512; page++) {
-                unsigned offset = n * 0x200000 + page * 4096;
-                uint64_t physical = kvtophys(dma_space.extra + offset);
-                if (!physical || physical >> 36 || physical & 4095) { return false; }
-                leaf[page] = physical | 3ull | (1ull << 6) | (2ull << 8) | (1ull << 10) |
-                    (1ull << 11) | (1ull << 53) | (1ull << 54);
-            }
+    for (unsigned n = 0; n < 4; n++) {
+        uint64_t *leaf = (void *)(dma_space.tables + (3 + n) * 4096);
+        l2[((WIFI_MHI_IOVA >> 21) & 511) + n] = kvtophys((vm_offset_t)leaf) | 3;
+        for (unsigned page = 0; page < 512; page++) {
+            unsigned offset = n * 0x200000 + page * 4096;
+            uint64_t physical = kvtophys(dma_space.extra + offset);
+            if (!physical || physical >> 36 || physical & 4095) { return false; }
+            leaf[page] = physical | 3ull | (1ull << 6) | (2ull << 8) | (1ull << 10) |
+                (1ull << 11) | (1ull << 53) | (1ull << 54);
         }
-        /* Only the first native 16K page holds shared contexts/rings. After
-         * this flush use its uncached alias exclusively until endpoint reset. */
-        dma_flush(dma_space.extra, WIFI_MHI_SIZE);
-        dma_space.control = ml_io_map_unmappable(kvtophys(dma_space.extra), PAGE_SIZE, VM_WIMG_WCOMB);
-        if (!dma_space.control) { return false; }
-        for (unsigned offset = 0; offset < WIFI_MHI_SIZE; offset += 4096) {
-            uint64_t physical = 0;
-            if (!dma_walk(WIFI_MHI_IOVA + offset, &physical) || physical != kvtophys(dma_space.extra + offset)) { return false; }
-        }
-        uint64_t unused = 0;
-        if (dma_walk(WIFI_MHI_IOVA - 4096, &unused) || dma_walk(WIFI_MHI_IOVA + WIFI_MHI_SIZE, &unused)) { return false; }
-        darwin_tl("wifi-venus-lmd: MHI DMA arena verified 2048 pages with outer guards; control uses uncached alias\n");
     }
+    /* Only the first native 16K page holds shared contexts/rings. After
+     * this flush use its uncached alias exclusively until endpoint reset. */
+    dma_flush(dma_space.extra, WIFI_MHI_SIZE);
+    dma_space.control = ml_io_map_unmappable(kvtophys(dma_space.extra), PAGE_SIZE, VM_WIMG_WCOMB);
+    if (!dma_space.control) { return false; }
+    for (unsigned offset = 0; offset < WIFI_MHI_SIZE; offset += 4096) {
+        uint64_t physical = 0;
+        if (!dma_walk(WIFI_MHI_IOVA + offset, &physical) || physical != kvtophys(dma_space.extra + offset)) { return false; }
+    }
+    uint64_t unused = 0;
+    if (dma_walk(WIFI_MHI_IOVA - 4096, &unused) || dma_walk(WIFI_MHI_IOVA + WIFI_MHI_SIZE, &unused)) { return false; }
     dma_flush(dma_space.tables, WIFI_TABLE_SIZE);
     dma_flush(dma_space.data, WIFI_DMA_SIZE);
     lck_mtx_lock(&darwin_smmu_lock);
@@ -663,7 +604,7 @@ static bool dma_prepare(bool extended) {
     for (unsigned i = 0; i < matches; i++) {
         uint32_t smr = rd(dma_space.mmio, 0x800 + 4 * i), s2cr = rd(dma_space.mmio, 0xc00 + 4 * i);
         if (!(smr & (1u << 31))) { if (dma_space.match == matches) { dma_space.match = i; } continue; }
-        if (((smr ^ 0x1c01) & ~((smr >> 16) & 0x7fff) & 0x7fff) == 0) { collision = true; }
+        if (((smr ^ wifi_sid) & ~((smr >> 16) & 0x7fff) & 0x7fff) == 0) { collision = true; }
         if (((s2cr >> 16) & 3) == 0 && (s2cr & 255) < 128) { used[s2cr & 255] = true; }
     }
     for (unsigned i = s2contexts; i < contexts; i++) {
@@ -678,7 +619,6 @@ static bool dma_prepare(bool extended) {
     dma_space.cbar = rd(dma_space.mmio, 0x1000 + 4 * context); dma_space.cba2r = rd(dma_space.mmio, 0x1800 + 4 * context);
     for (unsigned i = 0; i < 9; i++) { dma_space.cb_old[i] = rd(dma_space.cb, dma_cb_offsets[i]); }
     dma_space.owned = true; /* journal is complete before the first write */
-    darwin_tl("wifi-venus-lmd: claiming SMMU match %u context %u for SID 0x1c01 only\n", match, context);
     wr(dma_space.cb, 0);
     wr(dma_space.mmio + 0x1800 + 4 * context, 1);
     wr(dma_space.mmio + 0x1000 + 4 * context, (1u << 16) | (3u << 8) | (15u << 12));
@@ -688,53 +628,37 @@ static bool dma_prepare(bool extended) {
     wr(dma_space.cb + 0x20, root); wr(dma_space.cb + 0x24, root >> 32);
     wr(dma_space.cb + 0x28, 0); wr(dma_space.cb + 0x2c, 0);
     wr(dma_space.cb + 0x38, 0xf404ff44); wr(dma_space.cb + 0x3c, 0);
+    uint32_t smr_val = 0x80000000u | wifi_sid;
     bool ok = dma_tlb_sync();
     if (ok) {
         wr(dma_space.cb, 0x1127);
         wr(dma_space.mmio + 0xc00 + 4 * match, context);
-        wr(dma_space.mmio + 0x800 + 4 * match, 0x80001c01);
-        ok = rd(dma_space.mmio, 0x800 + 4 * match) == 0x80001c01 &&
+        wr(dma_space.mmio + 0x800 + 4 * match, smr_val);
+        ok = rd(dma_space.mmio, 0x800 + 4 * match) == smr_val &&
             (rd(dma_space.mmio, 0xc00 + 4 * match) & 0x300ff) == context &&
             (rd(dma_space.cb, 0) & 1) && rd(dma_space.cb, 0x20) == (uint32_t)root &&
             rd(dma_space.cb, 0x24) == (uint32_t)(root >> 32);
     }
     lck_mtx_unlock(&darwin_smmu_lock);
-    darwin_tl("wifi-venus-lmd: SMMU readback SMR %#x S2CR %#x CBAR %#x CBA2R %#x SCTLR %#x TCR %#x TCR2 %#x TTBR %#x:%#x expected %#llx\n",
-        rd(dma_space.mmio, 0x800 + 4 * match), rd(dma_space.mmio, 0xc00 + 4 * match),
-        rd(dma_space.mmio, 0x1000 + 4 * context), rd(dma_space.mmio, 0x1800 + 4 * context),
-        rd(dma_space.cb, 0), rd(dma_space.cb, 0x30), rd(dma_space.cb, 0x10),
-        rd(dma_space.cb, 0x24), rd(dma_space.cb, 0x20), root);
-    if (!ok) { return false; }
-    unsigned verified = 0;
+    if (!ok) {
+        darwin_tl("wifi-pcie: SMMU config failed match %u cb %u sid %#x\n", match, context, wifi_sid);
+        return false;
+    }
     for (unsigned offset = 0; offset < WIFI_DMA_SIZE; offset += 4096) {
         uint64_t translated = 0;
         if (!dma_walk(WIFI_DMA_IOVA + offset, &translated) || translated != kvtophys(dma_space.data + offset)) {
-            darwin_tl("wifi-venus-lmd: table page %u failed\n", offset / 4096);
+            darwin_tl("wifi-pcie: table page %u failed\n", offset / 4096);
             return false;
         }
-        verified++;
     }
     uint64_t before = 0, after = 0;
     if (dma_walk(WIFI_DMA_IOVA - 4096, &before) || dma_walk(WIFI_DMA_IOVA + WIFI_DMA_SIZE, &after)) { return false; }
-    if (!(id0 & (1u << 26))) {
-        for (unsigned offset = 0; offset < WIFI_DMA_SIZE; offset += 4096) {
-            uint64_t translated = 0;
-            if (!dma_translate(WIFI_DMA_IOVA + offset, &translated) || (translated & 1) ||
-                (translated & WIFI_PHYS_MASK) != kvtophys(dma_space.data + offset)) { return false; }
-        }
-        if (!dma_translate(WIFI_DMA_IOVA - 4096, &before) || !dma_translate(WIFI_DMA_IOVA + WIFI_DMA_SIZE, &after) ||
-            !(before & 1) || !(after & 1)) { return false; }
-        darwin_tl("wifi-venus-lmd: optional ATOS hardware translation checks passed\n");
-    } else {
-        darwin_tl("wifi-venus-lmd: ATOS unsupported (IDR0.ATOSNS=1); table walk is software validation only\n");
-    }
-    darwin_tl("wifi-venus-lmd: SMMU pre-DMA raw FSR %#x global %#x\n", rd(dma_space.cb, 0x58), rd(dma_space.mmio, 0x48));
     if ((rd(dma_space.cb, 0x58) & WIFI_FSR_FAULT) || rd(dma_space.mmio, 0x48)) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 15 SMMU configured; table walk verified %u pages and unmapped guards; bus master disabled\n", verified);
+    darwin_tl("wifi-pcie: SMMU match %u context %u SID %#x ready\n", match, context, wifi_sid);
     return true;
 }
 static bool bhi_request(uint64_t address, unsigned size) {
-    if (!dma_space.owned || rd(bar, 0x224) != 0x400c0110 /* venus TCSR verified 2026-11-14, major 1 */ || rd(bar, 0x28) != 0x100 ||
+    if (!dma_space.owned || rd(bar, 0x224) != 0x400c0110 || rd(bar, 0x28) != 0x100 ||
         rd(bar, 0x128) != 0 || (rd(dma_space.cb, 0x58) & WIFI_FSR_FAULT) || rd(dma_space.mmio, 0x48)) { return false; }
     bus_master_was_enabled = true;
     change_dbi(4, rd(dbi, 4) | 6, true);
@@ -743,25 +667,6 @@ static bool bhi_request(uint64_t address, unsigned size) {
     wr(bar + 0x12c, 0);
     wr(bar + 0x10c, address >> 32); wr(bar + 0x108, address); wr(bar + 0x110, size);
     wr(bar + 0x118, 1);
-    return true;
-}
-static bool dma_fault_probe(void) {
-    /* No firmware is supplied: ask PBL to read an unmapped guard page, then
-     * require a translation fault from this exact SID before any real image. */
-    uint64_t guard = WIFI_DMA_IOVA + WIFI_DMA_SIZE;
-    darwin_tl("wifi-venus-lmd: stage 16 requesting PBL read of unmapped guard %#llx, 4096 bytes; no firmware supplied\n", guard);
-    if (!bhi_request(guard, 4096)) { return false; }
-    for (unsigned i = 0; i < 2000; i++) {
-        if ((rd(dma_space.cb, 0x58) & WIFI_FSR_FAULT) || rd(dma_space.mmio, 0x48)) { break; }
-        pause_us(1000);
-    }
-    uint32_t fsr = rd(dma_space.cb, 0x58), global = rd(dma_space.mmio, 0x48);
-    uint64_t far = rd64(dma_space.cb + 0x60);
-    uint32_t sid = rd(dma_space.mmio, 0x1400 + 4 * dma_space.context) & 0xffff;
-    darwin_tl("wifi-venus-lmd: DMA guard result FSR %#x FAR %#llx SID %#x global %#x BHI %#x EE %u\n",
-        fsr, far, sid, global, rd(bar, 0x12c), rd(bar, 0x128));
-    if (!(fsr & 2) || (far & ~4095ull) != guard || sid != 0x1c01 || global) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 16 endpoint DMA guard blocked by owned SMMU context; SID 0x1c01 confirmed\n");
     return true;
 }
 static uint32_t wifi_crc32(const uint8_t *data, unsigned count) {
@@ -773,20 +678,17 @@ static uint32_t wifi_crc32(const uint8_t *data, unsigned count) {
     return ~crc;
 }
 extern const uint8_t *darwin_image_file(const char *, const char *, uint64_t *, int *);
-static bool firmware_probe(void) {
+static bool firmware_bhi_load(void) {
     uint64_t size = 0;
     const uint8_t *firmware = darwin_image_file("fw", "amss.bin", &size, NULL);
-    /* The host verifies the full SHA-256 and requires a passed guard test on
-     * this exact kernel. Here also verify the bytes extracted from APFS. */
-    if (!firmware || size != 5236304 /* venus amss.bin */ || memcmp(firmware, "\177ELF", 4) ||
-        wifi_crc32(firmware, WIFI_DMA_SIZE) != 0xb163aa48u /* venus amss 512K prefix CRC32 */) {
-        darwin_tl("wifi-venus-lmd: original-device firmware missing or BHI prefix checksum mismatch\n");
+    if (!firmware || size != 5236304 || memcmp(firmware, "\177ELF", 4) ||
+        wifi_crc32(firmware, WIFI_DMA_SIZE) != 0xb163aa48u) {
+        darwin_tl("wifi-pcie: fw/amss.bin missing or BHI prefix checksum mismatch\n");
         return false;
     }
     memcpy((void *)dma_space.data, firmware, WIFI_DMA_SIZE);
-    if (wifi_crc32((const uint8_t *)dma_space.data, WIFI_DMA_SIZE) != 0xb163aa48u /* venus amss 512K prefix CRC32 */) { return false; }
+    if (wifi_crc32((const uint8_t *)dma_space.data, WIFI_DMA_SIZE) != 0xb163aa48u) { return false; }
     dma_flush(dma_space.data, WIFI_DMA_SIZE);
-    darwin_tl("wifi-venus-lmd: stage 17 transferring verified original-device BHI prefix, 524288 bytes\n");
     if (!bhi_request(WIFI_DMA_IOVA, WIFI_DMA_SIZE)) { return false; }
     uint32_t status = 0, ee = 0, fsr = 0, global = 0;
     bool ready = false;
@@ -797,10 +699,12 @@ static bool firmware_probe(void) {
         if ((status >> 30) == 2 && ee == 1) { ready = true; break; }
         pause_us(10000);
     }
-    darwin_tl("wifi-venus-lmd: BHI result status %#x EE %u MHI %#x FSR %#x global %#x error %#x\n",
-        status, ee, rd(bar, 0x48), fsr, global, rd(bar, 0x130));
-    if (!ready) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 17 BHI transfer complete; execution environment SBL; no SMMU fault\n");
+    if (!ready) {
+        darwin_tl("wifi-pcie: BHI failed status %#x EE %u MHI %#x FSR %#x global %#x error %#x\n",
+            status, ee, rd(bar, 0x48), fsr, global, rd(bar, 0x130));
+        return false;
+    }
+    darwin_tl("wifi-pcie: BHI transfer complete (EE=SBL)\n");
     return true;
 }
 /* Polling first: PCI MSI targets an owned mailbox, without a CPU IRQ handler.
@@ -818,7 +722,7 @@ static void mhi_write_address(unsigned offset, uint64_t value) {
 static bool mhi_dma_ok(void) {
     uint32_t fsr = rd(dma_space.cb, 0x58), global = rd(dma_space.mmio, 0x48);
     if (!(fsr & WIFI_FSR_FAULT) && !global) { return true; }
-    darwin_tl("wifi-venus-lmd: MHI DMA fault FSR %#x FAR %#llx global %#x\n", fsr, rd64(dma_space.cb + 0x60), global);
+    darwin_tl("wifi-pcie: MHI DMA fault FSR %#x FAR %#llx global %#x\n", fsr, rd64(dma_space.cb + 0x60), global);
     return false;
 }
 #define MHI_IPCR_MTU 32768u
@@ -832,12 +736,9 @@ static struct {
     unsigned tx_packets, tx_completed, rx_packets, hellos, services;
     uint64_t pending_command;
     uint32_t service_node, service_port, service_instance;
-    bool channels, hello_sent, capability_seen, capability_ok;
+    bool channels, hello_sent;
     uint8_t announcement[128];
     unsigned announcement_length;
-    unsigned transaction, message, response_result, response_error, memory_count;
-    bool response_seen, memory_ready;
-    struct { uint32_t size, type, configs; uint64_t address; } memory[16];
 } ipcr;
 static bool ipcr_transfer_event(unsigned channel, unsigned code, uint64_t pointer, unsigned length);
 static void mhi_context_address(vm_offset_t context, unsigned offset, uint64_t address) {
@@ -881,12 +782,9 @@ static bool ipcr_receive(const uint8_t *data, unsigned size) {
         if (header.source_port == 0xfffe) { header.source_port = QRTR_CONTROL_PORT; }
         if (header.dest_port == 0xfffe) { header.dest_port = QRTR_CONTROL_PORT; }
         offset = 16 + data[3];
-    } else { darwin_tl("wifi-venus-lmd: IPCR packet has unsupported QRTR version/length\n"); return false; }
+    } else { darwin_tl("wifi-pcie: IPCR packet has unsupported QRTR version/length\n"); return false; }
     if (offset > size || !header.size || header.size > size - offset) { return false; }
     ipcr.rx_packets++;
-    if (ipcr.rx_packets <= 20) {
-        darwin_tl("wifi-venus-lmd: QRTR packet type %u payload %u bytes\n", header.type, header.size);
-    }
     if (header.confirm) {
         struct wifi_pcie_qrtr_control resume = {7, {header.dest_node, header.dest_port, 0, 0}};
         if (!ipcr_qrtr_send(7, header.dest_port, header.source_node, header.source_port, &resume, sizeof(resume))) { return false; }
@@ -903,8 +801,6 @@ static bool ipcr_receive(const uint8_t *data, unsigned size) {
             }
         } else if (control.command == 4 && header.size >= sizeof(control)) {
             ipcr.services++;
-            darwin_tl("wifi-venus-lmd: QRTR service %#x version %u instance %u announced\n",
-                control.words[0], control.words[1] & 255, control.words[1] >> 8);
             if (control.words[0] == 0x45 && (control.words[1] & 255) == 1) {
                 ipcr.service_node = control.words[2]; ipcr.service_port = control.words[3];
                 ipcr.service_instance = control.words[1] >> 8;
@@ -912,59 +808,6 @@ static bool ipcr_receive(const uint8_t *data, unsigned size) {
                     memcpy(ipcr.announcement, data, size); ipcr.announcement_length = size;
                 }
             }
-        }
-    } else if (header.type == 1 && header.dest_port == 0x4000 &&
-        header.source_node == ipcr.service_node && header.source_port == ipcr.service_port) {
-        const uint8_t *qmi = data + offset;
-        if (header.size < 7) { return false; }
-        unsigned transaction = qmi[1] | (qmi[2] << 8), message = qmi[3] | (qmi[4] << 8);
-        unsigned payload = qmi[5] | (qmi[6] << 8);
-        if (payload != header.size - 7) { return false; }
-        darwin_tl("wifi-venus-lmd: QMI packet type %u transaction %u message %#x payload %u bytes\n", qmi[0], transaction, message, payload);
-        if (qmi[0] == 2 && transaction == ipcr.transaction && message == ipcr.message) {
-            unsigned at = 7;
-            while (at + 3 <= header.size) {
-                unsigned type = qmi[at], length = qmi[at + 1] | (qmi[at + 2] << 8); at += 3;
-                if (length > header.size - at) { return false; }
-                if (type == 2 && length == 4) {
-                    unsigned result = qmi[at] | (qmi[at + 1] << 8), error = qmi[at + 2] | (qmi[at + 3] << 8);
-                    ipcr.response_seen = true; ipcr.response_result = result; ipcr.response_error = error;
-                    darwin_tl("wifi-venus-lmd: WLFW response message %#x result %u error %u\n", message, result, error);
-                    if (message == 0x24) {
-                        ipcr.capability_seen = true; ipcr.capability_ok = result == 0 && error == 0;
-                        darwin_tl("wifi-venus-lmd: WLFW capability response result %u error %u\n", result, error);
-                    }
-                }
-                at += length;
-            }
-            if (at != header.size) { return false; }
-        } else if (qmi[0] == 4 && message == 0x35) {
-            unsigned at = 7;
-            while (at + 3 <= header.size) {
-                unsigned type = qmi[at], length = qmi[at + 1] | (qmi[at + 2] << 8); at += 3;
-                if (length > header.size - at) { return false; }
-                if (type == 1) {
-                    if (!length || !qmi[at] || qmi[at] > 16 || ipcr.memory_count) { return false; }
-                    unsigned count = qmi[at], pos = at + 1, end = at + length;
-                    for (unsigned i = 0; i < count; i++) {
-                        if (end - pos < 9) { return false; }
-                        memcpy(&ipcr.memory[i].size, qmi + pos, 4);
-                        memcpy(&ipcr.memory[i].type, qmi + pos + 4, 4);
-                        unsigned configs = qmi[pos + 8]; pos += 9;
-                        if (configs > 2 || configs * 13 > end - pos) { return false; }
-                        ipcr.memory[i].configs = configs; pos += configs * 13;
-                        darwin_tl("wifi-venus-lmd: WLFW memory request %u type %u bytes %u configs %u\n",
-                            i, ipcr.memory[i].type, ipcr.memory[i].size, configs);
-                    }
-                    if (pos != end) { return false; }
-                    ipcr.memory_count = count;
-                }
-                at += length;
-            }
-            if (at != header.size) { return false; }
-        } else if (qmi[0] == 4 && message == 0x37) {
-            ipcr.memory_ready = true;
-            darwin_tl("wifi-venus-lmd: WLFW firmware memory ready indication\n");
         }
     }
     return true;
@@ -979,7 +822,7 @@ static bool ipcr_transfer_event(unsigned channel, unsigned code, uint64_t pointe
         return true;
     }
     if ((code != 2 && code != 4) || !wifi_pcie_mhi_pointer_valid(pointer, base, 32)) {
-        darwin_tl("wifi-venus-lmd: IPCR transfer rejected channel %u code %u length %u\n", channel, code, length);
+        darwin_tl("wifi-pcie: IPCR transfer rejected channel %u code %u length %u\n", channel, code, length);
         return false;
     }
     unsigned index = (unsigned)((pointer - base) / 16);
@@ -1017,14 +860,7 @@ static bool mhi_events(void) {
             vm_offset_t context = dma_space.control + 0x800 + n * 44;
             uint64_t pointer = ((uint64_t)rd(context, 32) << 32) | rd(context, 28);
             if (!wifi_pcie_mhi_pointer_valid(pointer, base, mhi_ring_count[n])) {
-                darwin_tl("wifi-venus-lmd: MHI event ring %u invalid read pointer %#llx\n", n, pointer);
-                for (unsigned word = 0; word < 11; word++) {
-                    darwin_tl("wifi-venus-lmd: MHI context %u word %u = %#x\n", n, word, rd(context, 4 * word));
-                }
-                vm_offset_t event_base = dma_space.control + mhi_ring_offset[n];
-                darwin_tl("wifi-venus-lmd: MHI first event words %#x %#x %#x %#x next %#x %#x %#x %#x\n",
-                    rd(event_base, 0), rd(event_base, 4), rd(event_base, 8), rd(event_base, 12),
-                    rd(event_base, 16), rd(event_base, 20), rd(event_base, 24), rd(event_base, 28));
+                darwin_tl("wifi-pcie: MHI event ring %u invalid read pointer %#llx\n", n, pointer);
                 return false;
             }
             if (pointer == base + mhi.consumed[n] * 16) { break; }
@@ -1032,9 +868,6 @@ static bool mhi_events(void) {
                 mhi_ring_offset[n] + mhi.consumed[n] * 16);
             uint32_t word0 = event->word0, word1 = event->word1;
             unsigned type = (word1 >> 16) & 255, value = word0 >> 24;
-            if (mhi.events < 32) {
-                darwin_tl("wifi-venus-lmd: MHI event ring %u type %#x value %u channel %u\n", n, type, value, word1 >> 24);
-            }
             mhi.events++;
             if (type == 0x20) {
                 if (value == 2) { mhi.m0_seen = true; mhi.m0_events++; }
@@ -1045,14 +878,14 @@ static bool mhi_events(void) {
                 if (value == 3) { return false; } /* crash-dump environment */
             } else if (type == 0x21) {
                 if (!ipcr.pending_command || event->pointer != ipcr.pending_command || value != 1) {
-                    darwin_tl("wifi-venus-lmd: IPCR command completion mismatch code %u\n", value);
+                    darwin_tl("wifi-pcie: IPCR command completion mismatch code %u\n", value);
                     return false;
                 }
                 ipcr.command_code = value;
             } else if (type == 0x22) {
                 if (!ipcr_transfer_event(word1 >> 24, value, event->pointer, word0 & 0xffff)) { return false; }
             } else if (type != 0x50) {
-                darwin_tl("wifi-venus-lmd: unsupported MHI event type %#x\n", type);
+                darwin_tl("wifi-pcie: unsupported MHI event type %#x\n", type);
                 return false;
             }
             mhi.consumed[n] = wifi_pcie_mhi_next(mhi.consumed[n], mhi_ring_count[n]);
@@ -1077,7 +910,6 @@ static bool mhi_msi_prepare(void) {
         uint32_t cap = rd(config, next);
         if ((cap & 255) != 5) { next = (cap >> 8) & 255; continue; }
         uint32_t control = cap >> 16;
-        darwin_tl("wifi-venus-lmd: PCI MSI capability %#x control %#x\n", next, control);
         if ((control & 1) || ((control >> 1) & 7) < 2) { return false; }
         msi_offset = next; msi_old_control = control;
         msi_data_offset = next + ((control & 0x80) ? 12 : 8);
@@ -1095,7 +927,7 @@ static bool mhi_msi_prepare(void) {
         bool ok = ((rd(config, next) >> 16) & 0x71) == 0x21 &&
             rd(config, next + 4) == WIFI_MHI_IOVA + 0x1800 &&
             (!(control & 0x80) || !rd(config, next + 8));
-        darwin_tl("wifi-venus-lmd: PCI MSI owned-mailbox configuration %s; four vectors, CPU IRQ disabled\n", ok ? "verified" : "failed");
+        if (!ok) { darwin_tl("wifi-pcie: PCI MSI mailbox configuration failed\n"); }
         return ok;
     }
     return false;
@@ -1108,13 +940,10 @@ static bool mhi_ready(void) {
     mhi.channel_db = rd(bar, 0x18); mhi.event_db = rd(bar, 0x20);
     if (mhi.channel_db < 0x100 || mhi.channel_db > 0x1ff000 || (mhi.channel_db & 7) ||
         mhi.event_db < 0x100 || mhi.event_db > 0x1ff000 || (mhi.event_db & 7)) { return false; }
-    darwin_tl("wifi-venus-lmd: MHI control alias physical %#llx cached physical %#llx next %#llx\n",
-        kvtophys(dma_space.control), kvtophys(dma_space.extra), kvtophys(dma_space.extra + 0x3000));
     volatile struct wifi_pcie_mhi_context *channels = (void *)dma_space.control;
     volatile struct wifi_pcie_mhi_context *events = (void *)(dma_space.control + 0x800);
     volatile struct wifi_pcie_mhi_context *command = (void *)(dma_space.control + 0xc00);
-    /* IPCR is channel pair 20/21 in this board's original MHI configuration.
-     * Leave all channels disabled until a later explicit START command. */
+    /* IPCR is channel pair 20/21; channels stay disabled until START. */
     channels[20].type = 1; channels[20].index = 1;
     channels[21].type = 2; channels[21].index = 1;
     for (unsigned i = 0; i < 3; i++) {
@@ -1130,12 +959,9 @@ static bool mhi_ready(void) {
     __asm__ volatile("dsb sy" ::: "memory");
     for (unsigned n = 0; n < 3; n++) {
         vm_offset_t context = dma_space.control + 0x800 + n * 44;
-        darwin_tl("wifi-venus-lmd: MHI context %u before publish cfg/type/index %#x/%#x/%#x base %#x:%#x len %#x:%#x rp %#x:%#x wp %#x:%#x\n",
-            n, rd(context, 0), rd(context, 4), rd(context, 8), rd(context, 16), rd(context, 12),
-            rd(context, 24), rd(context, 20), rd(context, 32), rd(context, 28), rd(context, 40), rd(context, 36));
         if (rd(context, 12) != WIFI_MHI_IOVA + mhi_ring_offset[n] || rd(context, 16) != 0 ||
             rd(context, 28) != WIFI_MHI_IOVA + mhi_ring_offset[n] || rd(context, 32) != 0) {
-            darwin_tl("wifi-venus-lmd: MHI context readback before publish failed\n");
+            darwin_tl("wifi-pcie: MHI context readback failed\n");
             return false;
         }
     }
@@ -1144,8 +970,7 @@ static bool mhi_ready(void) {
     mhi_write_address(0x60, WIFI_MHI_IOVA + 0x800);
     mhi_write_address(0x68, WIFI_MHI_IOVA + 0xc00);
     wr(bar + 0x10, (rd(bar, 0x10) & 0xffff) | (3u << 16));
-    /* Match the original board's advertised MHI window. This advertises
-     * addresses only: SMMU still maps just our two bounded allocations. */
+    /* Advertise MHI window; SMMU still maps only our bounded allocations. */
     mhi_write_address(0x80, 0xa0000000ull);
     mhi_write_address(0x88, 0xb0000000ull);
     mhi_write_address(0x98, 0xa0000000ull);
@@ -1153,7 +978,6 @@ static bool mhi_ready(void) {
     if (rd(bar, 0x58) != WIFI_MHI_IOVA || rd(bar, 0x60) != WIFI_MHI_IOVA + 0x800 ||
         ((rd(bar, 0x10) >> 16) & 0xffff) != 3) { return false; }
     for (unsigned i = 0; i < 3; i++) { mhi_write_address(mhi.event_db + i * 8, events[i].write); }
-    darwin_tl("wifi-venus-lmd: MHI contexts published NER 3 CHDB %#x ERDB %#x CFG %#x VER %#x; requesting M0\n", mhi.channel_db, mhi.event_db, rd(bar, 0x10), rd(bar, 8));
     wr(bar + 0x38, 2u << 8);
     mhi_write_address(mhi.channel_db + 127 * 8, 1); /* keep firmware awake */
     bool ready = false;
@@ -1164,23 +988,23 @@ static bool mhi_ready(void) {
         if (((status >> 8) & 255) == 2 && mhi.m0_seen) { ready = true; break; }
         pause_us(1000);
     }
-    darwin_tl("wifi-venus-lmd: MHI ready result status %#x EE %u events %u M0events %u EEevents %u FSR %#x global %#x\n",
-        rd(bar, 0x48), rd(bar, 0x128), mhi.events, mhi.m0_events, mhi.ee_events,
-        rd(dma_space.cb, 0x58), rd(dma_space.mmio, 0x48));
-    darwin_tl("wifi-venus-lmd: MHI MSI mailbox %#x\n", rd(dma_space.control, 0x1800));
-    if (!ready || !mhi_dma_ok()) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 18 MHI M0 confirmed by device-written event; polling transport ready\n");
+    if (!ready || !mhi_dma_ok()) {
+        darwin_tl("wifi-pcie: MHI M0 failed status %#x EE %u events %u FSR %#x global %#x\n",
+            rd(bar, 0x48), rd(bar, 0x128), mhi.events, rd(dma_space.cb, 0x58), rd(dma_space.mmio, 0x48));
+        return false;
+    }
+    darwin_tl("wifi-pcie: MHI M0 ready (events %u)\n", mhi.events);
     return true;
 }
 static bool mhi_full_firmware(void) {
     uint64_t size = 0;
     const uint8_t *image = darwin_image_file("fw", "amss.bin", &size, NULL);
-    if (!image || size != 5236304 /* venus amss.bin */ || wifi_crc32(image, size) != 0xb4376a2au /* venus amss.bin full CRC32 */) { return false; }
+    if (!image || size != 5236304 || wifi_crc32(image, size) != 0xb4376a2au) { return false; }
     unsigned bhie = rd(bar, 0x2c);
     if (bhie < 0x100 || bhie > 0x1fff00 || bhie & 3) { return false; }
     vm_offset_t copy = dma_space.extra + 0x20000;
     memcpy((void *)copy, image, size);
-    if (wifi_crc32((const uint8_t *)copy, size) != 0xb4376a2au /* venus amss.bin full CRC32 */) { return false; }
+    if (wifi_crc32((const uint8_t *)copy, size) != 0xb4376a2au) { return false; }
     dma_flush(copy, size);
     volatile struct wifi_pcie_bhie_vector *vectors = (void *)(dma_space.control + 0x1000);
     unsigned count = 0;
@@ -1190,7 +1014,6 @@ static bool mhi_full_firmware(void) {
         count++;
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    darwin_tl("wifi-venus-lmd: stage 19 BHIE original firmware %u bytes, %u vectors, offset %#x\n", (unsigned)size, count, bhie);
     mhi_write_address(bhie + 0x2c, WIFI_MHI_IOVA + 0x1000);
     wr(bar + bhie + 0x34, count * sizeof(*vectors));
     wr(bar + bhie + 0x3c, (rd(bar, bhie + 0x3c) & 0xc0000000u) | 2);
@@ -1202,11 +1025,12 @@ static bool mhi_full_firmware(void) {
         if ((status >> 30) == 2 && (ee == 2 || ee == 4) && mhi.mission_seen) { complete = true; break; }
         pause_us(1000);
     }
-    darwin_tl("wifi-venus-lmd: BHIE result status %#x EE %u MHI %#x events %u mission_event %u FSR %#x global %#x\n",
-        rd(bar, bhie + 0x44), rd(bar, 0x128), rd(bar, 0x48), mhi.events, mhi.mission_seen,
-        rd(dma_space.cb, 0x58), rd(dma_space.mmio, 0x48));
-    if (!complete || !mhi_dma_ok()) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 19 full firmware running; mission environment confirmed by event; no SMMU fault\n");
+    if (!complete || !mhi_dma_ok()) {
+        darwin_tl("wifi-pcie: BHIE failed status %#x EE %u MHI %#x FSR %#x global %#x\n",
+            rd(bar, bhie + 0x44), rd(bar, 0x128), rd(bar, 0x48), rd(dma_space.cb, 0x58), rd(dma_space.mmio, 0x48));
+        return false;
+    }
+    darwin_tl("wifi-pcie: BHIE complete (%u bytes, mission mode)\n", (unsigned)size);
     return true;
 }
 static bool ipcr_start_command(unsigned channel) {
@@ -1224,27 +1048,10 @@ static bool ipcr_start_command(unsigned channel) {
         if (!mhi_events()) { return false; }
         pause_us(1000);
     }
-    darwin_tl("wifi-venus-lmd: IPCR channel %u START completion %u\n", channel, ipcr.command_code);
     ipcr.pending_command = 0;
     return ipcr.command_code == 1;
 }
-static bool ipcr_qmi_request(unsigned message, const void *payload, unsigned length) {
-    uint8_t request[192] = {0};
-    if (length > sizeof(request) - 7 || ipcr.transaction == 0xffff) { return false; }
-    unsigned transaction = ++ipcr.transaction;
-    ipcr.message = message; ipcr.response_seen = false;
-    request[1] = transaction; request[2] = transaction >> 8;
-    request[3] = message; request[4] = message >> 8;
-    request[5] = length; request[6] = length >> 8;
-    if (length) { memcpy(request + 7, payload, length); }
-    if (!ipcr_qrtr_send(1, 0x4000, ipcr.service_node, ipcr.service_port, request, length + 7)) { return false; }
-    for (unsigned i = 0; i < 5000 && !ipcr.response_seen; i++) {
-        if (!mhi_events()) { return false; }
-        pause_us(1000);
-    }
-    return ipcr.response_seen && !ipcr.response_result && !ipcr.response_error;
-}
-static bool ipcr_probe(unsigned step) {
+static bool ipcr_start(void) {
     if (!mhi.mission_seen || (rd(bar, 0x128) != 2 && rd(bar, 0x128) != 4)) { return false; }
     for (unsigned channel = 20; channel <= 21; channel++) {
         vm_offset_t context = dma_space.control + channel * 44;
@@ -1272,64 +1079,17 @@ static bool ipcr_probe(unsigned step) {
         if (ipcr.service_port && ipcr.tx_completed && ipcr.rx_packets) { ready = true; break; }
         pause_us(1000);
     }
-    darwin_tl("wifi-venus-lmd: IPCR result tx %u completed %u rx %u hellos %u services %u WLFW %u instance %u FSR %#x global %#x\n",
-        ipcr.tx_packets, ipcr.tx_completed, ipcr.rx_packets, ipcr.hellos, ipcr.services,
-        ipcr.service_port != 0, ipcr.service_instance, rd(dma_space.cb, 0x58), rd(dma_space.mmio, 0x48));
-    if (!ready || !mhi_dma_ok()) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 20 IPCR channels 20/21 active; QRTR bidirectional and WLFW service found\n");
-    if (step == 20 || step >= 22) { return true; }
-    /* WLFW requires the client registration and host capabilities before a
-     * target capability query. Subscribe to the PCIe memory handshake. */
-    static const uint8_t registration[] = {
-        0x15,4,0, 0x4c,0x45,0x4e,0x4b, /* kernel client */
-        0x16,1,0,1, 0x17,1,0,1, 0x18,1,0,1, 0x1b,1,0,1
-    };
-    static const uint8_t host[] = {
-        0x10,4,0,1,0,0,0, /* one client */
-        0x14,1,0,1, /* board data */
-        0x16,1,0,1, 0x17,1,0,1, /* original M3 image/cache */
-        0x1a,1,0,0 /* calibration not yet done */
-    };
-    if (!ipcr_qmi_request(0x20, registration, sizeof(registration)) ||
-        !ipcr_qmi_request(0x34, host, sizeof(host))) { return false; }
-    for (unsigned i = 0; i < 2000 && !ipcr.memory_count && !ipcr.memory_ready; i++) {
-        if (!mhi_events()) { return false; }
-        pause_us(1000);
+    if (!ready || !mhi_dma_ok()) {
+        darwin_tl("wifi-pcie: IPCR discovery failed tx %u/%u rx %u services %u\n",
+            ipcr.tx_packets, ipcr.tx_completed, ipcr.rx_packets, ipcr.services);
+        return false;
     }
-    if (ipcr.memory_count) {
-        uint8_t response[4 + 17 * 8] = {1, 0, 0, 0};
-        if (ipcr.memory_count > 8) { return false; }
-        unsigned length = 1 + 17 * ipcr.memory_count;
-        response[1] = length; response[2] = length >> 8; response[3] = ipcr.memory_count;
-        for (unsigned i = 0; i < ipcr.memory_count; i++) {
-            vm_offset_t memory = 0;
-            if (ipcr.memory[i].configs || (ipcr.memory[i].type != 1 && ipcr.memory[i].type != 4) ||
-                !dma_allocate(ipcr.memory[i].size, false, &memory, &ipcr.memory[i].address)) { return false; }
-            memcpy(response + 4 + 17 * i, &ipcr.memory[i].address, 8);
-            memcpy(response + 12 + 17 * i, &ipcr.memory[i].size, 4);
-            memcpy(response + 16 + 17 * i, &ipcr.memory[i].type, 4);
-        }
-        if (!ipcr_qmi_request(0x36, response, length + 3)) { return false; }
-        for (unsigned i = 0; i < 10000 && !ipcr.memory_ready; i++) {
-            if (!mhi_events()) { return false; }
-            pause_us(1000);
-        }
-        if (!ipcr.memory_ready) { return false; }
-    }
-    if (!ipcr_qmi_request(0x24, NULL, 0)) { return false; }
-    darwin_tl("wifi-venus-lmd: QMI result response %u success %u tx_completed %u rx %u FSR %#x global %#x\n",
-        ipcr.capability_seen, ipcr.capability_ok, ipcr.tx_completed, ipcr.rx_packets,
-        rd(dma_space.cb, 0x58), rd(dma_space.mmio, 0x48));
-    if (!ipcr.capability_seen || !ipcr.capability_ok || !mhi_dma_ok()) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 21 WLFW capability request/response successful over QMI; no SMMU fault\n");
+    darwin_tl("wifi-pcie: IPCR 20/21 active, WLFW service instance %u ready\n", ipcr.service_instance);
     return true;
 }
 
-static unsigned darwin_wifi_pcie_driver_mode(void) {
-    return driver_runtime.enabled ? wifi_mode : 0;
-}
 bool darwin_wifi_pcie_ready(void) {
-    return darwin_wifi_pcie_driver_mode() != 0 && !driver_runtime.failed;
+    return driver_runtime.enabled && !driver_runtime.failed;
 }
 uint32_t darwin_wifi_pcie_option(const char *name) {
     uint32_t value = 0;
@@ -1341,23 +1101,21 @@ uint32_t darwin_wifi_pcie_option(const char *name) {
         if (PE_parse_boot_argn("wifi_loud", &value, sizeof(value)) && value != 0) {
             return 0;
         }
-        return pcie_whole ? 1 : 0;
+        return 1;
     }
     if (PE_parse_boot_argn(name, &value, sizeof(value))) {
         return value;
     }
-    if (darwin_wifi_pcie_driver_mode() != 0) {
+    if (driver_runtime.enabled) {
         if (strcmp(name, "wifi_lx") == 0) { return 2; }
         if (strcmp(name, "wifi_irq") == 0) { return 0; }
         if (strcmp(name, "wifi_ba") == 0) { return 1; }
         if (strcmp(name, "wifi_wide") == 0) { return 1; }
-        if (strcmp(name, "wifi_scan") == 0) { return wifi_mode == 23 ? 1 : 0; }
-        uint32_t join = 0, hold = 0;
-        PE_parse_boot_argn("venus_lmd_join", &join, sizeof(join));
-        PE_parse_boot_argn("venus_lmd_hold", &hold, sizeof(hold));
-        if (strcmp(name, "wifi_station") == 0) { return (wifi_mode == 24 && !join) ? 1 : 0; }
-        if (strcmp(name, "wifi_join") == 0) { return (wifi_mode == 24 && join) ? 1 : 0; }
-        if (strcmp(name, "wifi_hold") == 0) { return hold; }
+        if (strcmp(name, "wifi_station") == 0) {
+            uint32_t join = 0;
+            PE_parse_boot_argn("wifi_join", &join, sizeof(join));
+            return join ? 0 : 1;
+        }
     }
     return 0;
 }
@@ -1365,7 +1123,7 @@ void *darwin_wifi_pcie_driver_memory(unsigned long size, unsigned long long *iov
     vm_offset_t memory = 0;
     uint64_t address = 0;
 
-    if (!darwin_wifi_pcie_driver_mode() || driver_runtime.failed || size > 64u * 1024 * 1024 ||
+    if (!driver_runtime.enabled || driver_runtime.failed || size > 64u * 1024 * 1024 ||
         !dma_allocate((unsigned)size, true, &memory, &address)) {
         return NULL;
     }
@@ -1378,7 +1136,7 @@ const uint8_t *darwin_wifi_pcie_driver_file(const char *name, uint64_t *size) {
     const char *file, *mapped = NULL;
     const uint8_t *data;
 
-    if (!darwin_wifi_pcie_driver_mode() || strncmp(name, fw_prefix, sizeof(fw_prefix) - 1) != 0) {
+    if (!driver_runtime.enabled || strncmp(name, fw_prefix, sizeof(fw_prefix) - 1) != 0) {
         return NULL;
     }
     file = name + sizeof(fw_prefix) - 1;
@@ -1395,14 +1153,14 @@ const uint8_t *darwin_wifi_pcie_driver_file(const char *name, uint64_t *size) {
     if (!data || !*size || *size > 1024 * 1024) {
         return NULL;
     }
-    darwin_tl("wifi-venus-lmd: ath11k firmware file %s (%s) bytes %u\n", file, mapped, (unsigned)*size);
+    darwin_tl("wifi-pcie: ath11k firmware file %s (%s) bytes %u\n", file, mapped, (unsigned)*size);
     return data;
 }
 void *darwin_wifi_pcie_driver_bar(void) {
-    return darwin_wifi_pcie_driver_mode() ? (void *)bar : NULL;
+    return driver_runtime.enabled ? (void *)bar : NULL;
 }
 static bool driver_window(uint32_t offset, unsigned *windowed) {
-    if (!darwin_wifi_pcie_driver_mode() || driver_runtime.failed || !bar || (offset & 3) || offset >= 0x2000000) {
+    if (!driver_runtime.enabled || driver_runtime.failed || !bar || (offset & 3) || offset >= 0x2000000) {
         return false;
     }
     if (offset < 0x80000) { *windowed = offset; return true; }
@@ -1538,7 +1296,7 @@ static void driver_quiesce(void) {
     lck_mtx_unlock(&wifi_pcie_mhi_lock);
     if (driver_runtime.running) {
         dma_space.retain_pages = true;
-        darwin_tl("wifi-venus-lmd: driver worker stop timed out; DMA pages retained\n");
+        darwin_tl("wifi-pcie: driver worker stop timed out; DMA pages retained\n");
         return;
     }
     if (driver_runtime.attached) {
@@ -1553,7 +1311,7 @@ static void driver_quiesce(void) {
     driver_runtime.last = NULL;
     driver_runtime.queued = 0;
 }
-static bool driver_probe(void) {
+static bool driver_start(void) {
     thread_t thread;
 
     if (!ipcr.announcement_length || !darwin_wifi_pcie_qrtr_attach(driver_send)) { return false; }
@@ -1569,32 +1327,27 @@ static bool driver_probe(void) {
     driver_runtime.called = true;
     int result = darwin_lx_start();
     bool ok = result == 0 && !driver_runtime.failed && mhi_dma_ok();
-    darwin_tl("wifi-venus-lmd: ath11k driver result %d transport_failed %u FSR %#x global %#x\n",
-        result, driver_runtime.failed, rd(dma_space.cb, 0x58), rd(dma_space.mmio, 0x48));
-    if (ok) { darwin_tl("wifi-venus-lmd: stage 22 QCA6490 major-1 ath11k startup completed\n"); }
+    darwin_tl("wifi-pcie: ath11k startup %s (rc=%d failed=%u FSR=%#x global=%#x)\n",
+        ok ? "ready" : "failed", result, driver_runtime.failed,
+        rd(dma_space.cb, 0x58), rd(dma_space.mmio, 0x48));
     return ok;
 }
-static bool mhi_probe(unsigned step) {
-    if (!mhi_ready()) { return false; }
-    if (step == 18) { return true; }
-    if (!mhi_full_firmware()) { return false; }
-    if (step == 19) { return true; }
-    if (!ipcr_probe(step)) { return false; }
-    return step < 22 || driver_probe();
-}
-static bool power_root(unsigned step) {
+static bool pcie_bringup(const struct darwin_board *board) {
+    const uint32_t config_phys = board->pcie.config;
+    const uint32_t bar_phys = board->pcie.bar;
+    const uint32_t bar_mem_window = ((bar_phys + 0x1fffffu) & 0xfff00000u) | ((bar_phys >> 16) & 0xfff0u);
+
+    gcc = ml_io_map_unmappable(board->clocks.gcc, 0x100000, VM_WIMG_IO);
+    pins = ml_io_map_unmappable(board->pins.tlmm, 0x100000, VM_WIMG_IO);
+    if (!gcc || !pins) { return false; }
     if (!(rd(gcc, 0x6b024) & (1u << 31))) {
-        darwin_tl("wifi-venus-lmd: root already clocked; refusing reset/power experiment\n");
+        darwin_tl("wifi-pcie: root already clocked; refusing bring-up\n");
         return false;
     }
     if (!darwin_wifi_pcie_radio_supply_on("ldob6", 1200) || !darwin_wifi_pcie_radio_supply_on("ldob5", 880)) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 2 rails complete\n");
-    if (step == 2) { return true; }
     change_gcc(0x52128, 1, 0);
     if (!wait_mask(gcc, 0x6b004, 1u << 31, 1u << 31)) { return false; }
     change_gcc(0x6b004, 1u << 11, 1u << 11);
-    darwin_tl("wifi-venus-lmd: stage 3 power-domain complete\n");
-    if (step == 3) { return true; }
     change_gcc(0x6b054, 3, 0);
     change_gcc(0x6b05c, 0x371f, 1);
     wr(gcc + 0x6b058, rd(gcc, 0x6b058) | 1);
@@ -1605,9 +1358,6 @@ static bool power_root(unsigned step) {
     change_gcc(0x52008, 0x2f, 0x2f);
     if (!wait_mask(gcc, 0x6b024, 1u << 31, 0) || !wait_mask(gcc, 0x6b014, 1u << 31, 0) ||
         !wait_mask(gcc, 0x6b028, 1u << 31, 0) || !wait_mask(gcc, 0x6b038, 1u << 31, 0)) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 4 clocks complete M/S/CFG %#x/%#x/%#x\n",
-        rd(gcc, 0x6b01c), rd(gcc, 0x6b014), rd(gcc, 0x6b024));
-    if (step == 4) { return true; }
     perst_cfg = rd(pins, 94 * 0x1000); perst_io = rd(pins, 94 * 0x1000 + 4);
     perst_saved = true;
     wr(pins + 94 * 0x1000 + 4, perst_io & ~2u);
@@ -1615,12 +1365,9 @@ static bool power_root(unsigned step) {
     pause_us(1000);
     change_gcc(0x6b000, 1, 1); pause_us(1000); change_gcc(0x6b000, 1, 0);
     change_gcc(0x6c01c, 1, 1); pause_us(1000); change_gcc(0x6c01c, 1, 0);
-    darwin_tl("wifi-venus-lmd: stage 5 resets complete\n");
-    if (step == 5) { return true; }
-    parf = ml_io_map_unmappable(0x1c00000, 0x3000, VM_WIMG_IO);
-    dbi = ml_io_map_unmappable(0x60000000, 0x2000, VM_WIMG_IO);
+    parf = ml_io_map_unmappable(board->pcie.parf, 0x3000, VM_WIMG_IO);
+    dbi = ml_io_map_unmappable(board->pcie.dbi, 0x2000, VM_WIMG_IO);
     if (!parf || !dbi) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 6 reading PARF first %#x\n", rd(parf, 0));
     change_parf(0x1000, 4);
     change_parf(0x40, rd(parf, 0x40) & ~1u);
     change_parf(0x350, 0);
@@ -1628,11 +1375,8 @@ static bool power_root(unsigned step) {
     change_parf(0x174, rd(parf, 0x174) | (1u << 4));
     change_parf(0x358, 0x4000000);
     change_parf(0x1a8, rd(parf, 0x1a8) | (1u << 31));
-    darwin_tl("wifi-venus-lmd: stage 6 controller routing complete; DBI not yet read\n");
-    if (step == 6) { return true; }
-    phy = ml_io_map_unmappable(0x1c06000, 0x2000, VM_WIMG_IO);
+    phy = ml_io_map_unmappable(board->pcie.phy, 0x2000, VM_WIMG_IO);
     if (!phy) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 7 programming board PHY sequence\n");
     phy_started = true;
     for (unsigned i = 0; i < sizeof(wifi_pcie_phy) / sizeof(wifi_pcie_phy[0]); i++) {
         wr(phy + wifi_pcie_phy[i].offset, wifi_pcie_phy[i].value);
@@ -1640,15 +1384,13 @@ static bool power_root(unsigned step) {
     pause_us(1000);
     change_gcc(0x52008, 1u << 4, 1u << 4);
     if (!wait_mask(phy, 0x214, 1u << 6, 0)) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 7 PHY ready status %#x PIPE %#x; PERST held low\n", rd(phy, 0x214), rd(gcc, 0x6b030));
-    if (step == 7) { return true; }
     uint32_t id = rd(dbi, 0);
-    darwin_tl("wifi-venus-lmd: powered root id %#x command %#x link %#x PARF %#x\n",
-        id, rd(dbi, 4), rd(dbi, 0x80), rd(parf, 0));
-    if (id != 0x010c17cb) { return false; }
-    if (step == 8) { return true; }
+    if (id != 0x010c17cb) {
+        darwin_tl("wifi-pcie: unexpected root complex id %#x\n", id);
+        return false;
+    }
     if ((rd(pins, 64 * 0x1000 + 4) | rd(pins, 65 * 0x1000 + 4)) & 1) {
-        darwin_tl("wifi-venus-lmd: radio already enabled; refusing shared power experiment\n");
+        darwin_tl("wifi-pcie: radio already enabled; refusing bring-up\n");
         return false;
     }
     if (!darwin_wifi_pcie_radio_supply_on("smpb10", 1800) || !darwin_wifi_pcie_radio_supply_on("ldoe7", 2800) ||
@@ -1663,8 +1405,6 @@ static bool power_root(unsigned step) {
     wr(pins + 64 * 0x1000, (radio_cfg & ~0x3ffu) | 0x303);
     pause_us(1000);
     if (!(rd(pins, 64 * 0x1000 + 4) & 1)) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 9 radio rails and WLAN_EN ready; PERST held low\n");
-    if (step == 9) { return true; }
     change_dbi(0xa0, (rd(dbi, 0xa0) & ~0xfu) | 1, true);
     change_dbi(0x80, rd(dbi, 0x80) & ~3u, true);
     pause_us(10000);
@@ -1677,148 +1417,92 @@ static bool power_root(unsigned step) {
         if ((rd(dbi, 0xf28) & (1u << 10)) && (rd(dbi, 0x80) & (1u << 29))) { linked = true; break; }
         pause_us(5000);
     }
-    darwin_tl("wifi-venus-lmd: link %s ELBI %#x status %#x LTSSM %#x\n",
-        linked ? "up" : "timeout", rd(dbi, 0xf28), rd(dbi, 0x80), rd(parf, 0x1b0));
-    if (!linked) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 10 PCIe link ready; DMA disabled\n");
-    if (step == 10) { return true; }
-    config = ml_io_map_unmappable(0x60100000, 0x1000, VM_WIMG_IO);
+    if (!linked) {
+        darwin_tl("wifi-pcie: link timeout ELBI %#x status %#x LTSSM %#x\n",
+            rd(dbi, 0xf28), rd(dbi, 0x80), rd(parf, 0x1b0));
+        return false;
+    }
+    config = ml_io_map_unmappable(config_phys, 0x1000, VM_WIMG_IO);
     if (!config || (rd(dbi, 0x1004) & (1u << 31))) { return false; }
     change_dbi(0x18, (rd(dbi, 0x18) & 0xff000000u) | 0x010100, false);
     for (unsigned i = 0; i < 7; i++) { iatu_values[0][i] = rd(dbi, 0x1000 + 4 * i); }
     iatu_count = 1;
     wr(dbi + 0x1004, 0);
     wr(dbi + 0x1000, 4);
-    wr(dbi + 0x1008, 0x60100000); wr(dbi + 0x100c, 0);
-    wr(dbi + 0x1010, 0x60100fff); wr(dbi + 0x1014, 0x01000000); wr(dbi + 0x1018, 0);
+    wr(dbi + 0x1008, config_phys); wr(dbi + 0x100c, 0);
+    wr(dbi + 0x1010, config_phys + 0xfffu); wr(dbi + 0x1014, 0x01000000); wr(dbi + 0x1018, 0);
     wr(dbi + 0x1004, 1u << 31);
     if (!wait_mask(dbi, 0x1004, 1u << 31, 1u << 31)) { return false; }
     pause_us(1000);
-    uint32_t endpoint = rd(config, 0), command = rd(config, 4), revision = rd(config, 8);
-    darwin_tl("wifi-venus-lmd: endpoint id %#x command %#x class/revision %#x\n", endpoint, command, revision);
-    if (endpoint != 0x110317cb || (command & 4)) { return false; }
-    if (step == 11) { return true; }
+    uint32_t endpoint = rd(config, 0), command = rd(config, 4);
+    if (endpoint != 0x110317cb || (command & 4)) {
+        darwin_tl("wifi-pcie: unexpected endpoint id %#x command %#x\n", endpoint, command);
+        return false;
+    }
     if (rd(dbi, 0x1204) & (1u << 31)) { return false; }
-    bar = ml_io_map_unmappable(0x60400000, 0x200000, VM_WIMG_IO);
+    bar = ml_io_map_unmappable(bar_phys, 0x200000, VM_WIMG_IO);
     if (!bar) { return false; }
     bar0_old = rd(config, 0x10); bar1_old = rd(config, 0x14); endpoint_command_old = command & 0xffff;
     if ((bar0_old & 7) != 4) {
-        darwin_tl("wifi-venus-lmd: unexpected BAR type %#x; mapping refused\n", bar0_old & 15);
+        darwin_tl("wifi-pcie: unexpected BAR type %#x\n", bar0_old & 15);
         return false;
     }
     bar_saved = true;
-    wr(config + 0x10, 0x60400000 | (bar0_old & 15)); wr(config + 0x14, 0);
-    change_dbi(0x20, 0x60506040, false);
+    wr(config + 0x10, bar_phys | (bar0_old & 15)); wr(config + 0x14, 0);
+    change_dbi(0x20, bar_mem_window, false);
     change_dbi(4, (rd(dbi, 4) & ~4u) | 2, true);
     for (unsigned i = 0; i < 7; i++) { iatu_values[1][i] = rd(dbi, 0x1200 + 4 * i); }
     iatu_count = 2;
     wr(dbi + 0x1204, 0); wr(dbi + 0x1200, 0);
-    wr(dbi + 0x1208, 0x60400000); wr(dbi + 0x120c, 0); wr(dbi + 0x1210, 0x605fffff);
-    wr(dbi + 0x1214, 0x60400000); wr(dbi + 0x1218, 0); wr(dbi + 0x1204, 1u << 31);
+    wr(dbi + 0x1208, bar_phys); wr(dbi + 0x120c, 0); wr(dbi + 0x1210, bar_phys + 0x1fffffu);
+    wr(dbi + 0x1214, bar_phys); wr(dbi + 0x1218, 0); wr(dbi + 0x1204, 1u << 31);
     if (!wait_mask(dbi, 0x1204, 1u << 31, 1u << 31)) { return false; }
     wr16(config + 4, (endpoint_command_old & ~4u) | 2);
     pause_us(1000);
     if (rd(config, 4) & 4) { return false; }
-    uint32_t hw = rd(bar, 0x224), length = rd(bar, 0), version = rd(bar, 8);
-    uint32_t bhi = rd(bar, 0x28), bhie = rd(bar, 0x2c), status = rd(bar, 0x48);
-    darwin_tl("wifi-venus-lmd: BAR TCSR version %#x (major %u minor %#x) MHI len %#x version %#x status %#x BHI %#x BHIE %#x\n",
-        hw, (hw >> 8) & 15, hw & 255, length, version, status, bhi, bhie);
+    uint32_t hw = rd(bar, 0x224), length = rd(bar, 0), bhi = rd(bar, 0x28);
     if (hw == 0 || hw == ~0u || !length || length == ~0u || !bhi || bhi > 0x1fff80 || (bhi & 3)) { return false; }
-    uint32_t ee = rd(bar, bhi + 0x28), boot_status = rd(bar, bhi + 0x2c);
-    darwin_tl("wifi-venus-lmd: BHI execution environment %u status %#x; no firmware transfer\n", ee, boot_status);
-    if (ee > 6) { return false; }
-    darwin_tl("wifi-venus-lmd: stage 12 BAR/MHI registers readable; endpoint bus master disabled\n");
-    if (step == 12) { return true; }
-    vm_offset_t smmu = ml_io_map_unmappable(0x15000000, 0x2000, VM_WIMG_IO);
-    if (!smmu) { return false; }
-    uint32_t scr0 = rd(smmu, 0), idr0 = rd(smmu, 0x20), idr1 = rd(smmu, 0x24);
-    unsigned matches = idr0 & 255, valid = 0, covering = 0;
-    if (scr0 == ~0u || !matches || matches > 255) { return false; }
-    darwin_tl("wifi-venus-lmd: Apps SMMU control %#x idr0 %#x idr1 %#x\n", scr0, idr0, idr1);
-    for (unsigned i = 0; i < matches; i++) {
-        uint32_t smr = rd(smmu, 0x800 + 4 * i), s2cr = rd(smmu, 0xc00 + 4 * i);
-        bool wide = (scr0 & (1u << 3)) != 0;
-        if (!(wide ? s2cr & (1u << 10) : smr & (1u << 31))) { continue; }
-        valid++;
-        uint32_t stream = smr & (wide ? 0xffff : 0x7fff), mask = (smr >> 16) & (wide ? 0xffff : 0x7fff);
-        if (((stream ^ 0x1c01) & ~mask) == 0) {
-            covering++;
-            darwin_tl("wifi-venus-lmd: SMMU match %u stream %#x mask %#x s2cr %#x\n", i, stream, mask, s2cr);
-        }
-    }
-    darwin_tl("wifi-venus-lmd: stage 13 SMMU survey complete; %u/%u matches used, %u cover endpoint; SMMU writes=0\n", valid, matches, covering);
-    if (step == 13) { return true; }
-    if (covering || !route_endpoint()) { return false; }
-    if (step == 14) { return true; }
-    if (!dma_prepare(step >= 18)) { return false; }
-    if (step == 15) { return true; }
-    if (step == 16) { return dma_fault_probe(); }
-    if (!firmware_probe()) { return false; }
-    return step == 17 || mhi_probe(step);
+    if (rd(bar, bhi + 0x28) > 6) { return false; }
+    darwin_tl("wifi-pcie: PCIe link up, QCA6490 TCSR %#x BAR mapped at %#x\n", hw, bar_phys);
+    return route_endpoint() && dma_prepare(board) && firmware_bhi_load() &&
+        mhi_ready() && mhi_full_firmware() && ipcr_start() && driver_start();
 }
-static void pcie_whole_thread(void *unused __unused, wait_result_t wr __unused) {
-    bool ok = inspect();
-    darwin_tl("wifi-venus-lmd: inspection %s\n", ok ? "complete" : "failed");
-    if (ok && !pcie_ending) {
-        ok = power_root(wifi_mode);
-        darwin_tl("wifi-venus-lmd: stage %u %s\n", wifi_mode, ok ? "passed" : "failed");
-    }
-    pcie_whole_runs = false;
+static void pcie_bringup_thread(void *param, wait_result_t wr __unused) {
+    const struct darwin_board *board = param;
+    bool ok = !pcie_ending && pcie_bringup(board);
+    darwin_tl("wifi-pcie: bring-up %s\n", ok ? "complete" : "failed");
+    pcie_bringup_runs = false;
     if (!ok || pcie_ending) {
         darwin_wifi_pcie_stop();
     }
     thread_terminate(current_thread());
 }
 void darwin_wifi_pcie_init(void) {
-    unsigned step_mode = 0, on = 0, vlmd_mode = 0;
+    const struct darwin_board *board = darwin_board();
+    unsigned on = 0;
 
-    if (!platform_is_venus()) {
-        darwin_tl("wifi-venus-lmd: refused on another platform\n");
+    if (!wifi_pcie_board_ready(board)) {
+        darwin_tl("wifi-pcie: disabled: board lacks PCIe Wi-Fi layout in soc.dtsi\n");
         return;
     }
-    PE_parse_boot_argn("vlmd_w", &vlmd_mode, sizeof(vlmd_mode));
-    PE_parse_boot_argn("wifi_step", &step_mode, sizeof(step_mode));
-    if (vlmd_mode == 0 && step_mode == 0) {
-        if (!PE_parse_boot_argn("wifi", &on, sizeof(on)) || on != 1) {
-            return;
-        }
-        uint64_t sz = 0;
-        if (darwin_image_file("fw", "amss.bin", &sz, NULL) == NULL) {
-            darwin_tl("wifi-venus-lmd: wifi=1, but fw/amss.bin is missing from the small image\n");
-            return;
-        }
-        pcie_whole = pcie_whole_runs = true;
-        wifi_mode = 24;
-        wifi_pcie_stopped = false;
-        darwin_lx_net_early();
-        thread_t thread;
-        if (kernel_thread_start(pcie_whole_thread, NULL, &thread) != KERN_SUCCESS) {
-            pcie_whole_runs = false;
-            darwin_tl("wifi-venus-lmd: failed to start bring-up thread\n");
-            return;
-        }
-        thread_set_thread_name(thread, "wifi-pcie");
-        thread_deallocate(thread);
-        darwin_tl("wifi-venus-lmd: QCA6490 PCIe Wi-Fi bringing up beside system start (wifi=1)\n");
+    if (!PE_parse_boot_argn("wifi", &on, sizeof(on)) || on != 1) {
         return;
     }
-    unsigned mode = vlmd_mode ? vlmd_mode : step_mode;
-    if (mode < 1 || mode > 24) {
-        darwin_tl("wifi-venus-lmd: mode %u unsupported (1..24)\n", mode);
+    uint64_t sz = 0;
+    if (darwin_image_file("fw", "amss.bin", &sz, NULL) == NULL) {
+        darwin_tl("wifi-pcie: wifi=1, but fw/amss.bin is missing from the small image\n");
         return;
     }
-    wifi_mode = mode;
+    pcie_bringup_runs = true;
     wifi_pcie_stopped = false;
-    darwin_tl("wifi-venus-lmd: begin PCIe/CNSS survey mode %u\n", mode);
-    bool ok = inspect();
-    darwin_tl("wifi-venus-lmd: inspection %s; hardware writes=0\n", ok ? "complete" : "failed");
-    if (ok && mode >= 2) {
-        ok = power_root(mode);
-        darwin_tl("wifi-venus-lmd: stage %u %s\n", mode, ok ? "passed" : "failed");
-        unsigned keep = 0;
-        PE_parse_boot_argn("wifi_keep", &keep, sizeof(keep));
-        if (!(ok && (mode == 24 || keep))) {
-            darwin_wifi_pcie_stop();
-        }
+    darwin_lx_net_early();
+    thread_t thread;
+    if (kernel_thread_start(pcie_bringup_thread, (void *)(uintptr_t)board, &thread) != KERN_SUCCESS) {
+        pcie_bringup_runs = false;
+        darwin_tl("wifi-pcie: failed to start bring-up thread\n");
+        return;
     }
+    thread_set_thread_name(thread, "wifi-pcie");
+    thread_deallocate(thread);
+    darwin_tl("wifi-pcie: QCA6490 PCIe Wi-Fi bringing up beside system start\n");
 }

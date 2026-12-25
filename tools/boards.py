@@ -94,8 +94,8 @@ SOC_SCHEMA = {
     'clocks': {'gcc': (int, True), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
                'dispcc_mdss_gdscr': (int, False), 'dispcc_mdss_ahb_cbcr': (int, False),
                'dispcc_mdss_pclk0_cbcr': (int, False), 'dispcc_mdss_mdp_cbcr': (int, False)},
-    'display': {'dsi0': (int, True), 'intf1': (int, False), 'scanout_pipe': (int, False), 'scanout_flush_bit': (int, False),
-                'ctl0': (int, False)},
+    'display': {'dsi0': (int, True), 'intf1': (int, False), 'scanout_pipe': (int, False), 'scanout_pipe1': (int, False),
+                'scanout_flush_bit': (int, False), 'ctl0': (int, False)},
     'thermal': {'tsens': ([int], True)},
     'spmi': {'core': (int, True), 'cnfg': (int, True), 'observer': (int, True), 'channels': (int, False),
              'ee': (int, False), 'channel_map': (int, False), 'bus': (int, False)},
@@ -104,6 +104,7 @@ SOC_SCHEMA = {
     'pins': {'tlmm': (int, True)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
              'camera_stream': ([int], False)},
+    'pcie': {'parf': (int, True), 'phy': (int, True), 'dbi': (int, True), 'config': (int, True), 'bar': (int, True)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
@@ -1037,7 +1038,8 @@ def table_text(socs, boards):
         if 'intf1' in soc.get('display', {}):
             d = soc['display']
             flip = board.get('screen', {}).get('flip_region', 0) if 'scanout_pipe' in d and 'ctl0' in d else 0
-            out.append(f'\t\t.display = {{ .intf = {d["intf1"]:#010x}, .scanout_pipe = {d.get("scanout_pipe", 0):#010x}, '
+            extra_pipe = f', .scanout_pipe1 = {d["scanout_pipe1"]:#010x}' if 'scanout_pipe1' in d else ''
+            out.append(f'\t\t.display = {{ .intf = {d["intf1"]:#010x}, .scanout_pipe = {d.get("scanout_pipe", 0):#010x}{extra_pipe}, '
                        f'.ctl0 = {d.get("ctl0", 0):#010x}, .scanout_flush_bit = {d.get("scanout_flush_bit", 0)}, .flip_region = {flip:#x} }},')
         kind = {'dcs': 'DARWIN_BACKLIGHT_DCS', 'soft': 'DARWIN_BACKLIGHT_SOFT'}.get(light.get('type'), 'DARWIN_BACKLIGHT_NONE')
         if dcs:
@@ -1210,6 +1212,10 @@ def table_text(socs, boards):
             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
                        f'.memory_size = {adsp["memory_size"]:#010x}, '
                        f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)}{extra} }},')
+        pcie = soc.get('pcie')
+        if pcie:
+            out.append(f'\t\t.pcie = {{ .parf = {pcie["parf"]:#010x}, .phy = {pcie["phy"]:#010x}, '
+                       f'.dbi = {pcie["dbi"]:#010x}, .config = {pcie["config"]:#010x}, .bar = {pcie["bar"]:#010x} }},')
         radio = board.get('wifi')
         if radio:
             supplies = ", ".join(c_string(name) for name in radio.get("supplies", ["", "", ""]))

@@ -1088,8 +1088,8 @@ IOMobileFramebuffer::flipStart(void)
 
 	fFront = 0;
 	fPending = FLIP_NONE;
-	if (gFlip && board != NULL && board->display.scanout_pipe == 0 && !darwin_backlight_soft() && vinfo.v_physaddr != 0 &&
-	    darwin_display_flip_init()) {
+	if (gFlip && board != NULL && board->display.flip_region == 0 && board->display.scanout_pipe1 != 0 &&
+	    !darwin_backlight_soft() && vinfo.v_physaddr != 0 && darwin_display_flip_init()) {
 		frame = ((size_t) fPanelHeight * fRowBytes + 0xfff) & ~(size_t) 0xfff;
 		fBootFB = fBase;
 		unsigned count = 3;

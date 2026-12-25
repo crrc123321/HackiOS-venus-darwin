@@ -118,7 +118,7 @@ struct darwin_board {
 		 * is fetched from), the control path whose flush makes a new address take at the next refresh (CTL_FLUSH, the
 		 * pipe's bit), and the length of the firmware's reservation the framebuffer begins (board: screen
 		 * flip-region): room for frames shown by address. 0: not known, frames are written into the one buffer */
-		uint32_t scanout_pipe, ctl0;
+		uint32_t scanout_pipe, scanout_pipe1, ctl0;
 		uint32_t scanout_flush_bit;
 		uint32_t flip_region;
 	} display;
@@ -361,6 +361,11 @@ struct darwin_board {
 		uint8_t wired;                  /* the board gives the section */
 		uint8_t codec_reset;            /* the SoC's pin the codec's reset is on */
 	} mic;
+
+	/* PCIe host controller for a PCIe Wi-Fi radio (soc: pcie { }) */
+	struct {
+		uint32_t parf, phy, dbi, config, bar;
+	} pcie;
 
 	/* the Wi-Fi radio (board: wifi { }), for the driver's layer under it (board/lx.c) */
 	struct {

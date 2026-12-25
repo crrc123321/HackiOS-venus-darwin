@@ -129,6 +129,11 @@ void DarwinGPUStop(void) {}
 /* what the GPU's user clients hold, from BoardGPU.cpp (for the log at a fault): none here */
 int darwin_gpu_memory_report(char *out, size_t room) { if (room > 0) { out[0] = 0; } return 0; }
 void darwin_tl(const char *format __unused, ...) {}
+boolean_t pmap_valid_page(ppnum_t pn __unused) { return TRUE; }
+bool darwin_cpufreq_is_busy(void) { return false; }
+void darwin_display_quiesce(void) {}
+struct fake_lock darwin_smmu_lock = { PTHREAD_MUTEX_INITIALIZER };
+static struct { struct { uint64_t v_baseAddr; } video; } PE_state;
 
 /* the small image's files: none, unless a scenario puts one there */
 static const uint8_t *image_data;
