@@ -34,7 +34,8 @@ static LCK_GRP_DECLARE(apfs_lck_grp, "apfs");
 /*
  * The device, as apfs_lib wants it.  Offsets and lengths are whole container blocks, and
  * a container block is a multiple of the device's block size (both are powers of two and
- * the container's is at least 4096), so every read lines up.
+ * the container's is at least 4096), so every read lines up. The mount pins the device's
+ * identity. Use vnode_get for each operation since mount-time reads already hold an iocount.
  */
 struct apfs_devctx {
 	vnode_t  dc_devvp;
@@ -52,17 +53,21 @@ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
 	if ((off % dc->dc_devblock) != 0) {
 		return EINVAL;
 	}
+	int error = vnode_get(dc->dc_devvp);
+	if (error) {
+		return error;
+	}
 	while (len > 0) {
 		buf_t bp = NULL;
 		size_t chunk = len < APFS_META_CHUNK ? len : APFS_META_CHUNK;
-		int error = (int)buf_meta_bread(dc->dc_devvp,
+		error = (int)buf_meta_bread(dc->dc_devvp,
 		    (daddr64_t)(off / dc->dc_devblock), APFS_META_CHUNK, NOCRED, &bp);
 
 		if (error) {
 			if (bp != NULL) {
 				buf_brelse(bp);
 			}
-			return error;
+			break;
 		}
 		memcpy(out, (const void *)buf_dataptr(bp), chunk);
 		/*
@@ -76,7 +81,8 @@ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
 		off += chunk;
 		len -= chunk;
 	}
-	return 0;
+	vnode_put(dc->dc_devvp);
+	return error;
 }
 
 /*
@@ -99,13 +105,17 @@ apfs_dev_read_data(void *ctx, uint64_t off, void *buf, size_t len)
 	if ((off % dc->dc_devblock) != 0 || (len % dc->dc_devblock) != 0) {
 		return EINVAL;
 	}
+	int error = vnode_get(dc->dc_devvp);
+	if (error) {
+		return error;
+	}
 	while (len > 0) {
 		size_t n = len < APFS_DATA_MAX ? len : APFS_DATA_MAX;
 		buf_t bp = buf_alloc(dc->dc_devvp);
-		int error;
 
 		if (bp == NULL) {
-			return ENOMEM;
+			error = ENOMEM;
+			break;
 		}
 		buf_reset(bp, B_READ);
 		buf_setblkno(bp, (daddr64_t)(off / dc->dc_devblock));
@@ -122,13 +132,14 @@ apfs_dev_read_data(void *ctx, uint64_t off, void *buf, size_t len)
 		}
 		buf_free(bp);
 		if (error) {
-			return error;
+			break;
 		}
 		out += n;
 		off += n;
 		len -= n;
 	}
-	return 0;
+	vnode_put(dc->dc_devvp);
+	return error;
 }
 
 /* ------------------------------------------------------------- where the time goes */
@@ -1218,6 +1229,16 @@ apfs_mountroot(mount_t mp, vnode_t devvp, vfs_context_t ctx)
 	return apfs_mount_common(mp, devvp, ctx, c, v);
 }
 
+/* The caller holds an iocount. spec_close checks the remaining users of the device. */
+static void
+apfs_close_device(vnode_t vp, int mode, vfs_context_t ctx, bool shared)
+{
+	vnode_rele(vp);
+	if (!shared) {
+		(void)VNOP_CLOSE(vp, mode, ctx);
+	}
+}
+
 /*
  * mount(2), and kernel_mount().  The mount data is the path of the block device holding
  * the container, as a string.  VFS does not resolve it for us the way it does for a
@@ -1296,20 +1317,26 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 	if (error == 0) {
 		bool shared = false;
 
-		error = VNOP_OPEN(vp, FREAD, ctx);
-		if (error == EBUSY && apfs_device_held(vnode_specrdev(vp))) {
-			/*
-			 * Mounted already -- by us, another container of it (the root's RAM disk and the
-			 * cryptex after the boot volume): read through it as it is open, not opened
-			 * again.  Anything else mounted on a device stays EBUSY.
-			 */
-			shared = true;
-			error = 0;
+		error = vnode_ref(vp);
+		if (error == 0) {
+			error = VNOP_OPEN(vp, FREAD, ctx);
+			if (error == EBUSY && apfs_device_held(vnode_specrdev(vp))) {
+				/*
+				 * Mounted already -- by us, another container of it (the root's RAM disk and the
+				 * cryptex after the boot volume): read through it as it is open, not opened
+				 * again.  Anything else mounted on a device stays EBUSY.
+				 */
+				shared = true;
+				error = 0;
+			}
+			if (error != 0) {
+				vnode_rele(vp);
+			}
 		}
 		if (error == 0) {
 			/*
-			 * The iocount from the lookup is kept for as long as the volume is
-			 * mounted; apfs_unmount() closes and drops it.
+			 * Each mount keeps a usecount, including shared mounts. Drop the lookup iocount
+			 * after setup so shutdown can drain devfs before this volume is unmounted.
 			 */
 			error = apfs_mount_common(mp, vp, ctx, container, volume);
 			if (error == 0) {
@@ -1327,13 +1354,11 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 					}
 					snprintf(vfs_statfs(mp)->f_mntfromname, MAXPATHLEN, "%s%s", path, opts);
 				}
-			} else if (!shared) {
-				(void)VNOP_CLOSE(vp, FREAD, ctx);
+			} else {
+				apfs_close_device(vp, FREAD, ctx, shared);
 			}
 		}
-		if (error != 0) {
-			vnode_put(vp);
-		}
+		vnode_put(vp);
 	} else if (vp != NULLVP) {
 		vnode_put(vp);
 	}
@@ -1366,9 +1391,8 @@ apfs_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 	lck_mtx_unlock(&apfs_pool_lock);
 	vfs_setfsprivate(mp, NULL);
 	if (am->am_owns_devvp && am->am_devvp != NULLVP) {
-		if (!am->am_shares_devvp) {
-			(void)VNOP_CLOSE(am->am_devvp, FREAD, ctx);
-		}
+		(void)vnode_getalways(am->am_devvp);
+		apfs_close_device(am->am_devvp, FREAD, ctx, am->am_shares_devvp);
 		vnode_put(am->am_devvp);
 	}
 	apfs_free_mount(am);

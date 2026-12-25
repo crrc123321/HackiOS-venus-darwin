@@ -187,13 +187,17 @@ rw_dev_io(struct apfs_rwmount *rm, bool write, uint64_t off, void *buf, size_t l
 	if (off % rm->rm_devblock != 0 || len % rm->rm_devblock != 0) {
 		return EINVAL;
 	}
+	int error = vnode_get(rm->rm_devvp);
+	if (error) {
+		return error;
+	}
 	while (len > 0) {
 		size_t n = len < APFS_RW_IO_MAX ? len : APFS_RW_IO_MAX;
 		buf_t bp = buf_alloc(rm->rm_devvp);
-		int error;
 
 		if (bp == NULL) {
-			return ENOMEM;
+			error = ENOMEM;
+			break;
 		}
 		buf_reset(bp, write ? B_WRITE : B_READ);
 		buf_setblkno(bp, (daddr64_t)(off / rm->rm_devblock));
@@ -214,13 +218,14 @@ rw_dev_io(struct apfs_rwmount *rm, bool write, uint64_t off, void *buf, size_t l
 		if (error) {
 			printf("apfs-rw: the device %s %llu bytes at %llu: %d\n", write ? "wrote" : "read", (unsigned long long)n,
 			    (unsigned long long)off, error);
-			return error;
+			break;
 		}
 		p += n;
 		off += n;
 		len -= n;
 	}
-	return 0;
+	vnode_put(rm->rm_devvp);
+	return error;
 }
 
 static int
@@ -252,8 +257,12 @@ rw_dev_flush(void *ctx)
 {
 	struct apfs_rwmount *rm = ctx;
 	uint64_t t0 = mach_absolute_time();
-	int error = VNOP_IOCTL(rm->rm_devvp, DKIOCSYNCHRONIZE, NULL, FWRITE, vfs_context_kernel());
+	int error = vnode_get(rm->rm_devvp);
 
+	if (error == 0) {
+		error = VNOP_IOCTL(rm->rm_devvp, DKIOCSYNCHRONIZE, NULL, FWRITE, vfs_context_kernel());
+		vnode_put(rm->rm_devvp);
+	}
 	rm->rm_t_flush += rw_us(t0);
 	rm->rm_n_flush++;
 	return error;
@@ -1716,11 +1725,20 @@ apfs_rw_blockmap(struct vnop_blockmap_args *ap)
 static int
 apfs_rw_strategy(struct vnop_strategy_args *ap)
 {
-	struct apfs_rwnode *node = NODE(buf_vnode(ap->a_bp));
+	buf_t bp = ap->a_bp;
+	struct apfs_rwnode *node = NODE(buf_vnode(bp));
+	vnode_t devvp = node->n_mount->rm_devvp;
+	int error = vnode_get(devvp);
 
+	if (error) {
+		buf_seterror(bp, error);
+		buf_biodone(bp);
+		return error;
+	}
 	/* (buf_strategy takes the arguments, not the buffer: it maps the logical block with VNOP_BLOCKMAP if need be) */
 	uint64_t t0 = mach_absolute_time();
-	int error = buf_strategy(node->n_mount->rm_devvp, ap);
+	error = buf_strategy(devvp, ap);
+	vnode_put(devvp);
 
 	node->n_mount->rm_t_strategy += rw_us(t0);
 	node->n_mount->rm_n_strategy++;
@@ -2404,8 +2422,9 @@ rw_free(struct apfs_rwmount *rm)
 }
 
 /*
- * DEVVP (opened here, its iocount ours from now on: dropped at unmount, or on a failure) mounted read-write: the
- * container's live checkpoint read, VOLUME (the first if -1) opened, the orphans a crash left purged.
+ * DEVVP (opened here with a persistent usecount; the caller's lookup iocount is dropped once setup completes or on
+ * failure) mounted read-write: the container's live checkpoint read, VOLUME (the first if -1) opened, the orphans a
+ * crash left purged.
  */
 int
 apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_context_t ctx)
@@ -2416,12 +2435,18 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	uint32_t devblock = 0;
 	int error;
 
+	if ((error = vnode_ref(devvp)) != 0) {
+		vnode_put(devvp);
+		return error;
+	}
 	if ((error = VNOP_OPEN(devvp, FREAD | FWRITE, ctx)) != 0) {
+		vnode_rele(devvp);
 		vnode_put(devvp);
 		return error;
 	}
 	if (VNOP_IOCTL(devvp, DKIOCGETBLOCKSIZE, (caddr_t)&devblock, 0, ctx) != 0 || devblock == 0 || devblock > 4096 ||
 	    4096 % devblock != 0) {
+		vnode_rele(devvp);
 		(void)VNOP_CLOSE(devvp, FREAD | FWRITE, ctx);
 		vnode_put(devvp);
 		return ENXIO;
@@ -2466,6 +2491,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	if (error != 0) {
 		printf("apfs-rw: %s: not mounted read-write (%d, %s)\n", path, error, rm->rm_w.why != NULL ? rm->rm_w.why : "");
 		rw_free(rm);
+		vnode_rele(devvp);
 		(void)VNOP_CLOSE(devvp, FREAD | FWRITE, ctx);
 		vnode_put(devvp);
 		return error;
@@ -2502,6 +2528,8 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	printf("apfs-rw: %s mounted read-write: volume %d \"%s\", %llu blocks, %llu free, transaction %llu; %llu orphans "
 	    "purged\n", path, rm->rm_volume, apfs_wvol_name(&rm->rm_v), (unsigned long long)rm->rm_w.block_count,
 	    (unsigned long long)apfs_w_space(&rm->rm_w), (unsigned long long)rm->rm_w.xid, (unsigned long long)rm->rm_purged);
+	/* Mount keeps a usecount on devvp; drop the lookup iocount now that setup is done. */
+	vnode_put(devvp);
 	return 0;
 }
 
@@ -2534,6 +2562,8 @@ apfs_rw_unmount(mount_t mp, int mntflags, vfs_context_t ctx)
 		}
 	}
 	lck_mtx_unlock(&apfs_rw_list_lock);
+	(void)vnode_getalways(rm->rm_devvp);
+	vnode_rele(rm->rm_devvp);
 	(void)VNOP_CLOSE(rm->rm_devvp, FREAD | FWRITE, ctx);
 	vnode_put(rm->rm_devvp);
 	vfs_setfsprivate(mp, NULL);
