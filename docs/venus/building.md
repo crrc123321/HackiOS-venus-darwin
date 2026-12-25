@@ -14,7 +14,7 @@
 1. **准备 `$IOS` 目录**（示例路径 `/path/to/ios27`）：
    - 自行下载官方 **iPhone 11 Pro Max（iOS 27.2）** IPSW，并按上游 [`Documentation/building.md`](../../Documentation/building.md) 与 `darwin/tools/unpack.sh` 解包，生成 `DeviceTree.bin` 与系统根镜像。
 2. **提取本机厂商固件**：
-   - 按 [`firmware/README.zh.md`](../../firmware/README.zh.md) 与 [`Documentation/porting.md`](../../Documentation/porting.md) 从你的小米 11 提取 ADSP/SLPI、Adreno 660、WCN685x Wi-Fi/BT、摄像头与音频等厂商固件至本地未跟踪的 `firmware/venus/` 目录。
+   - 按 [`firmware/README.zh.md`](../../firmware/README.zh.md) 与 [`Documentation/porting.md`](../../Documentation/porting.md) 从你的小米 11 提取 ADSP/SLPI、Adreno 660、WCN685x Wi-Fi/BT、摄像头、音频以及 VPU 2.0 视频固件（`/vendor/firmware/vpu20_4v.mdt` 与 `.b*` 放入 `firmware/venus/fw/`）等厂商固件至本地未跟踪的 `firmware/venus/` 目录。
 3. **编译并放入底层 UEFI 三件套**：
    - 克隆 [`HackiOS-UEFI-venus`](https://github.com/crrc123321/HackiOS-UEFI-venus)，按其 `README.md` / `AGENTS.md`（8GB 机型请先核对内存保留地址）执行：
      ```bash

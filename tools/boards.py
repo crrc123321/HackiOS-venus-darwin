@@ -104,7 +104,8 @@ SOC_SCHEMA = {
                'irq': (int, False)},
     'pins': {'tlmm': (int, True), 'irq': (int, False)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
-             'camera_stream': ([int], False)},
+             'camera_stream': ([int], False), 'video_stream': ([int], False)},
+    'video': {'vpu': (int, True), 'videocc': (int, True), 'irq': (int, True), 'pas_id': (int, True)},
     'pcie': {'parf': (int, True), 'phy': (int, True), 'dbi': (int, True), 'config': (int, True), 'bar': (int, True)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
@@ -172,6 +173,7 @@ BOARD_SCHEMA = {
             'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False), 'zap_memory': (U64, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
             'alt_model': (str, False), 'alt_bins': ([int], False)},
+    'video': {'firmware': (str, True), 'image': (str, True), 'memory': (U64, True), 'memory_size': (int, True)},
     'mic': {'codec_reset': (int, True)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
@@ -195,6 +197,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'torch-pm8350c': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
+                 'video-vpu2': ('video', 'clocks', 'rpmh', 'smmu'),
                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
                  # for a part's supply, and give a device its addresses in the SMMU
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
@@ -205,7 +208,8 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
-STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-cs35l41': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
+STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-cs35l41': 'audio_stream', 'wifi-wcn6750': 'wifi_stream',
+             'camera-sm7325': 'camera_stream', 'video-vpu2': 'video_stream'}
 WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
@@ -219,6 +223,7 @@ FEATURE_BOOTARGS = {
     'adsp': 'adsp=1',
     'display-scan': 'fb_scan=1, the default',
     'gpu-a660': 'gpu=1',
+    'video-vpu2': 'video=1',
     'virtio': 'virtio_net=1, virtio_input=1',
     'touch-goodix': 'touchscreen=1',
     'touch-ft3658u': 'touchscreen=1',
@@ -241,7 +246,7 @@ FEATURE_BOOTARGS = {
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'video-vpu2': 'video', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-synaptics': 'touch', 'touch-st-fts': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
@@ -647,7 +652,7 @@ def load_soc(path, problems):
                          'multiples of 4, below 0x100000')
     smmu = data.get('smmu')
     if isinstance(smmu, dict):
-        for key in ('audio_stream', 'wifi_stream', 'camera_stream'):
+        for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'video_stream'):
             if key in smmu and (len(smmu[key]) != 2 or any(not 0 <= v <= 0x7fff for v in smmu[key])):
                 problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
                              'two numbers of 15 bits')
@@ -1111,7 +1116,7 @@ def table_text(socs, boards):
                     '\t\t},']
         if 'smmu' in soc:
             streams = ''.join(f', .{key} = {{ {soc["smmu"][key][0]:#x}, {soc["smmu"][key][1]:#x} }}'
-                              for key in ('audio_stream', 'wifi_stream', 'camera_stream') if key in soc['smmu'])
+                              for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'video_stream') if key in soc['smmu'])
             out.append(f'\t\t.smmu = {{ .apps = {soc["smmu"]["apps"]:#010x}{streams} }},')
         ipc = soc.get('ipc')
         if ipc:
@@ -1287,6 +1292,17 @@ def table_text(socs, boards):
             for key in ('trip', 'clear', 'critical'):
                 if key in thermal:
                     out.append(f'\t\t\t.{key} = {thermal[key]},')
+            out.append('\t\t},')
+        video_soc = soc.get('video')
+        video_board = board.get('video')
+        if video_soc or video_board:
+            out.append('\t\t.video = {')
+            if video_soc:
+                out.append(f'\t\t\t.vpu = {video_soc["vpu"]:#010x}, .videocc = {video_soc["videocc"]:#010x}, '
+                           f'.irq = {video_soc["irq"]}, .pas_id = {video_soc["pas_id"]},')
+            if video_board:
+                out.append(f'\t\t\t.firmware = {c_string(video_board["firmware"])}, .image = {c_string(video_board["image"])}, '
+                           f'.memory = {video_board["memory"]:#010x}ULL, .memory_size = {video_board["memory_size"]:#x},')
             out.append('\t\t},')
         out.append('\t},')
     bits = dict(feature_bits())

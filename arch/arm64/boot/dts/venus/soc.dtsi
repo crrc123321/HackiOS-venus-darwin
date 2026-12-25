@@ -73,6 +73,7 @@
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
 		wifi-stream = <0x1c01 0x0>;     // PCIe0 QCA6490 endpoint stream ID (BDF 01:00.0 -> relative SID 1)
 		camera-stream = <0x800 0x440>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
+		video-stream = <0x2100 0x400>;  // for "video-vpu2": non_secure_cb of qcom,vidc@aa00000
 	};
 
 	// PCIe0 host controller for QCA6490 Wi-Fi (SM8350).
@@ -174,5 +175,13 @@
 		qfprom = <0x00780000>;
 		tsens = <0x0c263000>;
 		irq = <300>;                    // kgsl_3d0_irq: SPI 300 (0x12c, level-high -> GIC INTID 332)
+	};
+
+	// Qualcomm Venus / Iris2 VPU 2.0 video accelerator (SM8350 / lahaina)
+	video {
+		vpu = <0x0aa00000>;             // qcom,vidc@aa00000 (size 0x100000)
+		videocc = <0x0abf0000>;         // qcom,videocc@abf0000 (size 0x10000)
+		irq = <174>;                    // SPI 174 (0xae, level-high -> GIC INTID 206)
+		pas-id = <9>;                   // qcom,venus@aab0000 qcom,pas-id
 	};
 };

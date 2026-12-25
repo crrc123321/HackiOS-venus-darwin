@@ -34,6 +34,7 @@ extern void darwin_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void darwin_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void darwin_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void darwin_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void darwin_video_init(void);            /* bsd/dev/board/video.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -155,6 +156,9 @@ darwin_drivers_init(void)
 	}
 	if (CONFIG_CAMERA_SM7325) {
 		darwin_camera_init();  /* boot-arg cam=N: the cameras */
+	}
+	if (CONFIG_VIDEO_VPU2) {
+		darwin_video_init();  /* boot-arg video=N: Qualcomm Venus / VPU 2.0 video accelerator */
 	}
 	if (CONFIG_BT_WCN_UART) {
 		darwin_bt_uart_init();  /* boot-arg bt=1: Bluetooth UART identification, after RPMh/SPMI users */

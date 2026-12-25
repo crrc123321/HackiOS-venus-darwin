@@ -11,7 +11,7 @@
 
 	// Nothing yet: a feature is listed once its driver has been seen to work on this board
 	// (Documentation/porting.md goes through them in the order to try).
-	features = "cpufreq-epss", "ddr-rpmh", "battery-uefi", "buttons-pmic", "touch-st-fts", "gpu-a660", "display-scan", "adsp", "speaker-cs35l41", "bluetooth-wcn-uart", "mic-wcd938x", "haptic-aw8697", "camera-sm7325", "torch-pm8350c";
+	features = "cpufreq-epss", "ddr-rpmh", "battery-uefi", "buttons-pmic", "touch-st-fts", "gpu-a660", "video-vpu2", "display-scan", "adsp", "speaker-cs35l41", "bluetooth-wcn-uart", "mic-wcd938x", "haptic-aw8697", "camera-sm7325", "torch-pm8350c";
 
 	// The panel: qcom,mdss_dsi_k2b_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel")
 	backlight {
@@ -75,6 +75,14 @@
 		speeds-khz = <315000 443000 540000 676000 840000>;
 		speed-levels = <64 128 192 256 416>;
 		default-speed = <4>;
+	};
+
+	// Qualcomm Venus / Iris2 VPU 2.0 (SM8350 / venus: pil_video_region@85700000, vpu20_4v)
+	video {
+		firmware = "fw";
+		image = "vpu20_4v";
+		memory = <0x85700000>;
+		memory-size = <0x00500000>;
 	};
 
 	thermal {

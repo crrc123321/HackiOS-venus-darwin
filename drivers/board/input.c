@@ -113,11 +113,13 @@ static uint32_t fingers_down;           /* one bit for each finger a driver says
 
 extern void darwin_adreno_stop(void);
 extern void darwin_camera_stop(void);
+extern void darwin_video_stop(void);
 
 static void
 exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	printf("\n--- %d fingers held on the screen for %d ms: back to the loader ---\n", EXIT_FINGERS, EXIT_HOLD_MS);
+	darwin_video_stop();
 	darwin_camera_stop();
 	darwin_adreno_stop();
 	loader_return();

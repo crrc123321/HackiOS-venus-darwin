@@ -292,6 +292,15 @@ config CAMERA_SM7325
 	  The camera clock controller, CSIPHY, CSID and IFE, the sensors the board's camera { } wires, frames for Darwin
 	  (board/camera.c, the board's "camera-sm7325", cam=).
 
+config VIDEO_VPU2
+	bool "Qualcomm Venus / Iris2 VPU 2.0 video accelerator"
+	default y
+	select QCOM_GCC
+	select QCOM_SMMU
+	help
+	  SM8350 Venus / Iris2 VPU 2.0 power/clock bringup, PAS 9 firmware authentication, apps_smmu 4K Stage-1 IOVA
+	  mapping and HFI Gen1 protocol (board/video.c, the board's "video-vpu2", video=).
+
 config BT_WCN_UART
 	bool "Qualcomm Bluetooth on a UART, and Darwin's side of it"
 	default y

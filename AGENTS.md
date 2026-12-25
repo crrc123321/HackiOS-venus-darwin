@@ -41,6 +41,7 @@
 | `arch/arm64/kernel/psci_smp.c` & `gic_v3_irq.c` | 满血 8 核拉起、PSCI 深度休眠（24 MHz→19.2 MHz `CNTV` 广播换算 + 5 ms 驻留阈值）、最低 MPIDR 小核 SPI 路由与真实 PSCI 断电关机 |
 | `fs/apfs/apfs_w.c` & `apfs_rw.c` | 原生 APFS 写入引擎（修复大卷 `apfs_w_queues_full()` 误判引发的写盘提交风暴；亮屏 5 s / 息屏 10 s 后台批量提交） |
 | `kernel/lx/build.sh`、`src/lx_base.c` & `src/lx_bus.c` | QCA6490 `ath11k` 补丁构建（含上游 `dp_rx.c` `quota--` 越界 1 kHz 轮询修复）、事件驱动 LinuxKPI 定时器与息屏 10 Hz Wi-Fi 轮询退避 |
+| `drivers/board/video.c`、`video_hfi_gen1.h` & `workbench/video_hfi_test.c` | SM8350 Venus / Iris2 VPU 2.0 视频硬件解码驱动（MITNC-1.1 独立实现：`videocc` 720 MHz PLL/GDSC、`apps_smmu` 4 KB 页表、TrustZone PAS 9 + `SCM_MP_VIDEO_VAR`、GIC SPI 174、HFI Gen1 环形队列与 `video=1/2` 启停）与宿主机单测 |
 | `drivers/board/` | SM8350/小米 11 板级驱动（`adreno.c` 硬件 Fence IRQ + RBBM 时钟门控 + 息屏 GX/GMU Slumber + 5 档 DVFS、`cpufreq.c` 3 MB LLCC + 息屏小核亲和、`backlight.c` 亮灭屏联动、`adsp.c`/`slpi.c` SMEM 缓存与息屏降频、`sound_venus.inc`/`venus_cs35_output.inc` 静音暂停与息屏 0 Hz 功放休眠、`thermal.c` `kern.darwin.thermal_pressure` 上报、`goodix.c` TLMM 硬中断、`wifi_pcie.c`、`bt_*` 等） |
 | `drivers/iokit/BoardGPU.cpp`、`MiniIOSurface.cpp` & `MiniIOMobileFramebuffer.cpp` | GPU 提交与息屏延迟 Slumber / 唤醒、`shownWaits`、小 BO 池、GPU 写面跳过冗余缓存刷出、split-pipe 零拷贝显示翻页与息屏 0 Hz VSync |
 | `drivers/iokit/BoardSPU.cpp` & `userland/userland/src/spu_fusion.h` | 原生 `AppleSPUHID` 栈与 SLPI 硬件融合传感器（`rotv`/`game_rv`/`mag_cal`） |
@@ -89,8 +90,9 @@ python3 -m py_compile tools/fetchlog.py arch/arm64/boot/mkboot.py arch/arm64/boo
 详见 [`docs/venus/known-issues.md`](docs/venus/known-issues.md)，优先级较高的方向包括：
 1. **指南针转动方位角跳变**：静置已稳，但转动时受 SLPI `mag_cal` 在线偏置收敛阶跃影响仍存在单帧跳变（入口：`drivers/board/ssc.c`、`userland/userland/src/spu_fusion.h`）。
 2. **1 分钟自动锁屏/熄屏未生效**：已移除 `inject.c` 中每 1 秒重发方向与环境光的定时器，但 `SBBacklightIdleTimer` 仍未稳定触发自动熄屏。
-3. **极限重负载温控与 NativeMetal 评估**：息屏待机与基础休眠已彻底打通（`CPU_SUSPEND` 3,300+ 次/10 s、息屏 `kernel_task` 降 92.4% 至 567 ms、SoC 45–47℃、电池 34–36℃、待机电流 68–265 mA），亮屏常规交互峰值达 **123.8 fps**（活跃中位 82.1 fps）；但视频硬解与持续重负载 3D 场景仍受限于骁龙 888 功耗墙，后续可评估实验性 `NativeMetal` 路线。
-4. **图形双启动菜单触屏支持**：目前 `bootmenu.c` 仅支持 PMIC 音量键/电源键交互，可扩展 FTS SPI 触控轮询。
+3. **视频硬解推进（SM8350 VPU 2.0）**：Phase 1（`video=1/2` 硬件起振、`vpu20_4v` PAS 9 认证、`apps_smmu` 隔离、HFI Gen1 `SYS_INIT` 握手与 8 核全子系统共生退出）已真机跑通；下一步推进 Phase 2（HFI Gen1 解码 Session、Scratch/输出动态 IOVA 池与 H.264/HEVC 真机 NV12 硬解闭环）及 Phase 3（`AppleVideoToolboxParavirtualizationDriver` 全系统接入）。
+4. **极限重负载温控与 NativeMetal 评估**：息屏待机与基础休眠已彻底打通（`CPU_SUSPEND` 3,300+ 次/10 s、息屏 `kernel_task` 降 92.4% 至 567 ms、SoC 45–47℃、电池 34–36℃、待机电流 68–265 mA），亮屏常规交互峰值达 **123.8 fps**（活跃中位 82.1 fps）；持续重负载 3D 场景仍受限于骁龙 888 功耗墙，后续可评估实验性 `NativeMetal` 路线。
+5. **图形双启动菜单触屏支持**：目前 `bootmenu.c` 仅支持 PMIC 音量键/电源键交互，可扩展 FTS SPI 触控轮询。
 
 ---
 

@@ -4,7 +4,7 @@
 
 本文档记录当前仍处于待解决/可优化状态的问题，并附上已排查到的根因线索与代码入口，方便社区开发者与 AI Agent 直接接力。
 
-> 已确认在现有框架下**无法修复或无修复价值**的项（NFC、超声波接近传感器、蜂窝基带、LDAC、蓝牙麦克风、视频硬解）详见顶层 [`README.md`](../../README.md#3-已知限制与不修复项)。
+> 已确认在现有框架下**无法修复或无修复价值**的项（NFC、超声波接近传感器、蜂窝基带、LDAC、蓝牙麦克风）详见顶层 [`README.md`](../../README.md#3-已知限制与不修复项)。
 
 ---
 
@@ -30,13 +30,14 @@
   - `components/brightness/inject_backlight.c`
   - `drivers/iokit/BoardSPU.cpp` / `drivers/iokit/BoardBattery.cpp`
 
-## 3. 极限重负载下的功耗墙与视频软解
+## 3. 极限重负载下的功耗墙与视频硬解进度
 
 - **现状**：
   - **息屏深度休眠与待机功耗已彻底打通**：完成 PSCI `CPU_SUSPEND`（24 MHz→19.2 MHz 广播定时器换算 + 5 ms 驻留 + 最低 MPIDR 小核 SPI 路由，实测 3,300+ 次/10 s）、APFS `apfs_w_queues_full()` 大卷提交风暴修复、上游 Linux `ath11k` `dp_rx.c` 1 kHz 轮询锁死修复与息屏 10 Hz 退避、息屏 GPU 运行时 Slumber（GX/GMU/RSCC 断电休眠）、息屏 0 Hz VSync 与 0 Hz CS35L41 功放休眠、`kern.darwin.thermal_pressure` → `/darwin/bin/thermald` 压力通知及 78 个无效守护进程精简；真机息屏实测 `kernel_task` CPU 耗时下降 **92.4%**（`7,433 ms → 567 ms` / 10 s），SoC 稳定在 **45–47℃**、电池 **34–36℃**、待机电流 **68–265 mA**。
   - **亮屏交互性能**：配合 SM8350 3 MB LLCC、Adreno 660 硬件 Fence IRQ + RBBM 时钟门控 + 50 ms 响应 5 档按需 DVFS、GPU 写面跳过冗余刷出、SMMU `dma-coherent`、EL0 时间基快速陷阱、`work_interval` Op 6/7/8 预升频、零 DRAM `MTLStorageModeMemoryless` 与 NEON YCbCr 转换，300 秒真机实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`）。
+  - **视频硬解（SM8350 VPU 2.0 / Iris2）**：Phase 1（`drivers/board/video.c` + `video_hfi_gen1.h`：`vpu20_4v` PAS 9 认证、`apps_smmu` 4 KB 映射、720 MHz `video_pll0`、HFI Gen1 握手及全 8 核共生与 `loader_return` 干净卸载）已真机验收通过；当前正推进 Phase 2（H.264/HEVC 解码会话与线性 NV12 输出）及后续 Phase 3（`AppleVideoToolboxParavirtualizationDriver` 全系统接管）。
 - **剩余优化空间**：
-  - 长时间运行大型 3D 渲染或高清视频软解时，骁龙 888 在 `2688×1242` 渲染下仍会触及温控回落；
+  - 在视频硬解尚未接入 VideoToolbox 前，高清视频播放仍走 CPU 软解；长时间运行大型 3D 渲染时，骁龙 888 在 `2688×1242` 渲染下仍会触及温控回落；
   - 后续可继续深挖亮屏期后台用户态唤醒与跟进社区 `NativeMetal` 路线对比评估。
 
 ## 4. 图形双启动菜单暂不支持触屏

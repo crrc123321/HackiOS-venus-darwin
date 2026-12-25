@@ -361,7 +361,8 @@ run() { # run OEM-COMMAND LABEL
 	now=$(date +%s)
 	local deadline=$((now + wait_secs + 210))
 	[ "$wait_secs" = 0 ] && deadline=$((now + 86400))
-	quiet_until=$((now + wait_secs + 5))
+	# Allow ~20s beyond wait_secs for kernel boot startup + loader_stop_subsystems (var_save + VPU/camera/GPU/ADSP teardown) before polling loader state.
+	quiet_until=$((now + wait_secs + 20))
 	while :; do
 		if [ -z "$(fastboot_serials)" ] && [ "$(adb devices 2>/dev/null | awk -F '\t' 'NF == 2 { print $2; exit }')" = device ]; then
 			rm -f "$PHONE.ours"

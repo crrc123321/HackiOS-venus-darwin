@@ -69,6 +69,7 @@ enum {
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	DARWIN_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* a Synaptics TCM touch screen on SPI, wired as touch { } says (board/synaptics.c) */
 	DARWIN_HAS_TOUCH_ST_FTS    = 1u << 26,  /* an STMicroelectronics FTS (FTM5) controller on SPI, wired as touch { } says */
+	DARWIN_HAS_VIDEO_VPU2      = 1u << 27,  /* Qualcomm Venus / Iris2 VPU 2.0 video accelerator (board/video.c, video=) */
 	DARWIN_HAS_SPEAKER_CS35L41 = 1u << 24,  /* two Cirrus Logic CS35L41 amplifiers on I2C (board/speaker.c, board/sound.c) */
 	DARWIN_HAS_HAPTIC_AW8697   = 1u << 25,  /* an Awinic AW8697 vibration motor driver (board/haptic.c) */
 	DARWIN_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
@@ -179,7 +180,7 @@ struct darwin_board {
 	struct {
 		uint32_t apps;
 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
-		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2];
+		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2], video_stream[2];
 	} smmu;
 
 	/* the camera subsystem's blocks (soc: camera { }) */
@@ -437,6 +438,18 @@ struct darwin_board {
 		uint32_t floor_mhz[DARWIN_CPU_GROUPS];  /* the slowest each group of cores is held back to */
 		uint32_t trip, clear, critical;         /* tenths of a degree C (0: driver default 700/620/950) */
 	} thermal;
+
+	/* Qualcomm Venus / Iris2 VPU 2.0 video accelerator (soc: video { }; board: video { }) */
+	struct {
+		uint32_t vpu;                           /* VPU MMIO register base (e.g. 0x0aa00000, size 0x100000) */
+		uint32_t videocc;                       /* video clock controller base (e.g. 0x0abf0000, size 0x10000) */
+		uint32_t irq;                           /* GIC SPI number (GIC INTID = 32 + irq) */
+		uint32_t pas_id;                        /* TrustZone PAS ID (typically 9) */
+		const char *firmware;                   /* small image directory containing the MDT/segments ("fw") */
+		const char *image;                      /* firmware stem without extension (e.g. "vpu20_4v") */
+		uint64_t memory;                        /* reserved PIL physical region base (e.g. 0x85700000) */
+		uint32_t memory_size;                   /* reserved PIL physical region size (e.g. 0x00500000) */
+	} video;
 };
 
 /* The board this kernel runs on; NULL when the loader named none, or one the table has not got. */

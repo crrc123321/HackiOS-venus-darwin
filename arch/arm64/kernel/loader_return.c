@@ -71,6 +71,7 @@ extern void darwin_thermal_quiesce(void);
 extern void darwin_scmi_perf_quiesce(void);
 extern void darwin_camera_stop(void);
 extern void darwin_camera_quiesce(void);
+extern void darwin_video_stop(void);
 extern void darwin_mic_quiesce(void);
 extern void darwin_bt_uart_quiesce(void);
 extern void darwin_ufs_quiesce(void);
@@ -814,6 +815,7 @@ loader_stop_subsystems(void)
 		void (*fn)(void);
 	} steps[] = {
 		{ "return: var_save\n", darwin_var_save_on_return },
+		{ "return: video_stop\n", darwin_video_stop },
 		{ "return: camera_stop\n", darwin_camera_stop },
 		{ "return: adreno_stop\n", darwin_adreno_stop },
 		{ "return: wifi_stop\n", darwin_wifi_stop },
