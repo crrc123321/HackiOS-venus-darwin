@@ -70,7 +70,10 @@ $DYN -fblocks -dynamiclib -install_name /darwin/lib/libdarwin-fairplay.dylib -fr
 # the layer tree of any application on the notification com.darwin.layers (rwtouch notify): inject_sb.c alone, which in a
 # program that is not SpringBoard does only that (root26-darwin.sh LAYERS="NAME ...")
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-layers.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libdarwin-layers.dylib" "$O/src/inject_sb.c"
-$DYN -dynamiclib -install_name /darwin/lib/libdarwin-statusbar.dylib -framework CoreFoundation -framework Foundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libdarwin-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c" "$RN/userland/cb_barrier.c" "$RN/userland/coremotion_ap.c"
+$DYN -dynamiclib -install_name /darwin/lib/libdarwin-statusbar.dylib -framework CoreFoundation -framework Foundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libdarwin-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c" "$RN/userland/cb_barrier.c"
+# AppleSPULib & IOHIDLib thin bundle shims: forward CFPlugIn factory calls to the real images in the dyld shared cache
+$DYN -dynamiclib -install_name /darwin/lib/AppleSPULib.plugin/AppleSPULib -framework CoreFoundation -o "$O/AppleSPULib" "$RN/userland/apple_spu_shim.c"
+$DYN -dynamiclib -install_name /darwin/lib/IOHIDLib.plugin/IOHIDLib -framework CoreFoundation -o "$O/IOHIDLib" "$RN/userland/iohidlib_shim.c"
 # the audio server's output device (AudioServerPlugIn, arm64e: the audio server is): the speaker route and its
 # volume, Control Center's slider included; the samples go to /dev/darwin-audio when the kernel has it
 $DYN -DDARWIN_IOS27 -bundle -framework CoreFoundation -o "$O/DarwinAudio" "$RN/../components/audio/audio_plugin.c"
@@ -126,7 +129,7 @@ $DYN -dynamiclib -install_name /darwin/lib/libdarwin-wifid.dylib -framework Core
 	-o "$O/libdarwin-wifid.dylib" "$RN/userland/inject_wifid.c"
 # Remove any prior plain-arm64 libdarwin-lsreg.dylib before pac_strip loops over $O/*.dylib
 rm -f "$O/libdarwin-lsreg.dylib"
-for f in "$O"/*.dylib "$O/DarwinAudio"; do
+for f in "$O"/*.dylib "$O/DarwinAudio" "$O/AppleSPULib" "$O/IOHIDLib"; do
 	[ "$(basename "$f")" = "libdarwin-lsreg.dylib" ] && continue
 	pac_strip "$f"
 	"$LDID" -S "$f"

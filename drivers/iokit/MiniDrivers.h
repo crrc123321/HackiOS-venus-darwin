@@ -21,5 +21,6 @@ void MiniIONetworkStackStart(void);
 void MiniFairPlayStart(void);
 void MiniIOHIDResourceStart(void);
 void MiniIOReportStart(void);
+extern "C" bool DarwinSPUStart(void);
 
 #endif /* _IOKIT_MINIDRIVERS_H */

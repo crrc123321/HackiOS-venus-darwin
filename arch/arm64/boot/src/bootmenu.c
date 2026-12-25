@@ -129,11 +129,22 @@ bm_draw_sprite_centered(uint32_t y, const struct bm_sprite *s, uint8_t r, uint8_
 }
 
 static void
+bm_flush_rows(uint32_t y, uint32_t h)
+{
+	if (SCREEN.base == 0 || y >= SCREEN.height || h == 0) {
+		return;
+	}
+	if (y + h > SCREEN.height) {
+		h = SCREEN.height - y;
+	}
+	uint64_t start = SCREEN.base + (uint64_t)y * SCREEN.stride;
+	clean_dcache(start, start + (uint64_t)h * SCREEN.stride);
+}
+
+static void
 bm_flush_screen(void)
 {
-	if (SCREEN.base != 0) {
-		clean_dcache(SCREEN.base, SCREEN.base + (uint64_t)SCREEN.height * SCREEN.stride);
-	}
+	bm_flush_rows(0, SCREEN.height);
 }
 
 /* ---- Direct SM8350 (venus) SPMI PMIC button reader + UEFI ConIn ---- */
@@ -551,17 +562,136 @@ bm_load_ios_payload(void)
 	return 1;
 }
 
+/* Off-screen scratch strip for flicker-free countdown/status updates */
+#define BM_STRIP_H 128
+
+static uint32_t *bm_strip_buf;
+static uint64_t bm_strip_pages;
+
 static void
-bm_render_status(const struct bm_sprite *spr, uint8_t r, uint8_t g, uint8_t b)
+bm_strip_init(void)
 {
-	uint32_t y = SCREEN.height * 74 / 100;
-	bm_fill_rect(0, y - 30, SCREEN.width, 200, bm_rgb(0, 0, 0));
-	bm_draw_sprite_centered(y, spr, r, g, b);
-	bm_flush_screen();
+	if (SCREEN.width == 0) {
+		return;
+	}
+	uint64_t bytes = (uint64_t)SCREEN.width * BM_STRIP_H * sizeof(uint32_t);
+	uint64_t pages = (bytes + 4095ULL) >> 12;
+	uint64_t addr = 0;
+	if (!EFI_ERROR(BS->allocate_pages(AllocateAnyPages, EfiLoaderData, pages, &addr))) {
+		bm_strip_buf = (uint32_t *)(uintptr_t)addr;
+		bm_strip_pages = pages;
+	}
 }
 
 static void
-bm_render(int sel, int countdown, int timer_active)
+bm_strip_free(void)
+{
+	if (bm_strip_buf != NULL && bm_strip_pages != 0) {
+		BS->free_pages((uint64_t)(uintptr_t)bm_strip_buf, bm_strip_pages);
+		bm_strip_buf = NULL;
+		bm_strip_pages = 0;
+	}
+}
+
+static inline void
+bm_strip_blend_px(uint32_t x, uint32_t sy, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+	if (x >= SCREEN.width || sy >= BM_STRIP_H || a == 0) {
+		return;
+	}
+	uint32_t *row = bm_strip_buf + (uint64_t)sy * SCREEN.width;
+	if (a == 255) {
+		row[x] = bm_rgb(r, g, b);
+		return;
+	}
+	uint32_t dst = row[x];
+	uint32_t dr = (dst >> 16) & 0xff, dg = (dst >> 8) & 0xff, db = dst & 0xff;
+	uint32_t ia = 255u - a;
+	row[x] = bm_rgb((uint8_t)((r * (uint32_t)a + dr * ia) / 255u),
+	    (uint8_t)((g * (uint32_t)a + dg * ia) / 255u),
+	    (uint8_t)((b * (uint32_t)a + db * ia) / 255u));
+}
+
+static void
+bm_strip_draw_sprite(uint32_t x, uint32_t sy, const struct bm_sprite *s, uint8_t r, uint8_t g, uint8_t b)
+{
+	for (uint32_t iy = 0; iy < s->h; iy++) {
+		for (uint32_t ix = 0; ix < s->w; ix++) {
+			uint8_t a = s->alpha[iy * s->w + ix];
+			if (a != 0) {
+				bm_strip_blend_px(x + ix, sy + iy, r, g, b, a);
+			}
+		}
+	}
+}
+
+static void
+bm_strip_fill_rrect(uint32_t x, uint32_t sy, uint32_t w, uint32_t h, uint32_t rad, uint32_t col)
+{
+	if (w == 0 || h == 0) {
+		return;
+	}
+	if (rad * 2 > w) rad = w / 2;
+	if (rad * 2 > h) rad = h / 2;
+	uint32_t r2 = rad * rad;
+	for (uint32_t dy = 0; dy < h; dy++) {
+		uint32_t yy = sy + dy;
+		if (yy >= BM_STRIP_H) break;
+		uint32_t inset = 0;
+		if (dy < rad) {
+			uint32_t cy = rad - dy, dx = 0;
+			while (dx < rad && (rad - dx) * (rad - dx) + cy * cy > r2) dx++;
+			inset = dx;
+		} else if (dy >= h - rad) {
+			uint32_t cy = dy - (h - rad) + 1, dx = 0;
+			while (dx < rad && (rad - dx) * (rad - dx) + cy * cy > r2) dx++;
+			inset = dx;
+		}
+		uint32_t *row = bm_strip_buf + (uint64_t)yy * SCREEN.width;
+		uint32_t x0 = x + inset, x1 = x + w - inset;
+		if (x1 > SCREEN.width) x1 = SCREEN.width;
+		for (uint32_t xx = x0; xx < x1; xx++) {
+			row[xx] = col;
+		}
+	}
+}
+
+static void
+bm_strip_blit(uint32_t screen_y, uint32_t h)
+{
+	if (SCREEN.base == 0 || bm_strip_buf == NULL) {
+		return;
+	}
+	if (h > BM_STRIP_H) h = BM_STRIP_H;
+	uint32_t row_bytes = SCREEN.width * sizeof(uint32_t);
+	for (uint32_t sy = 0; sy < h && screen_y + sy < SCREEN.height; sy++) {
+		uint8_t *dst = (uint8_t *)(uintptr_t)(SCREEN.base + (uint64_t)(screen_y + sy) * SCREEN.stride);
+		const uint8_t *src = (const uint8_t *)(bm_strip_buf + (uint64_t)sy * SCREEN.width);
+		memcpy(dst, src, row_bytes);
+	}
+	bm_flush_rows(screen_y, h);
+}
+
+static void
+bm_render_status(const struct bm_sprite *spr, uint8_t r, uint8_t g, uint8_t b)
+{
+	uint32_t cy = SCREEN.height * 74 / 100;
+	uint32_t strip_y = cy >= 16 ? cy - 16 : 0;
+	uint32_t x = SCREEN.width > spr->w ? (SCREEN.width - spr->w) / 2 : 0;
+
+	if (bm_strip_buf != NULL) {
+		memset(bm_strip_buf, 0, (uint64_t)SCREEN.width * BM_STRIP_H * sizeof(uint32_t));
+		bm_strip_draw_sprite(x, cy - strip_y, spr, r, g, b);
+		bm_strip_blit(strip_y, BM_STRIP_H);
+	} else {
+		bm_fill_rect(0, strip_y, SCREEN.width, BM_STRIP_H, bm_rgb(0, 0, 0));
+		bm_draw_sprite(x, cy, spr, r, g, b);
+		bm_flush_rows(strip_y, BM_STRIP_H);
+	}
+}
+
+static void
+bm_render_cards(int sel)
 {
 	uint32_t W = SCREEN.width, H = SCREEN.height;
 	uint32_t card_w = W > 260 ? W - 260 : W - 40;
@@ -571,13 +701,7 @@ bm_render(int sel, int countdown, int timer_active)
 	uint32_t y0 = H * 22 / 100;
 	uint32_t y1 = y0 + card_h + gap;
 
-	/* Pure OLED black background */
-	bm_fill_rect(0, 0, W, H, bm_rgb(0, 0, 0));
-
-	/* Smooth TrueType header */
-	bm_draw_sprite_centered(H * 12 / 100, &bm_spr_header, 165, 175, 195);
-
-	/* Card 0: HyperOS 4 (taller, rounded corners, 192x192 logo, smooth TrueType text) */
+	/* Card 0: HyperOS 4 (opaque rounded rect overwrites prior selection without clearing full screen) */
 	uint32_t c0_fill = (sel == 0) ? bm_rgb(15, 25, 45) : bm_rgb(13, 15, 20);
 	uint32_t c0_bdr  = (sel == 0) ? bm_rgb(45, 115, 255) : bm_rgb(38, 42, 52);
 	bm_draw_card(card_x, y0, card_w, card_h, 42, c0_fill, c0_bdr, sel == 0 ? 7 : 3);
@@ -599,8 +723,54 @@ bm_render(int sel, int countdown, int timer_active)
 	bm_draw_sprite(card_x + 344, y1 + 252, &bm_spr_ios_sub,
 	    sel == 1 ? 195 : 90, sel == 1 ? 200 : 95, sel == 1 ? 212 : 108);
 
-	/* Countdown + smooth rounded progress bar */
+	bm_flush_rows(y0, (y1 + card_h) - y0);
+}
+
+static void
+bm_render_countdown(int countdown, int timer_active)
+{
+	uint32_t W = SCREEN.width, H = SCREEN.height;
+	uint32_t card_w = W > 260 ? W - 260 : W - 40;
 	uint32_t cy = H * 74 / 100;
+	uint32_t strip_y = cy >= 16 ? cy - 16 : 0;
+	uint32_t rel_y = cy - strip_y;
+
+	if (bm_strip_buf != NULL) {
+		memset(bm_strip_buf, 0, (uint64_t)W * BM_STRIP_H * sizeof(uint32_t));
+		if (timer_active) {
+			int sec = countdown < 0 ? 0 : countdown;
+			uint32_t d1w = sec >= 10 ? bm_spr_digits[sec / 10]->w : 0;
+			uint32_t d2w = bm_spr_digits[sec % 10]->w;
+			uint32_t total_w = bm_spr_auto_pre.w + d1w + d2w + bm_spr_auto_suf.w;
+			uint32_t cx = W > total_w ? (W - total_w) / 2 : 20;
+			bm_strip_draw_sprite(cx, rel_y, &bm_spr_auto_pre, 145, 185, 255);
+			cx += bm_spr_auto_pre.w;
+			if (sec >= 10) {
+				bm_strip_draw_sprite(cx, rel_y + 1, bm_spr_digits[sec / 10], 220, 235, 255);
+				cx += d1w;
+			}
+			bm_strip_draw_sprite(cx, rel_y + 1, bm_spr_digits[sec % 10], 220, 235, 255);
+			cx += d2w;
+			bm_strip_draw_sprite(cx, rel_y + 7, &bm_spr_auto_suf, 145, 185, 255);
+
+			uint32_t bar_w = card_w * 72 / 100;
+			uint32_t bar_x = (W - bar_w) / 2;
+			uint32_t bar_y = rel_y + 72;
+			bm_strip_fill_rrect(bar_x, bar_y, bar_w, 12, 6, bm_rgb(28, 34, 48));
+			uint32_t fill_w = (bar_w * (uint32_t)sec) / BOOTMENU_TIMEOUT_SEC;
+			if (fill_w >= 12) {
+				bm_strip_fill_rrect(bar_x, bar_y, fill_w, 12, 6, bm_rgb(45, 115, 255));
+			}
+		} else {
+			uint32_t x = W > bm_spr_press_pwr.w ? (W - bm_spr_press_pwr.w) / 2 : 0;
+			bm_strip_draw_sprite(x, rel_y, &bm_spr_press_pwr, 180, 185, 198);
+		}
+		bm_strip_blit(strip_y, BM_STRIP_H);
+		return;
+	}
+
+	/* Fallback if strip allocation failed: clear only the narrow countdown band */
+	bm_fill_rect(0, strip_y, W, BM_STRIP_H, bm_rgb(0, 0, 0));
 	if (timer_active) {
 		int sec = countdown < 0 ? 0 : countdown;
 		uint32_t d1w = sec >= 10 ? bm_spr_digits[sec / 10]->w : 0;
@@ -628,8 +798,23 @@ bm_render(int sel, int countdown, int timer_active)
 	} else {
 		bm_draw_sprite_centered(cy, &bm_spr_press_pwr, 180, 185, 198);
 	}
+	bm_flush_rows(strip_y, BM_STRIP_H);
+}
 
-	/* Legend */
+static void
+bm_render(int sel, int countdown, int timer_active)
+{
+	uint32_t W = SCREEN.width, H = SCREEN.height;
+
+	/* Pure OLED black background (drawn once on menu entry) */
+	bm_fill_rect(0, 0, W, H, bm_rgb(0, 0, 0));
+
+	/* Smooth TrueType header */
+	bm_draw_sprite_centered(H * 12 / 100, &bm_spr_header, 165, 175, 195);
+
+	/* Cards + countdown + legend */
+	bm_render_cards(sel);
+	bm_render_countdown(countdown, timer_active);
 	bm_draw_sprite_centered(H * 86 / 100, &bm_spr_legend, 118, 124, 138);
 
 	bm_flush_screen();
@@ -671,6 +856,7 @@ bootmenu_run(void)
 		freq = 19200000ULL;
 	}
 
+	bm_strip_init();
 	bm_render(sel, last_sec, timer_active);
 
 	/* 3-sample (60 ms) hardware debounce; prevents transient SPMI/arbiter glitches */
@@ -723,7 +909,8 @@ bootmenu_run(void)
 		if (toggle) {
 			sel ^= 1;
 			timer_active = 0;
-			bm_render(sel, 0, 0);
+			bm_render_cards(sel);
+			bm_render_countdown(0, 0);
 		}
 
 		if (timer_active) {
@@ -734,7 +921,7 @@ bootmenu_run(void)
 				confirm = 1;
 			} else if (rem != last_sec) {
 				last_sec = rem;
-				bm_render(sel, last_sec, 1);
+				bm_render_countdown(last_sec, 1);
 			}
 		}
 
@@ -743,9 +930,11 @@ bootmenu_run(void)
 				bm_render_status(&bm_spr_sw_a, 80, 155, 255);
 				if (!bm_switch_slot_a()) {
 					bm_render_status(&bm_spr_err_slot, 255, 90, 90);
+					bm_strip_free();
 					BS->stall(2000000);
 					return 1;
 				}
+				bm_strip_free();
 				BS->stall(150000);
 				ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 				for (;;) {
@@ -754,6 +943,7 @@ bootmenu_run(void)
 			} else {
 				bm_render_status(&bm_spr_load_ios, 240, 242, 248);
 				if (bm_load_ios_payload()) {
+					bm_strip_free();
 					bm_fill_rect(0, 0, SCREEN.width, SCREEN.height, bm_rgb(0, 0, 0));
 					bm_draw_alpha((SCREEN.width - BOOTMENU_ICON_W) / 2,
 					    (SCREEN.height - BOOTMENU_ICON_H) / 2,
@@ -763,6 +953,7 @@ bootmenu_run(void)
 					return 0;
 				}
 				bm_render_status(&bm_spr_err_ios, 255, 90, 90);
+				bm_strip_free();
 				BS->stall(2000000);
 				return 1;
 			}

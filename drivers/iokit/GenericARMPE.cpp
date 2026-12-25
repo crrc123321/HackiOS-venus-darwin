@@ -409,6 +409,9 @@ GenericARMPE::start(IOService * provider)
 	MiniFairPlayStart();
 	MiniIOHIDResourceStart();
 	MiniIOReportStart();
+	if (!DarwinSPUStart()) {
+		IOLog("GenericARMPE: AppleSPUHIDDevice provider failed to register\n");
+	}
 	registerWakeSettings();
 	return true;
 }

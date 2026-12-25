@@ -345,6 +345,19 @@ elif [ -f "$OBJ/DarwinMetal" ]; then
 	echo "  the Metal plug-in: lib/DarwinMetal.bundle"
 fi
 
+if [ -f "$OBJ/AppleSPULib" ] && [ -f "$IOS/rootfs/System/Library/Extensions/AppleSPU.kext/PlugIns/AppleSPULib.plugin/Info.plist" ]; then
+	mkdir -p "$T/lib/AppleSPULib.plugin"
+	cp "$OBJ/AppleSPULib" "$T/lib/AppleSPULib.plugin/AppleSPULib"
+	cp "$IOS/rootfs/System/Library/Extensions/AppleSPU.kext/PlugIns/AppleSPULib.plugin/Info.plist" "$T/lib/AppleSPULib.plugin/Info.plist"
+	echo "  SPU plug-in: lib/AppleSPULib.plugin"
+fi
+if [ -f "$OBJ/IOHIDLib" ] && [ -f "$IOS/rootfs/System/Library/Extensions/IOHIDFamily.kext/PlugIns/IOHIDLib.plugin/Info.plist" ]; then
+	mkdir -p "$T/lib/IOHIDLib.plugin"
+	cp "$OBJ/IOHIDLib" "$T/lib/IOHIDLib.plugin/IOHIDLib"
+	cp "$IOS/rootfs/System/Library/Extensions/IOHIDFamily.kext/PlugIns/IOHIDLib.plugin/Info.plist" "$T/lib/IOHIDLib.plugin/Info.plist"
+	echo "  HID plug-in: lib/IOHIDLib.plugin"
+fi
+
 # mkjobs.py looks for the cryptexes beside the root filesystem, as ios165/ has them
 S=$IOS/jobsrc
 rm -rf "$S"; mkdir -p "$S"

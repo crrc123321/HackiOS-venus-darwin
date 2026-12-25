@@ -60,10 +60,16 @@ extern void darwin_als_report(uint32_t millilux, const char *source);
 #define EVENT_ATTRIBUTES        128u
 #define EVENT_LOOKUP            768u            /* from the lookup sensor */
 #define EVENT_CONFIG            768u            /* from a sensor: the stream as it runs */
+#define EVENT_CAL               1022u           /* sns_cal_event: bias[], scale[], comp_matrix[], status */
 #define EVENT_SAMPLE            1025u
 #define EVENT_PROXIMITY         769u
 
 #define RATE_50_HZ              0x42480000u     /* 50.0f */
+
+#define SSC_FUSION_ROTV         (DARWIN_MOTION_SENSORS + 0)
+#define SSC_FUSION_GAME_RV      (DARWIN_MOTION_SENSORS + 1)
+#define SSC_FUSION_MAG_CAL      (DARWIN_MOTION_SENSORS + 2)
+#define SSC_ALL_SENSORS         (DARWIN_MOTION_SENSORS + 3)
 
 static LCK_GRP_DECLARE(ssc_lock_group, "darwin-ssc");
 static LCK_MTX_DECLARE(ssc_lock, &ssc_lock_group);       /* what the receive side writes and the rest reads */
@@ -72,7 +78,7 @@ static const struct {
 	const char *type;               /* the hub's data type */
 	const char *name;               /* ours, for the log */
 	bool on_change;                 /* reports when its value changes (514), not at a rate (513) */
-} kinds[DARWIN_MOTION_SENSORS] = {
+} kinds[SSC_ALL_SENSORS] = {
 	[DARWIN_MOTION_ACCEL] = { "accel", "accelerometer", false },
 	[DARWIN_MOTION_GYRO] = { "gyro", "gyroscope", false },
 	[DARWIN_MOTION_MAG] = { "mag", "magnetometer", false },
@@ -80,6 +86,9 @@ static const struct {
 	[DARWIN_MOTION_PROXIMITY] = { "proximity", "proximity sensor", true },
 	[DARWIN_MOTION_STEPS] = { "pedometer", "step counter", true },
 	[DARWIN_MOTION_PICKUP] = { "pickup", "pick-up gesture", true },
+	[SSC_FUSION_ROTV] = { "rotv", "rotation vector", false },
+	[SSC_FUSION_GAME_RV] = { "game_rv", "game rotation vector", false },
+	[SSC_FUSION_MAG_CAL] = { "mag_cal", "magnetometer calibration", true },
 };
 
 /* what streams: the sensors' users say (kern.darwin.sensors_wanted); the orientation and the brightness at the start */
@@ -102,9 +111,10 @@ static struct {
 		bool told;              /* its attributes were said */
 		uint32_t raw_said;      /* its unknown events said in full so far */
 		char name[40], vendor[40];
-	} sensor[DARWIN_MOTION_SENSORS];
+	} sensor[SSC_ALL_SENSORS];
 	struct darwin_motion motion;
 	struct darwin_motion_ring ring;
+	struct darwin_motion_fusion fusion;
 } ssc;
 
 static void say_raw(unsigned s, uint32_t message, const uint8_t *data, size_t length);
@@ -439,7 +449,7 @@ ask_stream(unsigned s, uint32_t rate_bits)
 static int
 sensor_of(uint64_t low, uint64_t high)
 {
-	for (unsigned s = 0; s < DARWIN_MOTION_SENSORS; s++) {
+	for (unsigned s = 0; s < SSC_ALL_SENSORS; s++) {
 		if (ssc.sensor[s].found && ssc.sensor[s].low == low && ssc.sensor[s].high == high) {
 			return (int)s;
 		}
@@ -491,7 +501,7 @@ lookup_event(const uint8_t *data, size_t length)
 			tell("ssc: lookup \"%s\": %u sensor(s)%s\n", name, ids, ids ? "" : " (none)");
 		}
 	}
-	for (unsigned s = 0; s < DARWIN_MOTION_SENSORS && type != NULL; s++) {
+	for (unsigned s = 0; s < SSC_ALL_SENSORS && type != NULL; s++) {
 		if (strlen(kinds[s].type) == type_length && memcmp(kinds[s].type, type, type_length) == 0) {
 			ssc.sensor[s].lookups++;
 			if (ids != 0 && !ssc.sensor[s].found) {
@@ -612,13 +622,19 @@ config_event(unsigned s, const uint8_t *data, size_t length)
 	uint64_t value;
 	const uint8_t *bytes;
 	size_t n;
+	uint32_t rate_bits = 0;
 	char mode[24] = "";
 
 	while (pr_field(&r, &field, &wire, &value, &bytes, &n)) {
 		if (field == 1 && wire == 5) {
+			rate_bits = (uint32_t)value;
 			lck_mtx_lock(&ssc_lock);
-			ssc.motion.rate[s] = (uint32_t)value;
-			ssc.motion.streaming |= 1u << s;
+			if (s < DARWIN_MOTION_SENSORS) {
+				ssc.motion.rate[s] = rate_bits;
+				ssc.motion.streaming |= 1u << s;
+			} else {
+				ssc.fusion.streaming |= 1u << (s - DARWIN_MOTION_SENSORS);
+			}
 			lck_mtx_unlock(&ssc_lock);
 		} else if (field == 5 && wire == 2) {
 			size_t k = n < sizeof(mode) - 1 ? n : sizeof(mode) - 1;
@@ -627,7 +643,101 @@ config_event(unsigned s, const uint8_t *data, size_t length)
 			mode[k] = 0;
 		}
 	}
-	tell("ssc: the %s streams at %s%lld.%03d Hz%s%s\n", kinds[s].name, MILLI(ssc.motion.rate[s]), mode[0] ? ", mode " : "", mode);
+	tell("ssc: the %s streams at %s%lld.%03d Hz%s%s\n", kinds[s].name, MILLI(rate_bits), mode[0] ? ", mode " : "", mode);
+}
+
+/* Quaternion fusion sample from rotv / game_rv: data[0..3] = (x, y, z, w), optional data[4] = heading accuracy (rad). */
+static void
+fusion_sample_event(unsigned s, const uint8_t *data, size_t length)
+{
+	struct pr r = { data, data + length };
+	unsigned field, wire, k = 0;
+	uint64_t value;
+	const uint8_t *bytes;
+	size_t n;
+	uint32_t v[5] = { 0, 0, 0, 0, 0 };
+	int32_t accuracy = -1;
+	uint32_t count = 0;
+	uint64_t now = mach_absolute_time();
+
+	while (pr_field(&r, &field, &wire, &value, &bytes, &n)) {
+		if (field == 1 && wire == 5 && k < 5) {
+			v[k++] = (uint32_t)value;
+		} else if (field == 1 && wire == 2) {
+			for (size_t i = 0; i + 4 <= n && k < 5; i += 4) {
+				v[k++] = (uint32_t)bytes[i] | (uint32_t)bytes[i + 1] << 8 |
+				    (uint32_t)bytes[i + 2] << 16 | (uint32_t)bytes[i + 3] << 24;
+			}
+		} else if (field == 2 && wire == 0) {
+			accuracy = (int32_t)value;
+		}
+	}
+	if (k < 4) {
+		say_raw(s, EVENT_SAMPLE, data, length);
+		ssc.bad++;
+		return;
+	}
+	lck_mtx_lock(&ssc_lock);
+	ssc.fusion.streaming |= 1u << (s - DARWIN_MOTION_SENSORS);
+	if (s == SSC_FUSION_ROTV) {
+		ssc.fusion.rotv_time = now;
+		memcpy(ssc.fusion.rotv_q, v, sizeof(ssc.fusion.rotv_q));
+		ssc.fusion.rotv_err = k >= 5 ? v[4] : 0;
+		ssc.fusion.rotv_accuracy = accuracy;
+		count = ++ssc.fusion.rotv_count;
+	} else if (s == SSC_FUSION_GAME_RV) {
+		ssc.fusion.game_rv_time = now;
+		memcpy(ssc.fusion.game_rv_q, v, sizeof(ssc.fusion.game_rv_q));
+		ssc.fusion.game_rv_accuracy = accuracy;
+		count = ++ssc.fusion.game_rv_count;
+	}
+	lck_mtx_unlock(&ssc_lock);
+	if (count <= 2) {
+		tell("ssc: %s sample %u: %s%lld.%03d %s%lld.%03d %s%lld.%03d %s%lld.%03d, accuracy %d\n",
+		    kinds[s].name, count, MILLI(v[0]), MILLI(v[1]), MILLI(v[2]), MILLI(v[3]), accuracy);
+	}
+}
+
+/* Calibration event (sns_cal_event, msgid 1022) from mag_cal: field 1 = bias[3] (uT), field 4 = status (0..3). */
+static void
+cal_event(unsigned s, const uint8_t *data, size_t length)
+{
+	struct pr r = { data, data + length };
+	unsigned field, wire, k = 0;
+	uint64_t value;
+	const uint8_t *bytes;
+	size_t n;
+	uint32_t bias[3] = { 0, 0, 0 };
+	int32_t accuracy = 0;
+	uint32_t count = 0;
+	uint64_t now = mach_absolute_time();
+
+	while (pr_field(&r, &field, &wire, &value, &bytes, &n)) {
+		if (field == 1 && wire == 5 && k < 3) {
+			bias[k++] = (uint32_t)value;
+		} else if (field == 1 && wire == 2) {
+			for (size_t i = 0; i + 4 <= n && k < 3; i += 4) {
+				bias[k++] = (uint32_t)bytes[i] | (uint32_t)bytes[i + 1] << 8 |
+				    (uint32_t)bytes[i + 2] << 16 | (uint32_t)bytes[i + 3] << 24;
+			}
+		} else if (field == 4 && wire == 0) {
+			accuracy = (int32_t)value;
+		}
+	}
+	if (k < 3) {
+		return;
+	}
+	lck_mtx_lock(&ssc_lock);
+	ssc.fusion.mag_cal_time = now;
+	memcpy(ssc.fusion.mag_bias, bias, sizeof(ssc.fusion.mag_bias));
+	ssc.fusion.mag_cal_accuracy = accuracy;
+	ssc.fusion.streaming |= DARWIN_FUSION_MAG_CAL;
+	count = ++ssc.fusion.mag_cal_count;
+	lck_mtx_unlock(&ssc_lock);
+	if (count <= 4) {
+		tell("ssc: %s %u: bias %s%lld.%03d %s%lld.%03d %s%lld.%03d uT, accuracy %d\n",
+		    kinds[s].name, count, MILLI(bias[0]), MILLI(bias[1]), MILLI(bias[2]), accuracy);
+	}
 }
 
 /* A sample {1 each value: a float, one by one or packed; 2 accuracy}. */
@@ -782,11 +892,15 @@ report(const uint8_t *data, size_t length)
 			if (low == SSC_LOOKUP_ID && high == SSC_LOOKUP_ID && message == EVENT_LOOKUP && body != NULL) {
 				lookup_event(body, body_length);
 			} else if ((s = sensor_of(low, high)) >= 0 && body != NULL) {
-				if (s == DARWIN_MOTION_PICKUP && message != EVENT_CONFIG && message != EVENT_ATTRIBUTES && message != 1022) {
+				if (s == DARWIN_MOTION_PICKUP && message != EVENT_CONFIG && message != EVENT_ATTRIBUTES && message != EVENT_CAL) {
 					gesture_event((unsigned)s, (uint32_t)message, hub_time, body, body_length);
+				} else if (s == SSC_FUSION_MAG_CAL && message == EVENT_CAL) {
+					cal_event((unsigned)s, body, body_length);
+				} else if ((s == SSC_FUSION_ROTV || s == SSC_FUSION_GAME_RV) && message == EVENT_SAMPLE) {
+					fusion_sample_event((unsigned)s, body, body_length);
 				} else if (message == EVENT_PROXIMITY && s == DARWIN_MOTION_PROXIMITY) {
 					proximity_event(hub_time, body, body_length);
-				} else if (message == EVENT_SAMPLE) {
+				} else if (message == EVENT_SAMPLE && s < DARWIN_MOTION_SENSORS) {
 					sample_event((unsigned)s, hub_time, body, body_length);
 				} else if (message == EVENT_ATTRIBUTES) {
 					attributes_event((unsigned)s, body, body_length);
@@ -869,6 +983,7 @@ ssc_server(__unused void *context, bool arrived, uint32_t service, __unused uint
 		ssc.peer = 0;
 		lck_mtx_lock(&ssc_lock);
 		ssc.motion.streaming = 0;
+		ssc.fusion.streaming = 0;
 		lck_mtx_unlock(&ssc_lock);
 		tell("ssc: the sensor hub has gone\n");
 	}
@@ -880,17 +995,21 @@ static void
 say_state(const char *when)
 {
 	struct darwin_motion m;
+	struct darwin_motion_fusion f;
 
 	lck_mtx_lock(&ssc_lock);
 	m = ssc.motion;
+	f = ssc.fusion;
 	lck_mtx_unlock(&ssc_lock);
 	tell("ssc: %s: streaming %#x of %#x (wanted %#x); accelerometer %u (%s%lld.%03d %s%lld.%03d %s%lld.%03d m/s2), gyroscope %u, "
 	    "magnetometer %u (%s%lld.%03d %s%lld.%03d %s%lld.%03d uT), light %u (%s%lld.%03d lux), proximity %u (%s, %u), steps %u "
-	    "(%s%lld.%03d), pick-ups %u; %u reports, %u answers, %u refused, %u odd\n", when, m.streaming, m.found, wanted,
+	    "(%s%lld.%03d), pick-ups %u, fusion %#x/%#x (rotv %u, game_rv %u, mag_cal %u); %u reports, %u answers, %u refused, %u odd\n",
+	    when, m.streaming, m.found, wanted,
 	    m.sample[0].count, MILLI(m.sample[0].v[0]), MILLI(m.sample[0].v[1]), MILLI(m.sample[0].v[2]), m.sample[1].count,
 	    m.sample[2].count, MILLI(m.sample[2].v[0]), MILLI(m.sample[2].v[1]), MILLI(m.sample[2].v[2]), m.sample[3].count,
 	    MILLI(m.sample[3].v[0]), m.sample[4].count, m.sample[4].v[0] ? "near" : "far", m.sample[4].v[1], m.sample[5].count,
-	    MILLI(m.sample[5].v[0]), m.sample[6].count, ssc.reports, ssc.answers, ssc.refusals, ssc.bad);
+	    MILLI(m.sample[5].v[0]), m.sample[6].count, f.streaming, f.found, f.rotv_count, f.game_rv_count, f.mag_cal_count,
+	    ssc.reports, ssc.answers, ssc.refusals, ssc.bad);
 }
 
 /* What streams follows what is wanted: a sensor started (at 50 Hz, or on change) or stopped, each as it changes. */
@@ -900,8 +1019,14 @@ follow_wanted(uint32_t *now_active)
 	uint32_t *active_bits = now_active;
 
 	uint32_t want = wanted;
+	if (want & (1u << DARWIN_MOTION_GYRO)) {
+		want |= 1u << SSC_FUSION_GAME_RV;
+	}
+	if (want & (1u << DARWIN_MOTION_MAG)) {
+		want |= (1u << SSC_FUSION_ROTV) | (1u << SSC_FUSION_MAG_CAL);
+	}
 
-	for (unsigned s = 0; s < DARWIN_MOTION_SENSORS; s++) {
+	for (unsigned s = 0; s < SSC_ALL_SENSORS; s++) {
 		bool on = (*active_bits >> s) & 1, should = ((want >> s) & 1) && ssc.sensor[s].found;
 
 		if (on == should || ssc.peer == 0) {
@@ -920,7 +1045,11 @@ follow_wanted(uint32_t *now_active)
 			ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_DISABLE, NULL, 0);
 			lck_mtx_lock(&ssc_lock);
 			*active_bits &= ~(1u << s);
-			ssc.motion.streaming &= ~(1u << s);
+			if (s < DARWIN_MOTION_SENSORS) {
+				ssc.motion.streaming &= ~(1u << s);
+			} else {
+				ssc.fusion.streaming &= ~(1u << (s - DARWIN_MOTION_SENSORS));
+			}
 			lck_mtx_unlock(&ssc_lock);
 		}
 		if (!(single_shot & 1u << s) || ssc.sensor[s].raw_said == 0) {
@@ -948,21 +1077,27 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 	 * soon as it is wanted.
 	 */
 	while (ssc.wanted) {
-		if (found < DARWIN_MOTION_SENSORS && round < 36 && (last_lookup == 0 || now_ns() - last_lookup > 5000000000ull)) {
+		if (found < SSC_ALL_SENSORS && round < 36 && (last_lookup == 0 || now_ns() - last_lookup > 5000000000ull)) {
 			last_lookup = now_ns();
 			round++;
-			for (unsigned s = 0; s < DARWIN_MOTION_SENSORS; s++) {
+			for (unsigned s = 0; s < SSC_ALL_SENSORS; s++) {
 				if (!ssc.sensor[s].found) {
 					ask_lookup(kinds[s].type, true);
 				}
 			}
 		}
 		found = 0;
-		for (unsigned s = 0; s < DARWIN_MOTION_SENSORS; s++) {
+		for (unsigned s = 0; s < SSC_ALL_SENSORS; s++) {
 			found += ssc.sensor[s].found;
-			if (ssc.sensor[s].found && !((ssc.motion.found >> s) & 1)) {
+			bool marked = s < DARWIN_MOTION_SENSORS ? ((ssc.motion.found >> s) & 1) != 0 :
+			    ((ssc.fusion.found >> (s - DARWIN_MOTION_SENSORS)) & 1) != 0;
+			if (ssc.sensor[s].found && !marked) {
 				lck_mtx_lock(&ssc_lock);
-				ssc.motion.found |= 1u << s;
+				if (s < DARWIN_MOTION_SENSORS) {
+					ssc.motion.found |= 1u << s;
+				} else {
+					ssc.fusion.found |= 1u << (s - DARWIN_MOTION_SENSORS);
+				}
 				lck_mtx_unlock(&ssc_lock);
 				tell("ssc: the %s is there (after %u s)\n", kinds[s].name, round * 5);
 			}
@@ -974,7 +1109,7 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		sleep_ms(100);
 	}
-	for (unsigned s = 0; s < DARWIN_MOTION_SENSORS && ssc.peer != 0; s++) {
+	for (unsigned s = 0; s < SSC_ALL_SENSORS && ssc.peer != 0; s++) {
 		if ((active >> s) & 1) {
 			ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_DISABLE, NULL, 0);
 		}
@@ -1080,6 +1215,59 @@ sysctl_motion_ring SYSCTL_HANDLER_ARGS
 	return error;
 }
 
+static int
+sysctl_spu_bind SYSCTL_HANDLER_ARGS
+{
+	struct darwin_spu_bind req_bind;
+	int error;
+
+#pragma unused(oidp, arg1, arg2)
+	if (req->newptr == USER_ADDR_NULL) {
+		return EINVAL;
+	}
+	if (req->newlen != sizeof(req_bind)) {
+		return EINVAL;
+	}
+	error = SYSCTL_IN(req, &req_bind, sizeof(req_bind));
+	if (error != 0) {
+		return error;
+	}
+	return darwin_spu_set_virtual_id(req_bind.registry_id, req_bind.usage_page, req_bind.usage);
+}
+
+static int
+sysctl_spu_event SYSCTL_HANDLER_ARGS
+{
+	struct darwin_spu_event ev;
+	int error;
+
+#pragma unused(oidp, arg1, arg2)
+	if (req->newptr == USER_ADDR_NULL || req->newlen != sizeof(ev)) {
+		return EINVAL;
+	}
+	error = SYSCTL_IN(req, &ev, sizeof(ev));
+	if (error != 0) {
+		return error;
+	}
+	if (ev.length == 0 || ev.length > sizeof(ev.data)) {
+		return EINVAL;
+	}
+	return darwin_spu_post_event(ev.registry_id, ev.data, ev.length);
+}
+
+static int
+sysctl_motion_fusion SYSCTL_HANDLER_ARGS
+{
+	struct darwin_motion_fusion f;
+
+#pragma unused(oidp, arg1, arg2)
+	lck_mtx_lock(&ssc_lock);
+	f = ssc.fusion;
+	lck_mtx_unlock(&ssc_lock);
+	f.version = DARWIN_MOTION_FUSION_VERSION;
+	return SYSCTL_OUT(req, &f, sizeof(f));
+}
+
 SYSCTL_DECL(_kern_darwin);
 SYSCTL_PROC(_kern_darwin, OID_AUTO, motion_ring, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_motion_ring, "S,darwin_motion_ring", "every sensor's last samples (struct darwin_motion_ring, sys/board/motion.h)");
@@ -1087,3 +1275,9 @@ SYSCTL_PROC(_kern_darwin, OID_AUTO, sensors_wanted, CTLTYPE_INT | CTLFLAG_RW | C
     sysctl_sensors_wanted, "I", "the sensors that are to stream, a bit each (sys/board/motion.h)");
 SYSCTL_PROC(_kern_darwin, OID_AUTO, motion, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_motion, "S,darwin_motion", "the motion sensors' latest samples (struct darwin_motion, sys/board/motion.h)");
+SYSCTL_PROC(_kern_darwin, OID_AUTO, motion_fusion, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    sysctl_motion_fusion, "S,darwin_motion_fusion", "SLPI rotv/game_rv/mag_cal fusion state (struct darwin_motion_fusion, sys/board/motion.h)");
+SYSCTL_PROC(_kern_darwin, OID_AUTO, spu_bind, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    sysctl_spu_bind, "S,darwin_spu_bind", "bind a virtual HID registry ID to AppleSPUHIDDriver");
+SYSCTL_PROC(_kern_darwin, OID_AUTO, spu_event, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
+    sysctl_spu_event, "S,darwin_spu_event", "post a serialized IOHIDEvent to an AppleSPUHIDDriver FastPath queue");

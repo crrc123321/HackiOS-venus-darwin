@@ -70,7 +70,57 @@ struct darwin_motion_ring {
 	} sample[DARWIN_MOTION_SENSORS][DARWIN_MOTION_RING];
 };
 
+/* Virtual SPU service registry binding and serialized FastPath event (kern.darwin.spu_bind / spu_event). */
+struct darwin_spu_bind {
+	uint64_t registry_id;
+	uint32_t usage_page;
+	uint32_t usage;
+};
+
+struct darwin_spu_event {
+	uint64_t registry_id;
+	uint32_t length;
+	uint8_t  data[256];
+};
+
+/*
+ * Hardware sensor-hub fusion & calibration (sysctl kern.darwin.motion_fusion):
+ *   - rotv:    9-axis ENU rotation vector quaternion (x, y, z, w) + optional heading accuracy (rad)
+ *   - game_rv: 6-axis game rotation vector quaternion (x, y, z, w)
+ *   - mag_cal: live hard-iron magnetometer bias (uT) and calibration accuracy (0..3)
+ * All floats are raw IEEE 754 bit patterns (kernel does no floating point).
+ */
+#define DARWIN_MOTION_FUSION_VERSION 1
+#define DARWIN_FUSION_ROTV           (1u << 0)
+#define DARWIN_FUSION_GAME_RV        (1u << 1)
+#define DARWIN_FUSION_MAG_CAL        (1u << 2)
+
+struct darwin_motion_fusion {
+	uint32_t version;
+	uint32_t found;
+	uint32_t streaming;
+	uint32_t reserved;
+	uint64_t rotv_time;
+	uint32_t rotv_q[4];
+	uint32_t rotv_err;
+	int32_t  rotv_accuracy;
+	uint32_t rotv_count;
+	uint32_t pad0;
+	uint64_t game_rv_time;
+	uint32_t game_rv_q[4];
+	int32_t  game_rv_accuracy;
+	uint32_t game_rv_count;
+	uint64_t mag_cal_time;
+	uint32_t mag_bias[3];
+	int32_t  mag_cal_accuracy;
+	uint32_t mag_cal_count;
+	uint32_t pad1;
+};
+_Static_assert(sizeof(struct darwin_motion_fusion) == 120, "darwin_motion_fusion size must be 120 bytes");
+
 #ifdef KERNEL
+int darwin_spu_set_virtual_id(uint64_t registry_id, uint32_t usage_page, uint32_t usage);
+int darwin_spu_post_event(uint64_t registry_id, const void *data, uint32_t length);
 struct darwin_qrtr_ops;
 struct darwin_fastrpc_ops {
 	bool (*open)(void);

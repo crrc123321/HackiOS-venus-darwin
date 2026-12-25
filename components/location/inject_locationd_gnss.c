@@ -102,27 +102,10 @@ hk_coregps_is_available(void)
  *      0x101746fc8  tbnz w8, #0, 0x101746fec  -> b 0x101746fec
  *    Its other tests -- position and altitude plausibility, the cell cross-check, the time checks -- stay.
  *
- * 6. The compass. locationd makes one at 0x100ae9d04: CLCompass7, "Compass for AOP", where its capability mask says
- *    the motion sensors are an iPhone's sensor processor's (bits 5 or 6: 0x100233a84) -- a compass that takes the
- *    processor's own fused report (vendor events of {0xff0c, 8}, 108 bytes: its attitude, the calibrated field and
- *    its accuracy) and nothing else -- and CLCompass6, "Legacy compass", otherwise (0x10081ac44: where there is a
- *    magnetometer), which works from the raw accelerometer, gyroscope and magnetometer services. Here those are the
- *    phone's sensors as backboardd's HID services ({0xff00, 3 / 9 / 0xa}, inject.c, boot-arg sensors=1) and there
- *    is no sensor processor to fuse them, so the legacy one is made:
- *      0x100ae9d1c  cbz w0, 0x100ae9d48  -> b 0x100ae9d48
- *    Only the compass's choice: the mask itself, read in many other places, stays as it is.
- *
- * 7. The device's motion. CLCompass6 takes the direction of gravity from CLDeviceMotion's fusion of the accelerometer
- *    and the gyroscope (mode 3; without it no sample reaches its calibrator and no heading is sent), and apps take
- *    CMDeviceMotion from the same place. CLDeviceMotion::enableSensorFusionWithMode (0x1011ea748) builds each mode on
- *    the sensor processor's fusion -- CLSensorFusionService6AxisSPU, 9AxisSPU, the gyroscope's on the SPU -- where the
- *    capability mask says there is one (bits 4, 5, 9), and on the application processor otherwise
- *    (CLSensorFusionServiceLegacy, 9Axis: CLAccelerometer and CLGyro, from the raw services {0xff00, 3} and
- *    {0xff00, 9} that backboardd has here). There is no sensor processor here, so every mode is built on ours:
- *      0x1011ea958  tbnz w0, #4, ...  -> b 0x1011ea964   (6 axes: neither SPU branch)
- *      0x1011ea9b8  tbnz w0, #5, ...  -> nop             (9 axes)
- *      0x1011eaaa4, 0x1011eb224, 0x1011e9bf0  tbnz w0, #9, ...  -> nop   (the gyroscope alone, in its three places)
- *    Stopping a mode picks its object from its own fields, not from the mask: nothing else to change.
+ * 6-7. Compass and device motion (SPU). On venus, BoardSPU.cpp + AppleSPULib.plugin / IOHIDLib.plugin +
+ *    userland/userland/src/spu_fusion.h provide native virtual Apple SPU HID services ({0xff0c, 4/5/7/8},
+ *    backed by Qualcomm SLPI hardware fusion rotv/game_rv/mag_cal), so locationd natively runs CLCompass7
+ *    and CLSensorFusionService*SPU without needing the legacy AP compass/fusion binary patches.
  *
  * 9. Fitness tracking. Whether locationd counts steps at all (CLMotionCoprocessor's byte 0x493, the step notifier's
  *    "enabled") is decided at 0x1003cb744: the Fitness Tracking switch AND the device's activation ("#SystemState,
@@ -148,12 +131,6 @@ struct patch {
 static const struct patch patches[] = {
 	{ "bundlecheck", 0x1000578ccULL, 2, { 0xeb1602bf, 0x54000300 }, { 0xb40003a0, 0xd503201f } },
 	{ "multiconst",  0x101746fc8ULL, 1, { 0x37000128 },             { 0x14000009 } },
-	{ "legacycompass", 0x100ae9d1cULL, 1, { 0x34000160 },           { 0x1400000b } },
-	{ "fusion6",     0x1011ea958ULL, 1, { 0x37202800 },             { 0x14000003 } },
-	{ "fusion9",     0x1011ea9b8ULL, 1, { 0x37281100 },             { 0xd503201f } },
-	{ "gyroonly1",   0x1011eaaa4ULL, 1, { 0x37481100 },             { 0xd503201f } },
-	{ "gyroonly2",   0x1011eb224ULL, 1, { 0x37480480 },             { 0xd503201f } },
-	{ "gyroonly3",   0x1011e9bf0ULL, 1, { 0x37480280 },             { 0xd503201f } },
 	{ "fitnessactivated", 0x1003cb7a0ULL, 1, { 0x3941e677 },        { 0x52800037 } },
 	/*
 	 * CLOrientationNotifier::sendConfiguration, locationd's own copy: with no driver interface for the sensor processor

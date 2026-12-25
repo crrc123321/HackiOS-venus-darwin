@@ -856,6 +856,7 @@ struct service {
 	IOHIDEventRef last;             /* the last event sent (the orientation's, the light's, the proximity's), for copyEvent */
 	volatile int detection_mode;    /* the proximity sensor's "DetectionMode" (0 off; 1..5 on), -1 before any */
 	volatile int modes;             /* how many times it was set */
+	uint64_t registry_id;           /* virtual service's HID registry ID, bound to kernel AppleSPUHIDDriver */
 };
 
 /* The properties of a service of ours; the event server asks for them one at a time. */
@@ -983,6 +984,97 @@ static const struct virtual_service_callbacks service_callbacks = {
  *
  * KEPT, if not NULL, is given the service's own state, for a caller that reads what clients set on it.
  */
+typedef CFTypeRef (*hid_get_registry_id_fn)(IOHIDServiceClientRef service);
+typedef CFDataRef (*hid_event_create_data_fn)(CFAllocatorRef allocator, IOHIDEventRef event);
+
+struct spu_bind_req {
+	uint64_t registry_id;
+	uint32_t usage_page;
+	uint32_t usage;
+};
+
+struct spu_event_req {
+	uint64_t registry_id;
+	uint32_t length;
+	uint8_t  data[256];
+};
+
+static uint64_t last_hid_registry_id;
+
+static bool
+is_spu_service(int page, int usage)
+{
+	return page == 0xff0c || (page == 0x20 && usage == 0x8a);
+}
+
+static uint64_t
+hid_service_registry_id(IOHIDServiceClientRef service)
+{
+	static hid_get_registry_id_fn get_id;
+	static bool looked;
+	long long value = 0;
+
+	if (service == NULL) {
+		return 0;
+	}
+	if (!looked) {
+		get_id = (hid_get_registry_id_fn)dlsym(RTLD_DEFAULT, "IOHIDServiceClientGetRegistryID");
+		looked = true;
+	}
+	if (get_id == NULL) {
+		return 0;
+	}
+	CFTypeRef num = get_id(service);
+	if (num != NULL && CFGetTypeID(num) == CFNumberGetTypeID()) {
+		CFNumberGetValue((CFNumberRef)num, kCFNumberSInt64Type, &value);
+	}
+	return (uint64_t)value;
+}
+
+static void
+spu_bind_registry_id(uint64_t registry_id, uint32_t page, uint32_t usage)
+{
+	struct spu_bind_req req = { .registry_id = registry_id, .usage_page = page, .usage = usage };
+
+	if (registry_id == 0) {
+		return;
+	}
+	(void)sysctlbyname("kern.darwin.spu_bind", NULL, NULL, &req, sizeof(req));
+}
+
+static void
+spu_post_fastpath_event(uint64_t registry_id, IOHIDEventRef event)
+{
+	static hid_event_create_data_fn create_data;
+	static bool looked;
+
+	if (registry_id == 0 || event == NULL) {
+		return;
+	}
+	if (!looked) {
+		create_data = (hid_event_create_data_fn)dlsym(RTLD_DEFAULT, "IOHIDEventCreateData");
+		looked = true;
+	}
+	if (create_data == NULL) {
+		return;
+	}
+	CFDataRef data = create_data(NULL, event);
+	if (data == NULL) {
+		return;
+	}
+	CFIndex len = CFDataGetLength(data);
+	const uint8_t *bytes = CFDataGetBytePtr(data);
+	if (bytes != NULL && len > 0 && len <= (CFIndex)sizeof(((struct spu_event_req *)0)->data)) {
+		struct spu_event_req req;
+		memset(&req, 0, sizeof(req));
+		req.registry_id = registry_id;
+		req.length = (uint32_t)len;
+		memcpy(req.data, bytes, (size_t)len);
+		(void)sysctlbyname("kern.darwin.spu_event", NULL, NULL, &req, sizeof(req));
+	}
+	CFRelease(data);
+}
+
 static IOHIDServiceClientRef
 make_service_ours(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display, CFDictionaryRef extra,
     struct service **kept)
@@ -996,6 +1088,8 @@ make_service_ours(IOHIDEventSystemClientRef client, const char *product, int pag
 	CFStringRef name = CFStringCreateWithCString(NULL, product, kCFStringEncodingUTF8);
 	CFNumberRef page_number = number(page), usage_number = number(usage), zero = number(0);
 	CFArrayRef pairs;
+	bool spu = is_spu_service(page, usage);
+	uint64_t predicted_id = 0;
 
 	CFDictionarySetValue(pair, CFSTR("DeviceUsagePage"), page_number);
 	CFDictionarySetValue(pair, CFSTR("DeviceUsage"), usage_number);
@@ -1006,7 +1100,25 @@ make_service_ours(IOHIDEventSystemClientRef client, const char *product, int pag
 	CFDictionarySetValue(properties, CFSTR("DeviceUsage"), usage_number);
 	CFDictionarySetValue(properties, CFSTR("DeviceUsagePairs"), pairs);
 	CFDictionarySetValue(properties, CFSTR("Built-In"), kCFBooleanTrue);
-	CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPI"));
+	if (spu) {
+		CFMutableDictionaryRef plugins = CFDictionaryCreateMutable(NULL, 4, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+		if (plugins != NULL) {
+			CFDictionarySetValue(plugins, CFSTR("3BC5CC87-845E-48AB-A9C2-9436001BA68A"),
+			    CFSTR("/darwin/lib/AppleSPULib.plugin"));
+			CFDictionarySetValue(plugins, CFSTR("7ACF5332-1A35-4893-87CB-BA64E1887FAE"),
+			    CFSTR("/darwin/lib/AppleSPULib.plugin"));
+			CFDictionarySetValue(plugins, CFSTR("755EBE42-1F22-467D-8006-6C024B5F6256"),
+			    CFSTR("/darwin/lib/AppleSPULib.plugin"));
+			CFDictionarySetValue(plugins, CFSTR("0B842ADD-C395-4352-95F6-6585EB515623"),
+			    CFSTR("/darwin/lib/IOHIDLib.plugin"));
+			CFDictionarySetValue(properties, CFSTR("IOCFPlugInTypes"), plugins);
+			CFRelease(plugins);
+		}
+		CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPU"));
+	} else {
+		CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPI"));
+	}
 	CFDictionarySetValue(properties, CFSTR("Manufacturer"), CFSTR("Darwin"));
 	CFDictionarySetValue(properties, CFSTR("Product"), name);
 	CFDictionarySetValue(properties, CFSTR("VendorID"), zero);
@@ -1039,6 +1151,11 @@ make_service_ours(IOHIDEventSystemClientRef client, const char *product, int pag
 	if (kept != NULL) {
 		*kept = made;
 	}
+	/* Pre-bind predicted consecutive registry ID so CoreMotion finds AppleSPUHIDDriver immediately on arrival. */
+	if (spu && last_hid_registry_id != 0) {
+		predicted_id = last_hid_registry_id + 1;
+		spu_bind_registry_id(predicted_id, (uint32_t)page, (uint32_t)usage);
+	}
 	for (int attempt = 1; attempt <= 20; attempt++) {
 		made->opened = false;
 		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &service_callbacks, NULL, made);
@@ -1055,6 +1172,16 @@ make_service_ours(IOHIDEventSystemClientRef client, const char *product, int pag
 		IOHIDVirtualServiceClientRemove(service);
 		CFRelease(service);
 		service = NULL;
+	}
+	if (service != NULL) {
+		uint64_t actual_id = hid_service_registry_id(service);
+		if (actual_id != 0) {
+			made->registry_id = actual_id;
+			last_hid_registry_id = actual_id;
+			if (spu && actual_id != predicted_id) {
+				spu_bind_registry_id(actual_id, (uint32_t)page, (uint32_t)usage);
+			}
+		}
 	}
 	if (kept != NULL) {
 		*kept = made;
@@ -1114,6 +1241,25 @@ struct darwin_motion_ring {
 	} sample[MOTION_SENSORS][MOTION_RING];
 };
 
+#define MOTION_FUSION_VERSION           1
+struct darwin_motion_fusion {
+	uint32_t version, found, streaming, reserved;
+	uint64_t rotv_time;
+	uint32_t rotv_q[4];
+	uint32_t rotv_err;
+	int32_t  rotv_accuracy;
+	uint32_t rotv_count, pad0;
+	uint64_t game_rv_time;
+	uint32_t game_rv_q[4];
+	int32_t  game_rv_accuracy;
+	uint32_t game_rv_count;
+	uint64_t mag_cal_time;
+	uint32_t mag_bias[3];
+	int32_t  mag_cal_accuracy;
+	uint32_t mag_cal_count, pad1;
+};
+_Static_assert(sizeof(struct darwin_motion_fusion) == 120, "darwin_motion_fusion ABI mismatch");
+
 extern IOHIDEventRef IOHIDEventCreateDeviceOrientationEventWithUsage(CFAllocatorRef allocator, uint64_t time, uint32_t usage,
     uint32_t options);
 extern IOHIDEventRef IOHIDEventCreateVendorDefinedEvent(CFAllocatorRef allocator, uint64_t time, uint32_t page, uint32_t usage,
@@ -1127,6 +1273,8 @@ extern IOHIDEventRef IOHIDEventCreateCompassEvent(CFAllocatorRef allocator, uint
 extern IOHIDEventRef IOHIDEventCreateAmbientLightSensorEvent(CFAllocatorRef allocator, uint64_t time, uint32_t level, uint32_t options);
 extern IOHIDEventRef IOHIDEventCreateProximtyEvent(CFAllocatorRef allocator, uint64_t time, uint32_t mask, uint32_t options);   /* (sic) */
 
+#include "spu_fusion.h"
+
 #define HID_PAGE_SENSOR                 0x20
 #define HID_USAGE_DEVICE_ORIENTATION    0x8a
 #define HID_PAGE_APPLE_MOTION           0xff00
@@ -1137,27 +1285,43 @@ extern IOHIDEventRef IOHIDEventCreateProximtyEvent(CFAllocatorRef allocator, uin
 #define HID_USAGE_PROXIMITY             0x08
 #define HID_PAGE_APPLE_SPU              0xff0c
 #define HID_USAGE_WAKE_GESTURE          0x03
+#define HID_USAGE_SPU_COMPASS_ALT       0x04
+#define HID_USAGE_SPU_6AXIS             0x05
+#define HID_USAGE_SPU_GYRO              0x07
+#define HID_USAGE_SPU_9AXIS             0x08
 #define PROXIMITY_NEAR                  0x440   /* an object at the top of the display: the receiver's bit (0x40, what an active
 						   detection takes: a call) and the crude one (0x400, what a passive one takes: a pocket) */
 #define ORIENTATION_USAGE_BASE          0x64
 #define STANDARD_GRAVITY                9.80665
 
+/* SPU virtual motion channels: {0xff0c, 5} 6-axis, {0xff0c, 7} gyro-only, {0xff0c, 8} 9-axis/compass, {0xff0c, 4} alt compass */
+#define SPU_CH_6AXIS                    0
+#define SPU_CH_GYRO                     1
+#define SPU_CH_9AXIS                    2
+#define SPU_CH_COMPASS_ALT              3
+#define SPU_CHANNELS                    4
+
 static struct {
-	IOHIDServiceClientRef orientation, sensor[3], light, proximity, wake;
-	struct service *orientation_ours, *sensor_ours[3], *light_ours, *proximity_ours, *wake_ours;
+	IOHIDServiceClientRef orientation, sensor[3], light, proximity, wake, spu[SPU_CHANNELS];
+	struct service *orientation_ours, *sensor_ours[3], *light_ours, *proximity_ours, *wake_ours, *spu_ours[SPU_CHANNELS];
 	uint32_t pickup_seen;           /* the kernel's pick-up count last taken */
 	int woke;                       /* a raise was said (Detected) and not yet put down (Dismissed) */
 	uint32_t flat_ticks;            /* how long the phone has lain flat since */
 	uint32_t light_seen, proximity_seen;    /* the kernel's counts last taken */
+	int light_asked_seen;           /* the light service's "asked" when it was last answered */
 	int near;                       /* the proximity last sent: 1 near, 0 far, -1 none yet */
 	int modes_seen;                 /* the proximity service's "modes" when it was last answered */
 	uint32_t lux;                   /* the last light, in lux */
 	uint32_t seen[3];               /* the kernel's counts last sent */
+	uint32_t rotv_seen, game_rv_seen, mag_cal_seen;
 	int current;                    /* the orientation said last (1..6; 0: none yet) */
 	int asked_seen;                 /* the orientation service's "asked" when it was last answered */
 	int forced;                     /* boot-arg motion_force=N (1..6): that orientation, whatever the sensors say (a test) */
-	int intervals[4];               /* the services' ReportInterval when last said (orientation, then the sensors) */
-	uint32_t changes, sent[3], ticks;
+	long long intervals[4 + SPU_CHANNELS]; /* services' ReportInterval when last said */
+	uint32_t changes, sent[3], spu_sent[SPU_CHANNELS], ticks;
+	uint64_t spu_last_us[SPU_CHANNELS];
+	float last_rate[3], last_uaccel[3];
+	struct spu_fusion fusion;
 	int wanted;                     /* what kern.darwin.sensors_wanted was last set to (-1: not yet) */
 } motion = { .wanted = -1, .near = -1 };
 
@@ -1227,9 +1391,14 @@ static void
 motion_light(const struct darwin_motion_ring *r)
 {
 	uint32_t count = r->count[3];
+	bool client_asked;
 	IOHIDEventRef event;
 
-	if (motion.light == NULL || (count == motion.light_seen && (motion.ticks % 50 != 0 || motion.light_ours->report_interval <= 0))) {
+	if (motion.light == NULL) {
+		return;
+	}
+	client_asked = motion.light_ours->asked != motion.light_asked_seen && motion.light_ours->report_interval > 0;
+	if (count == motion.light_seen && !client_asked) {
 		return;
 	}
 	if (count != motion.light_seen) {
@@ -1244,6 +1413,7 @@ motion_light(const struct darwin_motion_ring *r)
 	if (count == 0) {
 		return;
 	}
+	motion.light_asked_seen = motion.light_ours->asked;
 	event = IOHIDEventCreateAmbientLightSensorEvent(NULL, mach_absolute_time(), motion.lux, 0);
 	if (event != NULL) {
 		IOHIDVirtualServiceClientDispatchEvent(motion.light, event);
@@ -1353,41 +1523,107 @@ motion_wake(const struct darwin_motion_ring *r)
 	}
 }
 
+static bool
+spu_channel_active(const struct service *ours)
+{
+	return ours != NULL && ours->report_interval > 0 && ours->report_interval < 0xffffffffLL;
+}
+
+static uint64_t
+spu_ticks_to_ns(uint64_t ticks)
+{
+	static mach_timebase_info_data_t base;
+
+	if (base.denom == 0) {
+		mach_timebase_info(&base);
+	}
+	return ticks * base.numer / base.denom;
+}
+
+static void
+dispatch_spu_channel(int ch, uint32_t usage, uint64_t sample_time, const uint8_t *payload, CFIndex length)
+{
+	IOHIDServiceClientRef service = motion.spu[ch];
+	struct service *ours = motion.spu_ours[ch];
+
+	if (service == NULL || !spu_channel_active(ours)) {
+		return;
+	}
+	uint64_t sample_us = spu_ticks_to_ns(sample_time) / 1000;
+	if (motion.spu_last_us[ch] != 0 && sample_us > motion.spu_last_us[ch] &&
+	    (sample_us - motion.spu_last_us[ch]) + 5000 < (uint64_t)ours->report_interval) {
+		return;
+	}
+	motion.spu_last_us[ch] = sample_us;
+	IOHIDEventRef event = IOHIDEventCreateVendorDefinedEvent(NULL, sample_time, HID_PAGE_APPLE_SPU, usage, 0,
+	    payload, length, 0);
+	if (event == NULL) {
+		return;
+	}
+	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+	spu_post_fastpath_event(ours->registry_id, event);
+	IOHIDVirtualServiceClientDispatchEvent(service, event);
+	keep_last(ours, event);
+	if (motion.spu_sent[ch]++ == 0) {
+		say("darwin: motion: first SPU {0xff0c,%u} report (%ld B, every %lld us)\n", usage, (long)length,
+		    ours->report_interval);
+	}
+}
+
 /* 50 times a second: every sample the kernel has had since, to whoever asked for it; the orientation when it changes. */
 static void
 motion_tick(void)
 {
 	static const char *const names[] = { "portrait", "upside down", "landscape left", "landscape right", "face up", "face down" };
+	static const char *const spu_names[SPU_CHANNELS] = { "spu-6axis", "spu-gyro", "spu-9axis", "spu-compass-alt" };
 	static struct darwin_motion_ring r;
 	size_t size = sizeof(r);
 	double a[3] = { 0, 0, 0 };
 	bool have_accel = false;
+	bool have_gyro_step = false;
+	bool have_hw6_step = false, have_hw9_step = false;
+	uint64_t fused_time = 0, hw6_time = 0, hw9_time = 0;
 	int now;
 
 	if (sysctlbyname("kern.darwin.motion_ring", &r, &size, NULL, 0) != 0 || size != sizeof(r) || r.version != 3) {
 		return;
 	}
-	for (int i = 0; i < 4; i++) {
-		struct service *ours = i == 0 ? motion.orientation_ours : motion.sensor_ours[i - 1];
+	for (int i = 0; i < 4 + SPU_CHANNELS; i++) {
+		struct service *ours = i == 0 ? motion.orientation_ours : i < 4 ? motion.sensor_ours[i - 1] :
+		    motion.spu_ours[i - 4];
 
 		if (ours != NULL && ours->report_interval != motion.intervals[i]) {
 			motion.intervals[i] = ours->report_interval;
-			say("darwin: motion: a client sets the %s's report interval to %d\n", i == 0 ? "orientation" : i == 1 ? "accelerometer" :
-			    i == 2 ? "gyroscope" : "compass", ours->report_interval);
+			say("darwin: motion: a client sets the %s's report interval to %lld\n", i == 0 ? "orientation" :
+			    i == 1 ? "accelerometer" : i == 2 ? "gyroscope" : i == 3 ? "compass" : spu_names[i - 4],
+			    ours->report_interval);
 		}
 	}
 	{
 		/*
 		 * What the kernel streams: the accelerometer always (the orientation), the light sensor always (the
 		 * brightness), the step counter and the pick-up gesture always (counted all day, as an iPhone's sensor
-		 * processor counts them), the gyroscope and the magnetometer while a client of theirs has asked for reports.
+		 * processor counts them), the gyroscope while raw gyro or any SPU motion channel is requested, and the
+		 * magnetometer while raw compass or 9-axis/compass SPU is requested.
 		 */
 		int want = 1 << 0 | 1 << 3 | 1 << 5 | 1 << 6;
+		bool spu_gyro_want = spu_channel_active(motion.spu_ours[SPU_CH_6AXIS]) ||
+		    spu_channel_active(motion.spu_ours[SPU_CH_GYRO]) ||
+		    spu_channel_active(motion.spu_ours[SPU_CH_9AXIS]) ||
+		    spu_channel_active(motion.spu_ours[SPU_CH_COMPASS_ALT]);
+		bool spu_mag_want = spu_channel_active(motion.spu_ours[SPU_CH_9AXIS]) ||
+		    spu_channel_active(motion.spu_ours[SPU_CH_COMPASS_ALT]);
 
 		for (int s = 1; s < 3; s++) {
 			if (motion.sensor_ours[s] != NULL && motion.sensor_ours[s]->report_interval > 0) {
 				want |= 1 << s;
 			}
+		}
+		if (spu_gyro_want) {
+			want |= 1 << 1;
+		}
+		if (spu_mag_want) {
+			want |= 1 << 2;
 		}
 		if (motion.proximity_ours != NULL && motion.proximity_ours->detection_mode > 0) {
 			want |= 1 << 4;         /* (the proximity sensor's light is on only while somebody detects) */
@@ -1404,8 +1640,10 @@ motion_tick(void)
 			motion.seen[s] = count - MOTION_RING;
 		}
 		for (uint32_t c = motion.seen[s] + 1; c <= count && count != motion.seen[s]; c++) {
-			const uint32_t *v = r.sample[s][(c - 1) % MOTION_RING].v;
-			uint64_t time = r.sample[s][(c - 1) % MOTION_RING].time;
+			uint32_t slot = (c - 1) % MOTION_RING;
+			const uint32_t *v = r.sample[s][slot].v;
+			uint64_t time = r.sample[s][slot].time;
+			int32_t accuracy = r.sample[s][slot].accuracy;
 			double x = float_of(v[0]), y = float_of(v[1]), z = float_of(v[2]);
 			IOHIDEventRef event;
 
@@ -1417,6 +1655,15 @@ motion_tick(void)
 				a[1] = y;
 				a[2] = z;
 				have_accel = true;
+				(void)spu_fusion_feed_accel(&motion.fusion, (float)x, (float)y, (float)z);
+			} else if (s == 1) {
+				if (spu_fusion_step_gyro(&motion.fusion, (float)x, (float)y, (float)z,
+				    spu_ticks_to_ns(time), motion.last_rate, motion.last_uaccel)) {
+					fused_time = time;
+					have_gyro_step = true;
+				}
+			} else if (s == 2) {
+				(void)spu_fusion_feed_mag(&motion.fusion, (float)x, (float)y, (float)z, accuracy);
 			}
 			if (motion.sensor[s] == NULL || motion.sensor_ours[s]->report_interval <= 0) {
 				continue;
@@ -1427,27 +1674,85 @@ motion_tick(void)
 				IOHIDVirtualServiceClientDispatchEvent(motion.sensor[s], event);
 				CFRelease(event);
 				if (motion.sent[s]++ == 0) {
-					say("darwin: motion: the first %s event to a client (every %d us)\n", s == 0 ? "accelerometer" : s == 1 ?
+					say("darwin: motion: the first %s event to a client (every %lld us)\n", s == 0 ? "accelerometer" : s == 1 ?
 					    "gyroscope" : "compass", motion.sensor_ours[s]->report_interval);
 				}
 			}
 		}
 		motion.seen[s] = count;
 	}
+	{
+		struct darwin_motion_fusion f;
+		size_t fsize = sizeof(f);
+
+		if (sysctlbyname("kern.darwin.motion_fusion", &f, &fsize, NULL, 0) == 0 && fsize == sizeof(f) &&
+		    f.version == MOTION_FUSION_VERSION) {
+			if (f.mag_cal_count != motion.mag_cal_seen && f.mag_cal_count != 0) {
+				motion.mag_cal_seen = f.mag_cal_count;
+				(void)spu_fusion_feed_mag_bias(&motion.fusion, float_of(f.mag_bias[0]),
+				    float_of(f.mag_bias[1]), float_of(f.mag_bias[2]), f.mag_cal_accuracy);
+			}
+			if (f.game_rv_count != motion.game_rv_seen && f.game_rv_count != 0) {
+				motion.game_rv_seen = f.game_rv_count;
+				if (spu_fusion_feed_game_rv(&motion.fusion, float_of(f.game_rv_q[0]),
+				    float_of(f.game_rv_q[1]), float_of(f.game_rv_q[2]), float_of(f.game_rv_q[3]))) {
+					hw6_time = f.game_rv_time;
+					have_hw6_step = true;
+				}
+			}
+			if (f.rotv_count != motion.rotv_seen && f.rotv_count != 0) {
+				motion.rotv_seen = f.rotv_count;
+				if (spu_fusion_feed_rotv(&motion.fusion, float_of(f.rotv_q[0]), float_of(f.rotv_q[1]),
+				    float_of(f.rotv_q[2]), float_of(f.rotv_q[3]), float_of(f.rotv_err), f.rotv_accuracy)) {
+					hw9_time = f.rotv_time;
+					have_hw9_step = true;
+				}
+			}
+		}
+	}
+	if (have_gyro_step || have_hw6_step) {
+		uint64_t t6 = have_hw6_step && hw6_time != 0 ? hw6_time : fused_time;
+		if (t6 == 0) {
+			t6 = mach_absolute_time();
+		}
+		if (spu_channel_active(motion.spu_ours[SPU_CH_6AXIS])) {
+			struct spu_report_6axis rep6;
+			spu_fusion_pack_6axis(&motion.fusion, SPU_REPORT_TYPE_6AXIS, motion.last_rate, motion.last_uaccel, &rep6);
+			dispatch_spu_channel(SPU_CH_6AXIS, HID_USAGE_SPU_6AXIS, t6, rep6.bytes, sizeof(rep6.bytes));
+		}
+		if (spu_channel_active(motion.spu_ours[SPU_CH_GYRO])) {
+			struct spu_report_6axis rep4;
+			spu_fusion_pack_6axis(&motion.fusion, SPU_REPORT_TYPE_GYRO, motion.last_rate, motion.last_uaccel, &rep4);
+			dispatch_spu_channel(SPU_CH_GYRO, HID_USAGE_SPU_GYRO, t6, rep4.bytes, sizeof(rep4.bytes));
+		}
+	}
+	if (have_gyro_step || have_hw9_step) {
+		uint64_t t9 = have_hw9_step && hw9_time != 0 ? hw9_time : fused_time;
+		if (t9 == 0) {
+			t9 = mach_absolute_time();
+		}
+		if (spu_channel_active(motion.spu_ours[SPU_CH_9AXIS]) || spu_channel_active(motion.spu_ours[SPU_CH_COMPASS_ALT])) {
+			struct spu_report_9axis rep9;
+			if (spu_fusion_pack_9axis(&motion.fusion, motion.last_rate, motion.last_uaccel, &rep9)) {
+				dispatch_spu_channel(SPU_CH_9AXIS, HID_USAGE_SPU_9AXIS, t9, rep9.bytes, sizeof(rep9.bytes));
+				dispatch_spu_channel(SPU_CH_COMPASS_ALT, HID_USAGE_SPU_COMPASS_ALT, t9, rep9.bytes,
+				    sizeof(rep9.bytes));
+			}
+		}
+	}
 	motion_light(&r);
 	motion_proximity(&r);
 	motion_wake(&r);
-	if (motion.orientation == NULL || (!have_accel && motion.forced == 0 && motion.ticks % 50 != 0)) {
+	if (motion.orientation == NULL || (!have_accel && motion.forced == 0 && motion.orientation_ours->asked == motion.asked_seen)) {
 		return;
 	}
 	now = motion.forced != 0 ? motion.forced : have_accel ? orientation_of(a[0], a[1], a[2], motion.current) : motion.current;
 	/*
-	 * Sent when it changes, and again once a second: a client that comes later -- CoreMotion inside this very program,
-	 * whose orientation code asks an iPhone's sensor processor for the last orientation ("No reply for
-	 * LastOrientation" here, where there is none) and otherwise waits for the next event -- has it within a second,
-	 * as it would have had the processor's answer.
+	 * Send only when orientation changes or a new client sets ReportInterval (keep_last + copyEvent also
+	 * serves late clients): periodic resending every second resets SpringBoard's SBBacklightIdleTimer and
+	 * prevents Auto-Lock / Lock Screen auto-dim from ever expiring.
 	 */
-	if (now != 0 && (now != motion.current || motion.orientation_ours->asked != motion.asked_seen || motion.ticks % 50 == 0)) {
+	if (now != 0 && (now != motion.current || motion.orientation_ours->asked != motion.asked_seen)) {
 		if (now != motion.current && motion.changes++ < 40) {
 			say("darwin: motion: the device is %s (acceleration %.2f %.2f %.2f g)\n", names[now - 1], a[0], a[1], a[2]);
 		}
@@ -1517,6 +1822,24 @@ ssc_motion_start(IOHIDEventSystemClientRef client)
 	}
 	motion.wake = make_service_ours(client, "Darwin wake gesture", HID_PAGE_APPLE_SPU, HID_USAGE_WAKE_GESTURE, false, NULL,
 	    &motion.wake_ours);
+	spu_fusion_reset(&motion.fusion);
+	{
+		static const char *const spu_products[SPU_CHANNELS] = {
+			"Darwin SPU 6-axis motion", "Darwin SPU gyro motion",
+			"Darwin SPU 9-axis motion", "Darwin SPU compass motion"
+		};
+		static const int spu_usages[SPU_CHANNELS] = {
+			HID_USAGE_SPU_6AXIS, HID_USAGE_SPU_GYRO, HID_USAGE_SPU_9AXIS, HID_USAGE_SPU_COMPASS_ALT
+		};
+
+		for (int ch = 0; ch < SPU_CHANNELS; ch++) {
+			motion.spu[ch] = make_service_ours(client, spu_products[ch], HID_PAGE_APPLE_SPU, spu_usages[ch], false, NULL,
+			    &motion.spu_ours[ch]);
+		}
+		say("darwin: motion: SPU services 6axis=%p gyro=%p 9axis=%p compass_alt=%p\n",
+		    (void *)motion.spu[SPU_CH_6AXIS], (void *)motion.spu[SPU_CH_GYRO],
+		    (void *)motion.spu[SPU_CH_9AXIS], (void *)motion.spu[SPU_CH_COMPASS_ALT]);
+	}
 #if __BLOCKS__   /* (always, built for Darwin; a host's compiler that has no blocks leaves the diagnostics out) */
 	{
 		/* diagnostics: the Darwin notification com.darwin.wake.test says a raise, and three seconds later its end */

@@ -212,7 +212,7 @@ diff --git a/iokit/IOKit/IOCircularDataQueueImplementation.h b/iokit/IOKit/IOCir
 diff --git a/iokit/conf/files b/iokit/conf/files
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -80,6 +80,20 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -80,6 +80,21 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
@@ -225,6 +225,7 @@ diff --git a/iokit/conf/files b/iokit/conf/files
 +iokit/Kernel/BoardHaptics.cpp			optional iokitcpp
 +iokit/Kernel/BoardBluetooth.cpp		optional iokitcpp
 +iokit/Kernel/BoardMedia.cpp			optional iokitcpp
++iokit/Kernel/BoardSPU.cpp			optional iokitcpp
 +iokit/Kernel/MiniFairPlay.cpp				optional iokitcpp
 +iokit/Kernel/MiniIOHIDResource.cpp			optional iokitcpp
 +iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
