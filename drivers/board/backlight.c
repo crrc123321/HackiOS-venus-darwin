@@ -717,6 +717,8 @@ darwin_als_report(uint32_t millilux, const char *source)
 
 SYSCTL_NODE(_hw, OID_AUTO, backlight, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the panel's light");
 
+extern void darwin_touch_display_power(bool on) __attribute__((weak));
+
 static int
 sysctl_level SYSCTL_HANDLER_ARGS
 {
@@ -743,6 +745,9 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		automatic = value;
 	} else if (arg1 == &power) {
 		power = value > 2 ? 1 : value;
+		if (darwin_touch_display_power != NULL) {
+			darwin_touch_display_power(power != 0);
+		}
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";

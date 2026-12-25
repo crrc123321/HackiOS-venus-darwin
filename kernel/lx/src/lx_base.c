@@ -653,7 +653,8 @@ worker(void *argument)
 		queue->running = NULL;
 		lx_os_wakeup(&queue->running);
 		while (queue->count == 0) {
-			lx_os_sleep(queue, SLICE_NS);
+			/* Both immediate and delayed work wake this queue under lx_os_lock(). */
+			lx_os_sleep(queue, 0);
 		}
 		work = queue->waiting[queue->first];
 		queue->first = (queue->first + 1) % nitems(queue->waiting);

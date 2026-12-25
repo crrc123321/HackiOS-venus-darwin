@@ -13,6 +13,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
@@ -284,19 +285,23 @@ static struct {
 	uint32_t glink, smp2p;
 } doorbell;
 
-static void
+static bool
 doorbells(void)
 {
+	bool heard = false;
+
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
 		if (who == IPCC_NOBODY || who >> 16 != IPCC_SLPI) {
-			return;
+			return heard;
 		}
+		heard = true;
 		wr(ipcc.base + IPCC_CLEAR, who);
 		doorbell.glink += (who & 0xffff) == IPCC_GLINK;
 		doorbell.smp2p += (who & 0xffff) == IPCC_SMP2P;
 	}
+	return heard;
 }
 
 static uint32_t our_box;
@@ -1355,6 +1360,8 @@ glink_pump(void)
 	}
 }
 
+static void link_wake(void);
+
 static int
 glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 {
@@ -1408,6 +1415,7 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 	header.message.param2 = channel->their_intents[found].id;
 	glink_put(&header, sizeof(header), data, length);
 	lck_mtx_unlock(&glink_lock);
+	link_wake();
 	return 0;
 }
 
@@ -1435,6 +1443,16 @@ static struct {
 static uint32_t qrtr_peer, qrtr_hello_answered, qrtr_next_port = QRTR_FIRST_PORT;
 static thread_t link_thread_is;
 static volatile bool link_wanted, link_runs;
+static volatile uint64_t link_active_until;
+static volatile uint32_t link_wakes;
+
+static void
+link_wake(void)
+{
+	__atomic_store_n(&link_active_until, now_us() + 200000ull, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&link_wakes, 1u, __ATOMIC_SEQ_CST);
+	thread_wakeup((event_t)&link_wanted);
+}
 
 static int
 qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
@@ -1711,12 +1729,19 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct glink_packet *packet;
 	struct smp2p words, last = { 0 };
 	bool gave_up = false;
+	uint32_t idle_us = 1000;
 
 	link_thread_is = current_thread();
+	__atomic_store_n(&link_active_until, now_us() + 200000ull, __ATOMIC_RELEASE);
 	while (link_wanted) {
-		sleep_us(1000);
-		doorbells();
+		bool busy = false;
+		uint32_t seen_wake = __atomic_load_n(&link_wakes, __ATOMIC_ACQUIRE);
+
+		if (doorbells()) {
+			busy = true;
+		}
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+			busy = true;
 			last = words;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
@@ -1747,6 +1772,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			if (packet == NULL) {
 				break;
 			}
+			busy = true;
 			if (from == CHANNEL_QRTR) {
 				lck_mtx_lock(&qrtr_calling);
 				qrtr_input(packet->data, packet->length);
@@ -1759,6 +1785,21 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
+		if (busy) {
+			__atomic_store_n(&link_active_until, now_us() + 200000ull, __ATOMIC_RELEASE);
+			idle_us = 1000;
+		} else if (now_us() >= __atomic_load_n(&link_active_until, __ATOMIC_ACQUIRE)) {
+			idle_us = idle_us < 16000 ? idle_us * 2 : 16000;
+		} else {
+			idle_us = 1000;
+		}
+		assert_wait_timeout((event_t)&link_wanted, THREAD_UNINT, idle_us, NSEC_PER_USEC);
+		if (!link_wanted || __atomic_load_n(&link_wakes, __ATOMIC_ACQUIRE) != seen_wake) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			idle_us = 1000;
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 	}
 	link_runs = false;
 	thread_terminate(current_thread());
@@ -1771,6 +1812,7 @@ link_stop(void)
 
 	if (link_runs) {
 		link_wanted = false;
+		link_wake();
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}

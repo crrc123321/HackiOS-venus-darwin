@@ -29,6 +29,7 @@
  * own device tree.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -1478,6 +1479,24 @@ touch_pending(void)
 	return latched || !gpio_get(PIN_INT);
 }
 
+/*
+ * Idle look interval while the panel is off (30 ms = ~33 Hz). Short enough that even a quick
+ * tap-to-wake is read while the finger is still on the glass; each look is just TLMM register
+ * reads with zero SPI traffic unless a falling edge was latched.
+ */
+#define TOUCH_PANEL_OFF_MS      30u
+
+static volatile bool touch_panel_off;
+
+void
+darwin_touch_display_power(bool on)
+{
+	__atomic_store_n(&touch_panel_off, !on, __ATOMIC_RELEASE);
+	if (on) {
+		thread_wakeup((event_t)&touch_panel_off);
+	}
+}
+
 static void
 goodix_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -1559,7 +1578,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			if (latency) {
 				darwin_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
-		} else if (++idle >= idle_looks) {
+		} else if (!__atomic_load_n(&touch_panel_off, __ATOMIC_ACQUIRE) && ++idle >= idle_looks) {
 			idle = 0;
 			if (!chip_look()) {
 				break;
@@ -1577,6 +1596,14 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		if (hot != 0) {
 			hot--;
 			sleep_us(fast_us);
+		} else if (__atomic_load_n(&touch_panel_off, __ATOMIC_ACQUIRE)) {
+			assert_wait_timeout((event_t)&touch_panel_off, THREAD_UNINT, TOUCH_PANEL_OFF_MS, NSEC_PER_MSEC);
+			if (!__atomic_load_n(&touch_panel_off, __ATOMIC_ACQUIRE) ||
+			    __atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
 		} else {
 			sleep_us(poll_us);
 		}

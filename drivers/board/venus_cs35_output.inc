@@ -408,6 +408,7 @@ darwin_speaker_cs35_output_request(bool active, uint32_t extra, bool muted)
 {
     lck_mtx_lock(&venus_output_lock);
     venus_output.want_active=active; venus_output.extra=extra; venus_output.want_muted=muted;
+    thread_wakeup((event_t)&venus_output);
     lck_mtx_unlock(&venus_output_lock);
 }
 
@@ -426,6 +427,7 @@ darwin_speaker_cs35_output_stop(void)
 {
     lck_mtx_lock(&venus_output_lock);
     venus_output.stop=true;
+    thread_wakeup((event_t)&venus_output);
     lck_mtx_unlock(&venus_output_lock);
 }
 
@@ -476,7 +478,28 @@ venus_output_worker(__unused void *context,__unused wait_result_t result)
         uint32_t target = venus_cs35_output_target(extra, venus_output.base_below);
         bool steady = (want == active) &&
             (!active || muted || (!venus_output.hw_muted[0] && venus_output.below[0] == target));
-        delay_for_interval(steady ? 4u : 1u, NSEC_PER_MSEC);
+        if (!steady) {
+            delay_for_interval(1u, NSEC_PER_MSEC);
+        } else {
+            uint64_t wait_us = active ? 50000u : 500000u;
+            uint64_t elapsed = venus_output_now() - checked;
+            if (elapsed < 500000u && 500000u - elapsed < wait_us) {
+                wait_us = 500000u - elapsed;
+            }
+            if (wait_us < 1000u) {
+                wait_us = 1000u;
+            }
+            uint64_t deadline;
+            nanoseconds_to_absolutetime(wait_us * 1000ull, &deadline);
+            deadline += mach_absolute_time();
+            lck_mtx_lock(&venus_output_lock);
+            if (!venus_output.stop && venus_output.want_active == active &&
+                venus_output.want_muted == muted && venus_output.extra == extra) {
+                (void)lck_mtx_sleep_deadline(&venus_output_lock, LCK_SLEEP_DEFAULT,
+                    (event_t)&venus_output, THREAD_UNINT, deadline);
+            }
+            lck_mtx_unlock(&venus_output_lock);
+        }
     }
     venus_output_update_audible(false, true);
     if(!darwin_speaker_cs35_digital_running(false)) good=false;

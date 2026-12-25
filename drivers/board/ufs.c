@@ -2433,11 +2433,20 @@ darwin_ufs_init(void)
 		}
 	}
 	if (ufs_var_native) {
-		thread_t raw_thread;
+		uint32_t ret_after = 0, rawlog_arg = 0;
+		bool has_rawlog = PE_parse_boot_argn("rawlog", &rawlog_arg, sizeof(rawlog_arg));
+		bool bench_mode = PE_parse_boot_argn("loader_return_after", &ret_after, sizeof(ret_after)) && ret_after != 0;
+		bool want_rawlog = has_rawlog ? (rawlog_arg != 0) : bench_mode;
 
-		if (kernel_thread_start(ufs_raw_log_thread, NULL, &raw_thread) == KERN_SUCCESS) {
-			raw_log_started = true;
-			thread_deallocate(raw_thread);
+		if (want_rawlog) {
+			thread_t raw_thread;
+
+			if (kernel_thread_start(ufs_raw_log_thread, NULL, &raw_thread) == KERN_SUCCESS) {
+				raw_log_started = true;
+				thread_deallocate(raw_thread);
+			}
+		} else {
+			printf("ufs: rawlog disabled in standalone mode (pass rawlog=1 to enable)\n");
 		}
 	}
 }
