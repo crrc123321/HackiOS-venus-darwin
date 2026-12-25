@@ -25,6 +25,8 @@
 
 /* a context bank, at its own page */
 #define SMMU_CB_SCTLR           0x00            /* bit 0: translation on */
+#define SMMU_CB_ACTLR           0x04            /* QSMMUv500: prefetch depth, CPRE, CMTLB */
+#define SMMU_ACTLR_QCOM_GPU     (3u << 8 | 1u << 1 | 1u << 0)  /* PREFETCH_DEEP | CPRE | CMTLB (0x303) */
 #define SMMU_CB_TCR2            0x10
 #define SMMU_CB_TTBR0           0x20
 #define SMMU_CB_TTBR1           0x28

@@ -769,6 +769,8 @@ static uint32_t base_gpu_speed, current_gpu_speed;
 static uint32_t gpu_thermal_cap = 5;
 static uint32_t gpu_dvfs_opt = 1;       /* boot-arg gpu_dvfs=0 disables activity-driven GPU DVFS */
 static uint32_t gpu_irq_opt = 1;        /* boot-arg gpu_irq=0 falls back to polling gpuWait() */
+static uint32_t gpu_llcc_opt = 1;       /* boot-arg gpu_llcc=0 disables SM8350 GPU LLCC SCID 12 programming */
+static uint32_t gpu_smmu_actlr_opt = 1; /* boot-arg gpu_smmu_actlr=0 skips QSMMUv500 ACTLR prefetch tuning */
 static uint32_t gpu_irq_intid;          /* GIC INTID = 32 + board->adreno.irq (332 on SM8350); 0: none */
 static bool     gpu_irq_attached;
 static int      gpu_fence_event;
@@ -981,6 +983,7 @@ static struct block gmu = { "gmu", 0, 0x34000 };                        /* soc: 
  */
 static struct block gbif = { "gbif", 0, 0x1000 };                       /* the 3D core's block + 4 * 0x3c00 */
 #define GBIF_SCACHE_CNTL0       (4 * 0x01)
+#define GBIF_SCACHE_CNTL1       (4 * 0x02)
 #define GBIF_HALT               (4 * 0x45)
 #define GBIF_HALT_ACK           (4 * 0x46)
 static struct block cx_misc = { "cx_misc", 0, 0x1000 };                 /* soc: adreno { } cx_misc */
@@ -1477,6 +1480,11 @@ space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
 		to_memory((vm_offset_t)space->tables[i].table, 4096);
 	}
 	put(&smmu, "cb sctlr", context + SMMU_CB_SCTLR, 0);
+	if (gpu_smmu_actlr_opt != 0) {
+		uint32_t old_actlr = get(&smmu, "cb actlr", context + SMMU_CB_ACTLR);
+		put(&smmu, "cb actlr", context + SMMU_CB_ACTLR, old_actlr | SMMU_ACTLR_QCOM_GPU);
+		get(&smmu, "cb actlr", context + SMMU_CB_ACTLR);
+	}
 	put(&smmu, "cba2r", smmu_page + SMMU_CBA2R(space->context), SMMU_CBA2R_64_BIT);
 	put(&smmu, "cbar", smmu_page + SMMU_CBAR(space->context), SMMU_CBAR_STAGE_1);
 	put(&smmu, "cb tcr2", context + SMMU_CB_TCR2, SMMU_TCR2);
@@ -2840,6 +2848,24 @@ step_core_start(void)
 	put64(&gpu, "uche_write_thru_base", UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
 	put(&gpu, "uche_filter_cntl", UCHE_FILTER_CNTL, 0x804);
 	put(&gpu, "uche_cache_ways", UCHE_CACHE_WAYS, 0x4);
+	/*
+	 * SM8350 (Adreno 660, MMU-500) GPU LLCC activation (Linux a6xx_llc_activate()):
+	 * LLCC_GPU slice 12 (1024 KB, activate_on_init=true in XBL) is programmed into
+	 * GBIF_SCACHE_CNTL0[14:10] + bit 8 (UCHE SCID) and GBIF_SCACHE_CNTL1[24:0] (all 5 client ports).
+	 */
+	if (gpu_llcc_opt != 0 && gpu_profile != NULL && gpu_profile->chip_id == 0x06060001u && gbif.base != 0) {
+		const uint32_t scid = 12u;
+		const uint32_t cntl1_val = (scid << 0) | (scid << 5) | (scid << 10) | (scid << 15) | (scid << 20);
+		uint32_t c0 = rd(gbif.base + GBIF_SCACHE_CNTL0);
+		uint32_t c1 = rd(gbif.base + GBIF_SCACHE_CNTL1);
+
+		c0 = (c0 & ~((0x1fu << 10) | (1u << 8))) | (scid << 10) | (1u << 8);
+		c1 = (c1 & ~0x01ffffffu) | cntl1_val;
+		put(&gbif, "scache_cntl0", GBIF_SCACHE_CNTL0, c0);
+		put(&gbif, "scache_cntl1", GBIF_SCACHE_CNTL1, c1);
+		printf("adreno: gpu: LLCC SCID %u enabled (scache_cntl0=%#x scache_cntl1=%#x)\n", scid,
+		    rd(gbif.base + GBIF_SCACHE_CNTL0), rd(gbif.base + GBIF_SCACHE_CNTL1));
+	}
 	put(&gpu, "cp_roq_thresholds_2", CP_ROQ_THRESHOLDS_2, 0x02000140);
 	put(&gpu, "cp_roq_thresholds_1", CP_ROQ_THRESHOLDS_1, 0x8040362c);
 	put(&gpu, "cp_lpac_prog_fifo_size", CP_LPAC_PROG_FIFO_SIZE, 0x20);
@@ -5433,6 +5459,8 @@ darwin_adreno_init(void)
 		last_step = STEPS;
 	}
 	PE_parse_boot_argn("adreno_watch", &watch_seconds, sizeof(watch_seconds));
+	PE_parse_boot_argn("gpu_llcc", &gpu_llcc_opt, sizeof(gpu_llcc_opt));
+	PE_parse_boot_argn("gpu_smmu_actlr", &gpu_smmu_actlr_opt, sizeof(gpu_smmu_actlr_opt));
 	for (newest_step = last_step; newest_step > 0 && (skip_steps & 1u << newest_step); newest_step--) {
 	}
 

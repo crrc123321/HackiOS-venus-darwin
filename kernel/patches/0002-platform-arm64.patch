@@ -1286,7 +1286,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  void
  ml_parse_cpu_topology(void)
  {
-@@ -1153,6 +1223,7 @@ ml_parse_cpu_topology(void)
+@@ -1153,6 +1231,7 @@ ml_parse_cpu_topology(void)
  	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
  	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
  	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
@@ -1294,7 +1294,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
  	// so that we trigger a panic later in the boot process, once serial is enabled.
-@@ -1218,6 +1289,11 @@ ml_parse_cpu_topology(void)
+@@ -1218,6 +1297,11 @@ ml_parse_cpu_topology(void)
  
  		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
  
@@ -1306,7 +1306,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
  		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
  		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
-@@ -1334,6 +1410,7 @@ ml_parse_cpu_topology(void)
+@@ -1334,6 +1418,7 @@ ml_parse_cpu_topology(void)
  	cluster_offsets[0] = 0;
  #endif
  	assert(topology_info.boot_cpu != NULL);
@@ -1314,7 +1314,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	ml_read_chip_revision(&topology_info.chip_revision);
  	ml_cluster_power_override(&topology_info.cluster_power_down);
  
-@@ -1414,7 +1491,7 @@ ml_get_boot_cluster_type(void)
+@@ -1414,7 +1499,7 @@ ml_get_boot_cluster_type(void)
  int
  ml_get_cpu_number(uint32_t phys_id)
  {
@@ -1323,7 +1323,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
  		if (topology_info.cpus[i].phys_id == phys_id) {
-@@ -1705,6 +1782,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+@@ -1705,6 +1790,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
  
  	processor_t processor = PERCPU_GET_WITH_BASE(other_percpu_base(this_cpu_datap->cpu_number), processor);
  	*processor_out = processor;
@@ -1336,7 +1336,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (!is_boot_cpu) {
  		smr_cpu_init(*processor_out);
  	}
-@@ -2465,6 +2548,22 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+@@ -2465,6 +2556,22 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
  #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
  #endif
  
@@ -1359,7 +1359,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  /*
   * Assumes fiq, irq disabled.
   */
-@@ -2476,6 +2575,11 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2476,6 +2583,11 @@ ml_set_decrementer(uint32_t dec_value)
  	assert(ml_get_interrupts_enabled() == FALSE);
  	cdp->cpu_decrementer = dec_value;
  
@@ -1371,7 +1371,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (cdp->cpu_set_decrementer_func) {
  		cdp->cpu_set_decrementer_func(dec_value);
  	} else {
-@@ -2490,7 +2594,7 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2490,7 +2602,7 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  speculative_timebase(void)
  {
@@ -1380,7 +1380,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  /**
-@@ -2502,7 +2606,7 @@ static inline uint64_t
+@@ -2502,7 +2614,7 @@ static inline uint64_t
  nonspeculative_timebase(void)
  {
  #if   __ARM_ARCH_8_6__
@@ -1389,7 +1389,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #else
  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
-@@ -2619,6 +2723,11 @@ ml_get_decrementer(void)
+@@ -2619,6 +2731,11 @@ ml_get_decrementer(void)
  		assert(wide_val == (uint64_t)dec);
  	}
  
@@ -1401,7 +1401,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	return dec;
  }
  
-@@ -2677,6 +2786,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2677,6 +2794,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
  
  	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
  
@@ -1414,7 +1414,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
  	cntkctl |= CNTKCTL_EL1_EVNTEN;
  	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
-@@ -2685,7 +2800,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
+@@ -2685,7 +2808,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
  	 * If the SOC supports it (and it isn't broken), enable
  	 * EL0 access to the timebase registers.
  	 */
@@ -1423,7 +1423,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
  	}
  
-@@ -2708,11 +2823,19 @@ _enable_virtual_timer(void)
+@@ -2708,11 +2831,19 @@ _enable_virtual_timer(void)
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
@@ -1443,7 +1443,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
  void
-@@ -2762,6 +2885,9 @@ wfe_timeout_configure(void)
+@@ -2762,6 +2893,9 @@ wfe_timeout_configure(void)
  		events_per_sec = USEC_PER_SEC;
  	}
  	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
@@ -1453,7 +1453,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	ticks_per_event = ticks_per_sec / events_per_sec;
  
  	/* Bit index of next power of two greater than ticks_per_event */
-@@ -3394,6 +3520,17 @@ ml_unsafe_kernel_text_init(void)
+@@ -3394,6 +3528,17 @@ ml_unsafe_kernel_text_init(void)
  	    size == sizeof(int)) {
  		_unsafe_kernel_text_initialized = true;
  		_unsafe_kernel_text = (0 == *(const int *)value);
@@ -1660,6 +1660,39 @@ diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
  
  #define SCTLR_PAC_KEYS_ENABLED    (SCTLR_PACIA_ENABLED | SCTLR_PACIB_ENABLED | SCTLR_PACDA_ENABLED | SCTLR_PACDB_ENABLED)
  #endif /* defined(HAS_APPLE_PAC) */
+@@ -1136,18 +1170,18 @@
+ #endif /* HAS_16BIT_ASID */
+ 
+ #define TCR_EL1_BASE \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+ 
+ #if __ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM
+ #define TCR_EL1_BASE_BOOT \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_EARLY_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+@@ -1827,7 +1861,8 @@
+ #define SH_NONE         0x0 /* Non shareable  */
+ #define SH_NONE         0x0 /* Device shareable */
+ #define SH_DEVICE       0x2 /* Normal memory Inner non shareable - Outer non shareable */
+-#define SH_OUTER_MEMORY 0x2 /* Normal memory Inner shareable - Outer shareable */
++/* XNU maps normal memory with SH_OUTER_MEMORY; use Inner Shareable on Qualcomm Kryo/Cortex SoCs (as Linux arm64 does). */
++#define SH_OUTER_MEMORY 0x3
+ #define SH_INNER_MEMORY 0x3 /* Normal memory Inner shareable - Outer non shareable */
+ 
+ #if HAS_MTE
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
@@ -2171,6 +2204,43 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  	// Return to arm_init()
  	ret
  
+diff --git a/osfmk/arm64/status.c b/osfmk/arm64/status.c
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -2063,6 +2063,15 @@ machine_thread_reset_pc(thread_t thread, mach_vm_address_t pc)
+ 	set_user_saved_state_pc(get_user_regs(thread), (register_t)pc);
+ }
+ 
++extern int gARM_FEAT_SSBS;
++
++/* FEAT_SSBS: allow speculative store bypass in EL0 (matching Apple cores and Linux arm64); EL1 stays conservative. */
++static inline uint32_t
++user64_default_cpsr(void)
++{
++	return PSR64_USER64_DEFAULT | (gARM_FEAT_SSBS ? PSR64_SSBS_64 : 0);
++}
++
+ /*
+  * Routine: machine_thread_state_initialize
+  *
+@@ -2087,7 +2096,7 @@ machine_thread_state_initialize(thread_t thread)
+ 		} else {
+ 			context->ns.ns_32.fpcr = FPCR_DEFAULT_32;
+ 		}
+-		context->ss.ss_64.cpsr = PSR64_USER64_DEFAULT;
++		context->ss.ss_64.cpsr = user64_default_cpsr();
+ 	}
+ 
+ 	thread->machine.DebugData = NULL;
+@@ -2736,7 +2745,7 @@ thread_set_wq_state64(thread_t       thread,
+ 	 * like sp.
+ 	 */
+ 	thread_state64_to_saved_state(state, saved_state);
+-	set_user_saved_state_cpsr(saved_state, PSR64_USER64_DEFAULT);
++	set_user_saved_state_cpsr(saved_state, user64_default_cpsr());
+ 
+ 	if (curth != thread) {
+ 		thread_unlock(thread);
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
@@ -2486,48 +2556,10 @@ diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
  	uart_putc(c);
  }
  
-diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
---- a/pexpert/pexpert/arm64/board_config.h
-+++ b/pexpert/pexpert/arm64/board_config.h
-@@ -304,6 +304,19 @@
- 
- 
- 
-+#ifdef ARM64_BOARD_CONFIG_BCM2837
-+#include <pexpert/arm64/BCM2837.h>
-+
-+#define MAX_L2_CLINE                   6
-+#define MAX_CPUS                       8 /* QEMU virt / standard ARMv9 bring-up */
-+/* (two: a phone's efficiency and performance cores, "cluster-type" E and P in the loader's device tree -- what the Edge
-+ * scheduler places threads by (BCM2837.h: __ARM_AMP__); one where every core is alike, QEMU's) */
-+#define MAX_CPU_CLUSTERS               2
-+
-+#define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
-+#endif  /* ARM64_BOARD_CONFIG_BCM2837 */
-+
-+
- #ifdef ARM64_BOARD_CONFIG_VMAPPLE
- #include <pexpert/arm64/VMAPPLE.h>
- 
-diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
---- a/pexpert/pexpert/arm64/boot.h
-+++ b/pexpert/pexpert/arm64/boot.h
-@@ -15,6 +15,11 @@
- #include <pexpert/arm/consistent_debug.h>
- #include <pexpert/arm/protos.h>
- 
-+/*
-+ * darwin: 1024, xnu-12377's own, as the loader (arch/arm64/boot/src/xnu.h) fills it in: the two must agree, or the
-+ * kernel reads bootFlags and memSizeActual where the loader wrote none and sizes everything from garbage (thread_max < 0,
-+ * sys_ulock.c assertion). 608 before, the older loader's layout: a run's arguments outgrew it.
-+ */
- #define BOOT_LINE_LENGTH 1024
- 
- /*
 diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
 --- a/pexpert/gen/bootargs.c
 +++ b/pexpert/gen/bootargs.c
-@@ -188,13 +188,41 @@ PE_parse_boot_argn_internal(
+@@ -188,13 +188,41 @@ gotit:
  	return arg_found;
  }
  
@@ -2580,3 +2612,41 @@ diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
  }
  
  #if defined(CONFIG_XNUPOST)
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -304,6 +304,19 @@
+ 
+ 
+ 
++#ifdef ARM64_BOARD_CONFIG_BCM2837
++#include <pexpert/arm64/BCM2837.h>
++
++#define MAX_L2_CLINE                   6
++#define MAX_CPUS                       8 /* QEMU virt / standard ARMv9 bring-up */
++/* (two: a phone's efficiency and performance cores, "cluster-type" E and P in the loader's device tree -- what the Edge
++ * scheduler places threads by (BCM2837.h: __ARM_AMP__); one where every core is alike, QEMU's) */
++#define MAX_CPU_CLUSTERS               2
++
++#define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
++#endif  /* ARM64_BOARD_CONFIG_BCM2837 */
++
++
+ #ifdef ARM64_BOARD_CONFIG_VMAPPLE
+ #include <pexpert/arm64/VMAPPLE.h>
+ 
+diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
+--- a/pexpert/pexpert/arm64/boot.h
++++ b/pexpert/pexpert/arm64/boot.h
+@@ -15,6 +15,11 @@
+ #include <pexpert/arm/consistent_debug.h>
+ #include <pexpert/arm/protos.h>
+ 
++/*
++ * darwin: 1024, xnu-12377's own, as the loader (arch/arm64/boot/src/xnu.h) fills it in: the two must agree, or the
++ * kernel reads bootFlags and memSizeActual where the loader wrote none and sizes everything from garbage (thread_max < 0,
++ * sys_ulock.c assertion). 608 before, the older loader's layout: a run's arguments outgrew it.
++ */
+ #define BOOT_LINE_LENGTH 1024
+ 
+ /*

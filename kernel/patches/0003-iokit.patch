@@ -9,26 +9,6 @@ diff --git a/iokit/IOKit/IORegistryEntry.h b/iokit/IOKit/IORegistryEntry.h
  	void setName(const OSString * name,
  	    const IORegistryPlane * plane = NULL);
  #endif
-diff --git a/iokit/Kernel/IORegistryEntry.cpp b/iokit/Kernel/IORegistryEntry.cpp
---- a/iokit/Kernel/IORegistryEntry.cpp
-+++ b/iokit/Kernel/IORegistryEntry.cpp
-@@ -2153,6 +2153,16 @@ IORegistryEntry::getRegistryEntryID( void )
- 	}
- }
- 
-+void
-+IORegistryEntry::setRegistryEntryID( uint64_t entryID )
-+{
-+	if (reserved) {
-+		WLOCK;
-+		reserved->fRegistryEntryID = entryID;
-+		UNLOCK;
-+	}
-+}
-+
- bool
- IORegistryEntry::attachToChild( IORegistryEntry * child,
-     const IORegistryPlane * plane )
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
@@ -103,6 +83,26 @@ diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.c
  	entry = IORegistryEntry::fromPath( "/chosen", gIODTPlane );
  	if (entry) {
  		OSData * data1;
+diff --git a/iokit/Kernel/IORegistryEntry.cpp b/iokit/Kernel/IORegistryEntry.cpp
+--- a/iokit/Kernel/IORegistryEntry.cpp
++++ b/iokit/Kernel/IORegistryEntry.cpp
+@@ -2154,6 +2154,16 @@ IORegistryEntry::getRegistryEntryID( void )
+ 	}
+ }
+ 
++void
++IORegistryEntry::setRegistryEntryID( uint64_t entryID )
++{
++	if (reserved) {
++		WLOCK;
++		reserved->fRegistryEntryID = entryID;
++		UNLOCK;
++	}
++}
++
+ bool
+ IORegistryEntry::attachToChild( IORegistryEntry * child,
+     const IORegistryPlane * plane )
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
