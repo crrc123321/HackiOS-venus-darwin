@@ -4606,8 +4606,8 @@ gpu_dvfs_kick_submit(uint64_t now_ns)
 	if (!gpu_dvfs_opt || gpu_dvfs_call == NULL) {
 		return;
 	}
-	/* Boost immediately off-path when waking from idle 315 MHz; otherwise schedule a 100 ms tick. */
-	gpu_dvfs_arm(current_gpu_speed <= 1 ? 0 : 100);
+	/* Boost immediately off-path when waking from idle 315 MHz; otherwise schedule a 50 ms tick. */
+	gpu_dvfs_arm(current_gpu_speed <= 1 ? 0 : 50);
 }
 
 /* Pre-boost GPU out of idle 315 MHz on compositor work_interval START/UPDATE before first submit. */
@@ -4662,18 +4662,18 @@ gpu_dvfs_worker(__unused thread_call_param_t p0, __unused thread_call_param_t p1
 		want = 1;
 		gpu_dvfs_low_streak = 0;
 	} else if (cur <= 1 && idle_ms < 60) {
-		/* Touch/first-frame burst: start mid-high (540 MHz on venus) instead of lagging at 315 MHz. */
-		uint32_t touch_speed = gpu_profile->speed_count > 3 ? 3 : cap;
+		/* Touch/first-frame burst: wake straight to 676 MHz (capped by thermal) so 120 Hz frames clear 8.33 ms. */
+		uint32_t touch_speed = gpu_profile->speed_count > 4 ? 4 : cap;
 		want = touch_speed < cap ? touch_speed : cap;
 		gpu_dvfs_low_streak = 0;
 	} else {
 		uint64_t util_pct = (busy_us * 100ULL) / elapsed_us;
-		uint32_t up_thresh = (cur >= 4) ? 80 : 55;
+		uint32_t up_thresh = (cur >= 4) ? 68 : 45;
 		if (util_pct >= up_thresh) {
 			want = cur + 1 < cap ? cur + 1 : cap;
 			gpu_dvfs_low_streak = 0;
 		} else if (util_pct <= 18) {
-			if (++gpu_dvfs_low_streak >= 2) {
+			if (++gpu_dvfs_low_streak >= 3) {
 				want = cur > 1 ? cur - 1 : 1;
 				gpu_dvfs_low_streak = 0;
 			}
@@ -4687,9 +4687,9 @@ gpu_dvfs_worker(__unused thread_call_param_t p0, __unused thread_call_param_t p1
 
 	gpu_apply_speed(want);
 
-	/* Only keep the 100 ms DVFS timer running while GPU is above idle floor or recently active. */
+	/* Keep a responsive 50 ms DVFS timer while active; stops completely once idle at 315 MHz. */
 	if (current_gpu_speed > 1 || idle_ms < 150) {
-		gpu_dvfs_arm(100);
+		gpu_dvfs_arm(50);
 	}
 }
 
@@ -4736,11 +4736,12 @@ darwin_adreno_thermal_step(uint32_t th_step, uint32_t th_of)
 			int32_t hot = tenths[0] > tenths[1] ? tenths[0] : tenths[1];
 			/*
 			 * Smooth GPU-sensor thermal cap on SM8350 Adreno 660:
-			 *   <66C: 840 MHz burst allowed, <74C: 676 MHz, <78C: 540 MHz,
+			 *   <68C: 840 MHz burst allowed, <74C: 676 MHz, <78C: 540 MHz,
 			 *   <83C: 443 MHz, >=83C: 315 MHz.
-			 * When CPU thermal throttling is saturated (th_step >= th_of), cap GPU
-			 * gently at 540 MHz (index 3) instead of slamming it to 315 MHz so UI
-			 * frame times do not regress to >18 ms while the GPU die is cool.
+			 * When CPU thermal throttling is saturated (th_step >= th_of), keep GPU
+			 * at 676 MHz (index 4) while the GPU die itself is cool (<72C) so 1242x2688
+			 * UI frames stay inside the 8.33 ms 120 Hz budget instead of dropping to 60 Hz;
+			 * step down to 540 MHz (index 3) once GPU die reaches >=72C.
 			 */
 			if (hot >= 830) {
 				cap = 1;
@@ -4748,11 +4749,14 @@ darwin_adreno_thermal_step(uint32_t th_step, uint32_t th_of)
 				cap = max_spd > 2 ? 2 : max_spd;
 			} else if (hot >= 740) {
 				cap = max_spd > 3 ? 3 : max_spd;
-			} else if (hot >= 660) {
+			} else if (hot >= 680) {
 				cap = max_spd > 4 ? 4 : max_spd;
 			}
-			if (th_of != 0 && th_step >= th_of && cap > 3) {
-				cap = 3;
+			if (th_of != 0 && th_step >= th_of) {
+				uint32_t th_cap = (hot >= 720) ? 3 : 4;
+				if (cap > th_cap) {
+					cap = th_cap;
+				}
 			}
 		} else if (th_of != 0 && th_step != 0) {
 			uint32_t drop = (max_spd - 1) * th_step / th_of;

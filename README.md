@@ -27,7 +27,7 @@
 
 - **iPhone 11 Pro Max 点对点级画质**：移植目标规格切换为 iPhone 11 Pro Max，渲染分辨率从 `1792×828` 提升至 `2688×1242`（像素数提升 2.25 倍），在小米 11 2K OLED 屏上接近点对点显示。
 - **APFS 原生数据持久化 & UFS 直启**：采用上游原生 APFS 数据卷方案，直接从 UFS 闪存启动系统，支持正确读取分区容量与跨重启写盘保存应用与设置。
-- **Arcturus Engine 全局 Metal（`metal_all=1`）与 6 轮深度性能优化**：支持 `Adreno 660` 硬件 Fence IRQ（100% 零轮询）与 5 档按需 DVFS（315–840 MHz）、激活 SM8350 3 MB LLCC 系统缓存（CPUSS 3 MB + GPUHTW 1 MB + GPU SCID 12 1 MB）、实现真正的零 DRAM 延迟分配 `MTLStorageModeMemoryless` 与 ARM64 NEON 16 像素并行 `YCbCr -> RGBA8` 转换；真机实测峰值帧率达 **115.1 fps**，稳态活跃段 **70～110 fps**（中位帧耗时 `<9 ms`，95% 帧 `<18 ms`）。
+- **Arcturus Engine 全局 Metal（`metal_all=1`）与多轮深度性能优化**：支持 `Adreno 660` 硬件 Fence IRQ（100% 零轮询）与 5 档按需 DVFS（315–840 MHz，触摸直冲 676 MHz / 50 ms 快速响应）、激活 SM8350 3 MB LLCC 系统缓存（CPUSS 3 MB + GPUHTW 1 MB + GPU SCID 12 1 MB）、实现全格式片上清屏的零 DRAM 延迟分配 `MTLStorageModeMemoryless` 与 ARM64 NEON 16 像素并行 `YCbCr -> RGBA8` 转换，并升级 120 Hz 高优先级无抖动 VSync 与 TE 精准翻页唤醒；300 秒真机实测峰值达 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、P90 **108.3 fps**、**90.1% 帧 `≤ 18 ms`**、GPU 等待中位 `7.95 ms`）。
 - **应用生态与基础 Apple 服务**：修复 App Store、天气等部分 Apple 服务加载；集成 Jailbroken 环境与 TrollStore Lite，可直接安装第三方解密 `.ipa`。
 - **完整日常外设与真实断电关机**：触屏（接入 TLMM 硬件中断）、双扬声器、听筒、麦克风、18W 有线充 + 无线充电、线性马达全局触感、自动亮度、手电筒、前后多摄、Wi-Fi、蓝牙音频及 iOS 内真实 PSCI 断电关机均已打通。
 - **温控与底层开销深度治理**：补全 XNU `work_interval` Op 6/7/8 帧周期联动预升频、EL0 时间基 `SVC` 汇编快速陷阱（定时器陷阱归零）、GPU 写面跳过冗余缓存刷出（刷出流量降低 99.8%）、SMMU `dma-coherent` 批映射与 `75°C / 71°C` 平滑温控回滞，不再冲到 100℃ 过热关机，稳态 SoC 温度回落至 ~68–71℃。
@@ -50,7 +50,7 @@
 | ✅ | 越狱与三方应用 | Jailbroken 环境 + TrollStore Lite，可正常安装第三方应用 |
 | 🟡 | Wi-Fi | 支持普通家用 WPA2/WPA3 搜索、连接与上网，实测峰值约 ~300 Mbps；优化初始化后可在进入锁屏 **18 秒内自动连上已保存 Wi-Fi**。企业级加密（WPA-Enterprise）未实测；设置页中 Wi-Fi 6 仍显示为 Wi-Fi 5 |
 | 🟡 | 蓝牙 | 支持搜索、配对与蓝牙音频播放，已修复“扬声器发声后再切回蓝牙音频导致蓝牙挂死/反复重启”的 Bug；**蓝牙麦克风不可用** |
-| 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine 2.0 / Adreno 660），完成 6 轮全栈优化（3 MB LLCC、GPU 硬件 Fence IRQ + 5 档 DVFS、零 DRAM `Memoryless`、NEON YCbCr 转换、`work_interval` 联动预升频等）；实测峰值 **115.1 fps**、稳态 **70～110 fps**（中位 `<9 ms`、95% `<18 ms`），发热较早期明显改善；视频播放仍仅靠 CPU 软解 |
+| 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine 2.0 / Adreno 660），完成全栈深度优化（3 MB LLCC、GPU 硬件 Fence IRQ + 50 ms 响应 5 档 DVFS、零 DRAM `Memoryless` 全格式片上清屏、NEON YCbCr 转换、`work_interval` 联动预升频、高优先级无合并抖动 120 Hz VSync/TE 翻页唤醒等）；300 秒实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`），发热较早期明显改善；视频播放仍仅靠 CPU 软解 |
 | 🟡 | 摄像头 | 前摄与后置多摄（主摄/超广角/微距）硬件均已打通，对焦与调色正常，新增 `3.2x` 作为长焦微距镜头入口，预览理想状态约 30 fps；多摄切换方案偏临时，视觉过渡不够平滑 |
 | 🟡 | 灵动岛 | 充电、手电筒、铃声调节三个场景可正常上岛；因基于 iPhone 11 Pro Max（无灵动岛硬件机型）移植，固件内缺少完整灵动岛逻辑 |
 | 🟡 | 双启动引导器 | 脱机图形菜单（HyperOS / iOS 27、10 秒无闪烁倒计时）已可用，仅支持音量键/电源键交互，暂不支持触屏 |

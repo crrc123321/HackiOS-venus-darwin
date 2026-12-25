@@ -1128,7 +1128,8 @@ IOMobileFramebuffer::flipStart(void)
 		fFlipCount = count;
 		fScanoutOK = gFlipZeroCopy != 0 && gScanout != 0 && fVenusPages != NULL;
 		fVenusFlip = true;
-		fFlipSettleCall = thread_call_allocate(&IOMobileFramebuffer::flipSettleTimer, this);
+		fFlipSettleCall = thread_call_allocate_with_options(&IOMobileFramebuffer::flipSettleTimer, this,
+		    THREAD_CALL_PRIORITY_HIGH, 0);
 		gFlipping = this;
 		IOLog("MiniIOMobileFramebuffer: venus flipping: %u buffers (fb_gpu=%u, fb_zc=%u)\n",
 		    fFlipCount, gGPUBlit, gFlipZeroCopy);
@@ -1421,10 +1422,20 @@ void
 IOMobileFramebuffer::armFlipSettle(void)
 {
 	if (fFlipSettleCall != NULL && fVenusFlipWait) {
-		uint64_t deadline;
+		uint64_t now = mach_absolute_time(), deadline;
 
-		clock_interval_to_deadline(1, kMillisecondScale, &deadline);
-		thread_call_enter_delayed(fFlipSettleCall, deadline);
+		if (gPanel.ok && gPanel.period != 0) {
+			/* Fire right after the next hardware TE edge latches CTL_FLUSH. */
+			deadline = scanNextStart(now) + usToAbs(250);
+			if (deadline < now + usToAbs(400)) {
+				deadline = now + usToAbs(400);
+			} else if (deadline > now + usToAbs(9000)) {
+				deadline = now + usToAbs(1000);
+			}
+		} else {
+			deadline = now + usToAbs(1000);
+		}
+		thread_call_enter_delayed_with_leeway(fFlipSettleCall, NULL, deadline, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
 	}
 }
 
@@ -1440,10 +1451,9 @@ IOMobileFramebuffer::flipSettleTimer(thread_call_param_t self, thread_call_param
 	if (fb->fFlipCount != 0 && (fb->fPending != FLIP_NONE || fb->fPendingSurface != NULL)) {
 		fb->flipTrySettle();
 		if (fb->fPending != FLIP_NONE || fb->fPendingSurface != NULL) {
-			uint64_t deadline;
+			uint64_t deadline = mach_absolute_time() + usToAbs(500);
 
-			clock_interval_to_deadline(1, kMillisecondScale, &deadline);
-			thread_call_enter_delayed(fb->fFlipSettleCall, deadline);
+			thread_call_enter_delayed_with_leeway(fb->fFlipSettleCall, NULL, deadline, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
 		}
 	}
 	IOLockUnlock(fb->fLock);
@@ -1456,7 +1466,7 @@ IOMobileFramebuffer::flipSettle(void)
 		if (fVenusFlipWait) {
 			uint32_t frame = 0, line = 0;
 
-			for (unsigned i = 0; i < 120 && darwin_display_scan(&frame, &line) && frame == fVenusFlipFrame; i++) {
+			for (unsigned i = 0; i < 120 && !darwin_display_flip_taken() && darwin_display_scan(&frame, &line) && frame == fVenusFlipFrame; i++) {
 				delay_for_interval(150, NSEC_PER_USEC);
 			}
 			fVenusFlipWait = false;
@@ -3250,7 +3260,8 @@ IOMobileFramebufferUserClient::start(IOService * provider)
 		return false;
 	}
 	fLock = IOLockAlloc();
-	fVSyncCall = thread_call_allocate(&IOMobileFramebufferUserClient::vsyncFired, this);
+	fVSyncCall = thread_call_allocate_with_options(&IOMobileFramebufferUserClient::vsyncFired, this,
+	    THREAD_CALL_PRIORITY_HIGH, 0);
 	return fLock != NULL && fVSyncCall != NULL;
 }
 
@@ -3347,7 +3358,7 @@ IOMobileFramebufferUserClient::armVSync(void)
 				next += period;
 			}
 			fVSyncTime = next;
-			thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+			thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
 			return;
 		}
 	}
@@ -3356,7 +3367,7 @@ IOMobileFramebufferUserClient::armVSync(void)
 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
 		fVSyncTime = now + period;
 	}
-	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+	thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
 }
 
 /*

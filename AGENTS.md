@@ -86,7 +86,7 @@ python3 -m py_compile tools/fetchlog.py arch/arm64/boot/mkboot.py arch/arm64/boo
 详见 [`docs/venus/known-issues.md`](docs/venus/known-issues.md)，优先级较高的方向包括：
 1. **指南针转动方位角跳变**：静置已稳，但转动时受 SLPI `mag_cal` 在线偏置收敛阶跃影响仍存在单帧跳变（入口：`drivers/board/ssc.c`、`userland/userland/src/spu_fusion.h`）。
 2. **1 分钟自动锁屏/熄屏未生效**：已移除 `inject.c` 中每 1 秒重发方向与环境光的定时器，但 `SBBacklightIdleTimer` 仍未稳定触发自动熄屏。
-3. **极限重负载温控与 NativeMetal 评估**：常规 6 轮全栈优化已将稳态温度拉回 ~68–71℃、峰值 115 fps，但视频硬解与持续高负载 3D 场景仍受限于骁龙 888 功耗墙，后续可评估实验性 `NativeMetal` 路线。
+3. **极限重负载温控与 NativeMetal 评估**：当前全栈优化已实现 300 秒实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 82.1 fps、90.1% 帧 `≤ 18 ms`、中位 SoC 温度 74℃），但视频硬解与持续高负载 3D 场景仍受限于骁龙 888 功耗墙，后续可评估实验性 `NativeMetal` 路线。
 4. **图形双启动菜单触屏支持**：目前 `bootmenu.c` 仅支持 PMIC 音量键/电源键交互，可扩展 FTS SPI 触控轮询。
 
 ---

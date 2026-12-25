@@ -32,7 +32,7 @@
 
 ## 3. 极限重负载下的功耗墙与视频软解
 
-- **现状**：经过 6 轮全栈性能与功耗治理（激活 SM8350 3 MB LLCC、Adreno 660 硬件 Fence IRQ 与 5 档按需 DVFS、GPU 写面跳过冗余缓存刷出、SMMU `dma-coherent` 批映射、EL0 时间基汇编快速陷阱、`work_interval` Op 6/7/8 帧周期预升频、触摸 TLMM 硬件中断、零 DRAM 延迟分配 `MTLStorageModeMemoryless`、NEON YCbCr 转换及 `75°C / 71°C` 温控回滞），常规桌面与高频交互已可达稳态 70～110 fps（峰值 115.1 fps、中位帧耗时 `<9 ms`、95% 帧 `<18 ms`），SoC 稳态温度回落至 68～71℃。
+- **现状**：经过多轮全栈性能与功耗治理（激活 SM8350 3 MB LLCC、Adreno 660 硬件 Fence IRQ 与 50 ms 响应 5 档按需 DVFS、GPU 写面跳过冗余缓存刷出、SMMU `dma-coherent` 批映射、EL0 时间基汇编快速陷阱、`work_interval` Op 6/7/8 帧周期预升频、触摸 TLMM 硬件中断、零 DRAM 延迟分配 `MTLStorageModeMemoryless` 与全格式片上 GMEM 清屏、NEON YCbCr 转换、高优先级无抖动 120 Hz VSync/TE 翻页唤醒及 `75°C / 71°C` 温控回滞），300 秒真机实测常规桌面与高频交互峰值可达 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`、GPU 等待中位 `7.95 ms`），SoC 中位温度维持在 ~74℃。
 - **剩余优化空间**：
   - 长时间运行大型 3D 渲染或高清视频软解时，骁龙 888 在 `2688×1242` 渲染下仍会触及温控回落；
   - 后续可继续探索更精细的用户态后台功耗管理，以及跟进社区 `NativeMetal` 路线对比评估。
