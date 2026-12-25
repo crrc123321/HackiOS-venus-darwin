@@ -17,9 +17,10 @@
 extern char log_text[];
 
 /* what the driver calls on the way out */
-static volatile unsigned returned, gpu_stopped;
+static volatile unsigned returned, gpu_stopped, cam_stopped;
 void loader_return(void) { returned++; }
 void darwin_adreno_stop(void) { gpu_stopped++; }
+void darwin_camera_stop(void) { cam_stopped++; }
 /* (what the queue calls of other drivers: the governor's hint as the interface moves, and kern.darwin.restart_phone's
  * modem stop and PSCI reset -- none of which is under test here) */
 void darwin_cpufreq_hint(void) { }

@@ -35,6 +35,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -176,6 +177,54 @@ darwin_audio_record_fed(const int16_t *frames, uint32_t count)
 	lck_mtx_unlock(&audio_lock);
 }
 
+#define EARLY_BOOT_SECONDS 4
+#define EARLY_BOOT_FRAMES  (EARLY_BOOT_SECONDS * DARWIN_AUDIO_RATE)
+#define EARLY_REPLAY_CHUNK 960          /* 20 ms at 48 kHz */
+
+static int16_t *early_buf;
+static uint32_t early_frames;
+static bool early_seen_sound, early_sink_ready, early_replay_cancel;
+
+static void
+early_replay_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint32_t pos = 0, idle_retries = 0;
+	int16_t *buf = NULL;
+	uint32_t total = 0;
+
+	lck_mtx_lock(&audio_lock);
+	buf = early_buf;
+	total = early_frames;
+	while (buf != NULL && pos < total && !early_replay_cancel && audio_sink != NULL) {
+		uint32_t n = total - pos;
+		if (n > EARLY_REPLAY_CHUNK) {
+			n = EARLY_REPLAY_CHUNK;
+		}
+		uint32_t taken = audio_sink(buf + pos * DARWIN_AUDIO_CHANNELS, n);
+		if (taken == 0) {
+			if (++idle_retries > 250) {
+				break;
+			}
+		} else {
+			idle_retries = 0;
+			pos += taken;
+		}
+		lck_mtx_unlock(&audio_lock);
+		delay_for_interval(20, NSEC_PER_MSEC);
+		lck_mtx_lock(&audio_lock);
+		buf = early_buf;
+	}
+	buf = early_buf;
+	early_buf = NULL;
+	early_frames = 0;
+	lck_mtx_unlock(&audio_lock);
+
+	if (buf != NULL) {
+		kmem_free(kernel_map, (vm_offset_t)buf, (vm_size_t)EARLY_BOOT_FRAMES * DARWIN_AUDIO_FRAME);
+	}
+	thread_terminate(current_thread());
+}
+
 static void
 audio_play(const int16_t *frames, uint32_t count)
 {
@@ -194,8 +243,41 @@ audio_play(const int16_t *frames, uint32_t count)
 		audio_record(frames, count);
 	}
 	if (audio_sink != NULL) {
+		if (early_buf != NULL) {
+			early_replay_cancel = true;
+		}
 		taken = audio_sink(frames, count);
 		stretch_lost += count - taken;
+	} else if (!early_sink_ready && (early_seen_sound || loudest > SILENCE)) {
+		if (!early_seen_sound && early_buf == NULL) {
+			vm_offset_t mem = 0;
+
+			lck_mtx_unlock(&audio_lock);
+			kern_return_t kr = kmem_alloc(kernel_map, &mem,
+			    (vm_size_t)EARLY_BOOT_FRAMES * DARWIN_AUDIO_FRAME,
+			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
+			lck_mtx_lock(&audio_lock);
+			if (kr == KERN_SUCCESS) {
+				if (audio_sink == NULL && !early_sink_ready && early_buf == NULL) {
+					early_buf = (int16_t *)mem;
+				} else {
+					kmem_free(kernel_map, mem, (vm_size_t)EARLY_BOOT_FRAMES * DARWIN_AUDIO_FRAME);
+				}
+			}
+		}
+		early_seen_sound = true;
+		if (audio_sink != NULL) {
+			taken = audio_sink(frames, count);
+			stretch_lost += count - taken;
+		} else if (early_buf != NULL && early_frames < EARLY_BOOT_FRAMES) {
+			uint32_t copy = EARLY_BOOT_FRAMES - early_frames;
+			if (copy > count) {
+				copy = count;
+			}
+			memcpy(early_buf + early_frames * DARWIN_AUDIO_CHANNELS, frames,
+			    (size_t)copy * DARWIN_AUDIO_FRAME);
+			early_frames += copy;
+		}
 	}
 	stretch_last = mach_absolute_time();
 	if (stretch_frames == 0) {
@@ -220,10 +302,31 @@ audio_play(const int16_t *frames, uint32_t count)
 void
 darwin_audio_set_sink(const char *name, darwin_audio_sink_t sink)
 {
+	thread_t replay = THREAD_NULL;
+	uint32_t buffered = 0;
+
 	lck_mtx_lock(&audio_lock);
 	audio_sink = sink;
+	if (sink != NULL) {
+		early_sink_ready = true;
+		if (early_buf != NULL && early_frames > 0) {
+			early_replay_cancel = false;
+			buffered = early_frames;
+			if (kernel_thread_start(early_replay_thread, NULL, &replay) != KERN_SUCCESS) {
+				replay = THREAD_NULL;
+			} else {
+				thread_deallocate(replay);
+			}
+		}
+	} else {
+		early_replay_cancel = true;
+	}
 	lck_mtx_unlock(&audio_lock);
 	printf("darwin-audio: sound goes to %s\n", name);
+	if (buffered > 0 && replay != THREAD_NULL) {
+		printf("darwin-audio: replaying %u ms of captured early boot sound\n",
+		    buffered * 1000 / DARWIN_AUDIO_RATE);
+	}
 }
 
 static int
@@ -263,6 +366,15 @@ audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 /* the speakers' volume, as Darwin sets it (sys/board/audio.h): kept for the sink's driver to look at */
 static uint32_t volume_below, volume_generation;
 static bool volume_muted;
+
+/* Called only by the sink callback while audio_play() holds audio_lock. */
+bool
+darwin_audio_sink_muted(void)
+{
+	return volume_generation == 0 || volume_muted;
+}
+
+#include "audio_volume.inc"
 
 static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)

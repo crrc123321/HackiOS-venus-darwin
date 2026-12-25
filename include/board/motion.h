@@ -72,17 +72,27 @@ struct darwin_motion_ring {
 
 #ifdef KERNEL
 struct darwin_qrtr_ops;
-/* The audio DSP is up and linked: with boot-arg sensors=1, the sensors are asked for over its router. */
+struct darwin_fastrpc_ops {
+	bool (*open)(void);
+	int (*send)(const void *message, uint32_t length);
+};
+/* The DSP is up and linked: with boot-arg sensors=1, the sensors are asked for over its router. */
 void darwin_ssc_dsp_up(const struct darwin_qrtr_ops *transport);
 /* Before the DSP goes: the streams stopped and the port given back. */
 void darwin_ssc_dsp_down(void);
-/* The sensors' domain on the audio DSP served its files over FastRPC (board/fastrpc.c, boot-arg sensors=1). */
+/* The sensors' domain on the DSP served its files over FastRPC (board/fastrpc.c, boot-arg sensors=1). */
+void darwin_fastrpc_up(const struct darwin_fastrpc_ops *transport);
 void darwin_fastrpc_dsp_up(void);
 void darwin_fastrpc_dsp_down(void);
 void darwin_fastrpc_input(const uint8_t *data, uint32_t length);        /* a message on its channel (the link's thread) */
 /* Its channel, "fastrpcglink-apps-dsp" (board/adsp.c). */
 bool darwin_adsp_fastrpc_open(void);
 int darwin_adsp_fastrpc_send(const void *message, uint32_t length);
+/* The sensor DSP (SLPI, board/slpi.c), where sensors live off the audio DSP. */
+void darwin_slpi_init(void);
+void darwin_slpi_dsp_up(void);
+void darwin_slpi_stop(void);
+void darwin_slpi_quiesce(void);
 #endif
 
 #endif /* _SYS_DARWIN_MOTION_H_ */

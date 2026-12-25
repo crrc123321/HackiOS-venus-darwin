@@ -169,6 +169,7 @@
 #include <sys/board/input.h>
 #include <sys/board/qrtr.h>
 #include <sys/board/sta.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
@@ -180,6 +181,7 @@
 #include "cache.h"
 #include "board.h"
 #include "time.h"
+#include "wifi_pcie.h"
 
 static LCK_GRP_DECLARE(wifi_lock_group, "darwin-wifi");
 
@@ -344,6 +346,10 @@ darwin_wifi_option(const char *name)
 	} stands_for[] = { { "wifi_lx", 2 }, { "wifi_smmu", 2 }, { "wifi_station", 1 }, { "wifi_keep", 1 }, { "wifi_irq", 1 },
 			   { "wifi_ba", 1 }, { "wifi_wide", 1 } };
 	uint32_t value = 0;
+
+	if (darwin_board() != NULL && darwin_board()->wifi.radio_model == 1) {
+		return darwin_wifi_pcie_option(name);
+	}
 
 	if (strcmp(name, "wifi_quiet") == 0) {
 		return quiet;
@@ -3765,6 +3771,9 @@ radio_space_try(void)
 bool
 darwin_wifi_dsp_is_up(void)
 {
+	if (darwin_board() != NULL && darwin_board()->wifi.radio_model == 1) {
+		return darwin_wifi_pcie_ready();
+	}
 	printf("wifi: %u: the driver asks for the firmware's processor: it %s\n", step, dsp_started && glink.open ? "has been up "
 	    "since step 11, with the link of step 13" : "IS NOT UP");
 	return dsp_started && glink.open;
@@ -3837,6 +3846,10 @@ darwin_wifi_driver_file(const char *name, uint64_t *size)
 {
 	const char *last = strrchr(name, '/'), *found;
 
+	if (darwin_board() != NULL && darwin_board()->wifi.radio_model == 1) {
+		return darwin_wifi_pcie_driver_file(name, size);
+	}
+
 	last = last == NULL ? name : last + 1;
 	if (strcmp(last, "board.bin") == 0 || strcmp(last, "regdb.bin") == 0) {
 		return darwin_wifi_calibration(last[0] == 'r', &found, size);
@@ -3878,6 +3891,19 @@ darwin_wifi_radio_address(uint8_t *address)
 				    step);
 				return true;
 			}
+		}
+		if (darwin_board() != NULL && darwin_board()->wifi.radio_model == 1) {
+			static uint8_t local[6];
+			static bool ready;
+
+			if (!ready) {
+				read_random(local, sizeof(local));
+				local[0] = (local[0] & 0xfe) | 2;
+				ready = true;
+			}
+			memcpy(address, local, sizeof(local));
+			printf("wifi: %u: no wifi_mac or /chosen address; using locally administered address for PCIe radio\n", step);
+			return true;
 		}
 		printf("wifi: %u: the driver asks for the radio's address: none was given (wifi_mac), none in /chosen\n", step);
 		return false;
@@ -3968,6 +3994,11 @@ static bool(*const steps[])(void) = {
 void
 darwin_wifi_stop(void)
 {
+	if (darwin_board() != NULL && darwin_board()->wifi.radio_model == 1) {
+		darwin_apple80211_summary();
+		darwin_wifi_pcie_stop();
+		return;
+	}
 	/*
 	 * (a radio that is still on its way up is told to go no further, and the step it is in is let end first: within
 	 * seconds -- the driver's start, which waits up to a minute for a calibration, looks at `ending` while it waits.
@@ -4012,6 +4043,11 @@ darwin_wifi_stop(void)
 void
 darwin_wifi_quiesce(void)
 {
+	if (darwin_board() != NULL && darwin_board()->wifi.radio_model == 1) {
+		darwin_apple80211_summary();
+		darwin_wifi_pcie_quiesce();
+		return;
+	}
 	darwin_apple80211_summary();           /* (also when the run is ended from the phone: five fingers) */
 	if (!dsp_started && !dirty) {
 		/* (with wifi=1 the radio is shown its memory before the DSP is started: a run that ends before that, or whose
@@ -4159,6 +4195,11 @@ darwin_wifi_init(void)
 	uint32_t on = 0, back = 0, done = 0;
 	uint64_t size = 0;
 	thread_t thread;
+
+	if (darwin_board() != NULL && darwin_board()->wifi.radio_model == 1) {
+		darwin_wifi_pcie_init();
+		return;
+	}
 
 	PE_parse_boot_argn("wifi_step", &last_step, sizeof(last_step));
 	if (last_step == 0 && (!PE_parse_boot_argn("wifi", &on, sizeof(on)) || on == 0)) {

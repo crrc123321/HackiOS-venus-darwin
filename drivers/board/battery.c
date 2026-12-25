@@ -302,7 +302,8 @@ battery_tell_ios(const struct loader_battery *sample)
 	state.voltage_uv = mv > 0 ? mv * 1000 : 0;
 	state.current_ua = -ma * 1000;
 	state.temperature_hundredths = battery_plausible_c(sample->temperature_c) * 100;
-	state.present = (sample->flags & LOADER_BATTERY_PRESENT) != 0;
+	bool valid_soc = (sample->flags & LOADER_BATTERY_VALID) != 0 && sample->soc_percent >= 0 && sample->soc_percent <= 100;
+	state.present = (sample->flags & LOADER_BATTERY_PRESENT) != 0 || valid_soc;
 	state.external = external;
 	/* (POWER_SUPPLY_STATUS_*: charging 1, discharging 2, not charging 3, full 4) */
 	state.status = !external ? 2 : gaining ? 1 : battery_shown_tenths >= 1000 ? 4 : 3;
@@ -363,7 +364,8 @@ battery_poll(void)
 	battery_voltage_mv = (sample.flags & LOADER_BATTERY_VOLTAGE_VALID) ? sample.voltage_mv : -1;
 	battery_current_ma = sample.current_ma;
 	battery_temperature_c = battery_plausible_c(sample.temperature_c);
-	battery_present = (sample.flags & LOADER_BATTERY_PRESENT) != 0;
+	bool valid_soc = (sample.flags & LOADER_BATTERY_VALID) != 0 && sample.soc_percent >= 0 && sample.soc_percent <= 100;
+	battery_present = (sample.flags & LOADER_BATTERY_PRESENT) != 0 || valid_soc;
 	battery_charger_present = (sample.flags & LOADER_BATTERY_CHARGER_PRESENT) != 0;
 	battery_charging = (sample.flags & LOADER_BATTERY_CHARGING) != 0;
 	battery_soc_estimated = (sample.flags & LOADER_BATTERY_SOC_ESTIMATED) != 0;
@@ -395,16 +397,52 @@ SYSCTL_INT(_kern_darwin, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_INT(_kern_darwin, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager");
 
+static int32_t dsp_raw_hundredths = -1;
+static int64_t dsp_est_uah = -1;
+static uint64_t dsp_last_ns;
+
 void
 darwin_battery_report(const struct darwin_battery_state *b)
 {
-	int percent = (b->percent_hundredths + 50) / 100;
+	int percent;
 	const int hundredths = b->temperature_hundredths;
 	struct darwin_battery_state told = *b;  /* what is handed on: the DSP's, and how long the charge lasts */
 	bool back;
+	uint64_t now_ns = 0;
+	int64_t full;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 
 	/* (under the lock, as the loader's readings: see battery_report_lock) */
 	lck_mtx_lock(&battery_report_lock);
+	full = b->full_uah > 0 ? b->full_uah : (battery_full_uah > 0 ? battery_full_uah : 4500000);
+	if (dsp_raw_hundredths < 0 || b->percent_hundredths != dsp_raw_hundredths ||
+	    b->external != 0 || b->status != 2 || b->current_ua <= 0) {
+		dsp_raw_hundredths = b->percent_hundredths;
+		dsp_est_uah = (int64_t)b->percent_hundredths * full / 10000;
+	} else {
+		uint64_t dt_ns = now_ns > dsp_last_ns ? now_ns - dsp_last_ns : 0;
+		int64_t delta_uah;
+		int32_t est_hundredths;
+
+		if (dt_ns > 60ULL * 1000000000ULL) {
+			dt_ns = 60ULL * 1000000000ULL;
+		}
+		delta_uah = (int64_t)((uint64_t)b->current_ua * (dt_ns / 1000000ULL) / 3600000ULL);
+		dsp_est_uah -= delta_uah;
+		if (dsp_est_uah < 0) {
+			dsp_est_uah = 0;
+		}
+		est_hundredths = (int32_t)(dsp_est_uah * 10000 / full);
+		if (est_hundredths < 0) {
+			est_hundredths = 0;
+		} else if (est_hundredths > 10000) {
+			est_hundredths = 10000;
+		}
+		told.percent_hundredths = est_hundredths;
+	}
+	dsp_last_ns = now_ns;
+	percent = (told.percent_hundredths + 50) / 100;
 	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
 	battery_voltage_mv = b->voltage_uv / 1000;
 	battery_current_ma = b->current_ua / 1000;
@@ -416,9 +454,16 @@ darwin_battery_report(const struct darwin_battery_state *b)
 	    battery_plausible_c((hundredths + (hundredths < 0 ? -50 : 50)) / 100) : -273;
 	battery_present = b->present != 0;
 	battery_charger_present = b->external != 0;
-	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
+	/*
+	 * On venus, ADSP battmgr reports current_ua < 0 while charging and >= 0 while idle/discharging,
+	 * yet keeps status == 1 (CHARGING) when net power is zero or negative. Reflect real net flow.
+	 */
+	if (told.external != 0 && told.status == 1 && told.current_ua >= 0) {
+		told.status = (told.percent_hundredths >= 9950) ? 4 : 3;
+	}
+	battery_charging = told.status == 1;    /* POWER_SUPPLY_STATUS_CHARGING */
 	battery_soc_estimated = 0;
-	battery_charger_action = b->status;
+	battery_charger_action = told.status;
 	if (b->full_uah > 0) {
 		battery_full_uah = b->full_uah;
 	}

@@ -31,6 +31,7 @@ F:	drivers/board/speaker.c
 F:	drivers/board/mic.c
 F:	drivers/board/guard.c
 F:	drivers/board/adsp.c
+F:	drivers/board/slpi.c
 F:	components/audio/
 F:	include/board/audio.h
 T:	workbench/audio_device_test.c

@@ -13,7 +13,7 @@
  *     (cpufreq=1 raises them first; without it nothing is ever raised here), never below its floor (the
  *     first row at the profile's floor_mhz: the interface must stay usable). A group whose row follows its load
  *     (board/cpufreq.c's governor) is given the limit and stays under it; the others' rows are written here;
- *   - the panel's light: darwin_backlight_set_cap(), from full when nothing is held back down to 60%
+ *   - the panel's light: darwin_backlight_set_cap(), from full when nothing is held back down to 85%
  *     when everything is (an AMOLED at full white is heat as well), as an iPhone dims when hot.
  *
  * At the run's end the rows are given back, so the loader is not left slow.
@@ -65,6 +65,10 @@
 extern void darwin_backlight_set_cap(uint32_t level);
 extern void darwin_tl(const char *format, ...) __printflike(1, 2);
 extern uint32_t darwin_adreno_core_mhz(void);
+extern void darwin_adreno_thermal_step(uint32_t step, uint32_t of);
+extern void darwin_ddr_update(bool busy, uint32_t th_step, uint32_t th_of);
+extern bool darwin_cpufreq_is_governed(unsigned domain);
+extern bool darwin_cpufreq_is_busy(void);
 extern int darwin_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
 extern int darwin_scmi_perf_set(unsigned domain, uint32_t level);
 extern bool darwin_cpufreq_governed(unsigned group, uint32_t *top);     /* board/cpufreq.c: its governor sets this group's row */
@@ -220,7 +224,8 @@ read_table(unsigned d)
 	/*
 	 * never above where the group is now: this only holds back, it does not raise -- nor past the table's last row,
 	 * whatever the register reads (Linux's qcom_cpufreq_get_freq() bounds it the same way); the rows written are between
-	 * the floor and this one
+	 * the floor and this one. A cpu_gov-managed cluster may already be sitting idle at a low row here, so its full
+	 * table top (`last`) remains its ceiling.
 	 */
 	top_row[d] = MIN(rd(epss[d] + layout->perf_state), last);
 	/* (governed: the row now is the load's, not the most it may have) */
@@ -229,6 +234,16 @@ read_table(unsigned d)
 	if (floor_row[d] == UINT32_MAX || floor_row[d] > top_row[d]) {
 		floor_row[d] = top_row[d];
 	}
+}
+
+uint32_t darwin_thermal_max_row(unsigned domain, uint32_t top);
+uint32_t
+darwin_thermal_max_row(unsigned domain, uint32_t top)
+{
+	if (mode < 2 || scmi || most == 0 || domain >= groups || floor_row[domain] >= top_row[domain]) {
+		return top;
+	}
+	return th_row(top, floor_row[domain], step);
 }
 
 static void
@@ -245,11 +260,15 @@ apply(uint32_t s)
 			darwin_cpufreq_cap(d, row);
 			row_now[d] = row;
 		} else if (epss[d] != 0 && row != row_now[d]) {
-			wr(epss[d] + layout->perf_state, row);
+			/* Do not pull an idle cpu_gov-managed cluster up when cooling back down; only clamp downward. */
+			if (!darwin_cpufreq_is_governed(d) || rd(epss[d] + layout->perf_state) > row) {
+				wr(epss[d] + layout->perf_state, row);
+			}
 			row_now[d] = row;
 		}
 	}
-	darwin_backlight_set_cap(th_backlight_cap(s, most, 600));
+	darwin_backlight_set_cap(th_backlight_cap(s, most, 850));
+	darwin_adreno_thermal_step(s, most);
 }
 
 #define PERIOD_MS       1000
@@ -301,6 +320,7 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 			}
 			step = next;
 			apply(step);
+			darwin_ddr_update(darwin_cpufreq_is_busy(), step, most);
 			if (step != said_step) {
 				char rows[48], degrees[16];
 
@@ -396,6 +416,15 @@ darwin_thermal_init(void)
 			say("thermal: this board's SoC file has no cpufreq { } and SCMI gave no levels (scmi_perf=2): looking only\n");
 			mode = 1;
 		}
+	}
+	if (this_board->thermal.trip != 0) {
+		policy.trip = (int32_t)this_board->thermal.trip;
+	}
+	if (this_board->thermal.clear != 0) {
+		policy.clear = (int32_t)this_board->thermal.clear;
+	}
+	if (this_board->thermal.critical != 0) {
+		policy.critical = (int32_t)this_board->thermal.critical;
 	}
 	if (PE_parse_boot_argn("th_trip", &value, sizeof(value))) {
 		policy.trip = value;

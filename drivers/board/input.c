@@ -111,10 +111,14 @@ static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
 static thread_call_t exit_call;
 static uint32_t fingers_down;           /* one bit for each finger a driver says is down */
 
+extern void darwin_adreno_stop(void);
+extern void darwin_camera_stop(void);
+
 static void
 exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	printf("\n--- %d fingers held on the screen for %d ms: back to the loader ---\n", EXIT_FINGERS, EXIT_HOLD_MS);
+	darwin_camera_stop();
 	darwin_adreno_stop();
 	loader_return();
 }
@@ -211,7 +215,7 @@ uint64_t darwin_touch_last;
 void
 darwin_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
-	darwin_touch_last = mach_absolute_time();
+	__atomic_store_n(&darwin_touch_last, mach_absolute_time(), __ATOMIC_RELAXED);
 	touch_post(type, finger, x, y, true);
 }
 

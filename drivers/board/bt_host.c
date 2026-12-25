@@ -50,6 +50,22 @@
 DARWIN_DEFINE_SAY(ml_get_interrupts_enabled())
 
 static const struct board_bt_controller *controller;
+static int bt_state;
+SYSCTL_DECL(_kern_darwin);
+SYSCTL_INT(_kern_darwin, OID_AUTO, bt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_state, 0,
+    "the Bluetooth controller: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed");
+
+void
+board_bt_set_state(int state)
+{
+	bt_state = state;
+}
+
+int
+board_bt_get_state(void)
+{
+	return bt_state;
+}
 static uint32_t quirks = BT_Q_DEFAULT;
 static uint32_t trace;          /* bt_trace=N: the first N packets each way said in the log (their heads) */
 static uint32_t said;           /* (how many have been) */
@@ -108,6 +124,7 @@ static uint8_t tx_bytes[16384], rx_bytes[32768];
 static struct bt_line tx_line = { tx_bytes, sizeof(tx_bytes), 0 };
 static struct bt_ring rx_ring_queue = { rx_bytes, sizeof(rx_bytes), 0, 0 };
 static uint32_t tx_dropped, rx_dropped, answered_here, sent, received;
+static uint8_t le_scan_enabled, drop_scan_params, drop_scan_enable;
 
 /* ---- the Skywalk pipe -------------------------------------------------------------------------------------- */
 
@@ -143,6 +160,7 @@ pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unus
 	lck_mtx_lock(&bt_host_lock);
 	rx_ring_queue.head = rx_ring_queue.count = 0;
 	tx_line.count = 0;
+	le_scan_enabled = drop_scan_params = drop_scan_enable = 0;
 	channel_open = true;
 	lck_mtx_unlock(&bt_host_lock);
 	return 0;
@@ -729,6 +747,20 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				break;
 			}
 			trace_packet('>', to_controller, (unsigned)n);
+			if (to_controller[0] == BT_H4_SCO) {
+				/*
+				 * Qualcomm QCA6490/WCN6750 routes SCO to PCM/SLIMbus rather than HCI UART (and does
+				 * not accept Apple's 168/192-byte HCI SCO packets). Forwarding H4 SCO frames over UART
+				 * stalls CTS permanently; swallow them here so A2DP and HCI stay alive.
+				 */
+				static uint32_t sco_swallowed;
+				if (sco_swallowed++ == 0) {
+					unsigned handle = n >= 3 ? (unsigned)(to_controller[1] | ((to_controller[2] & 0x0f) << 8)) : 0u;
+					say("bt: swallowing H4 SCO TX packets (first %u bytes, handle 0x%04x) to avoid UART CTS stall\n",
+					    (unsigned)n, handle);
+				}
+				continue;
+			}
 			{
 				uint16_t asked = 0;
 				unsigned t = bt_translate(to_controller, (unsigned)n, quirks, translated, sizeof(translated), &asked);
@@ -757,18 +789,52 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
+				uint16_t lop = bt_opcode(to_controller, (unsigned)n);
 				answered_here++;
 				trace_packet('=', answer, (unsigned)length);
 				deliver(answer, (unsigned)length);
+				if (lop == 0xfe29 && n >= 5 && (quirks & BT_Q_VENDOR)) {
+					uint8_t en = to_controller[4] ? 1 : 0;
+
+					if (en != le_scan_enabled) {
+						le_scan_enabled = en;
+						if (en) {
+							static const uint8_t scan_params[] = {
+								0x01, 0x41, 0x20, 0x08, 0x01, 0x00, 0x01, 0x01, 0x30, 0x00, 0x18, 0x00
+							};
+							if (controller->send(scan_params, sizeof(scan_params)) == 0) {
+								drop_scan_params++;
+							}
+						}
+						{
+							uint8_t scan_enable[] = {
+								0x01, 0x42, 0x20, 0x06, en, (uint8_t)(en ? 0x01 : 0x00), 0, 0, 0, 0
+							};
+							if (controller->send(scan_enable, sizeof(scan_enable)) == 0) {
+								drop_scan_enable++;
+							}
+						}
+					}
+				}
 			} else if (controller->send(to_controller, (unsigned)n) == 0) {
 				sent++;
 				if (quirks & BT_Q_ADV_ADDRESS) {
 					bt_adv_sent(&adv, to_controller, (unsigned)n);
 				}
 			} else {
-				lck_mtx_lock(&bt_host_lock);
-				tx_dropped += (unsigned)n;
-				lck_mtx_unlock(&bt_host_lock);
+				/* QCA6490 (BT 5.2) rejects Write_LE_Host_Support (0x0c6d) when Simultaneous_LE_Host is 1 */
+				if (n == 6 && to_controller[0] == 0x01 && to_controller[1] == 0x6d &&
+				    to_controller[2] == 0x0c && to_controller[3] == 2 && to_controller[5] == 1) {
+					to_controller[5] = 0;
+				}
+				if (controller->send(to_controller, (unsigned)n) == 0) {
+					sent++;
+				} else {
+					lck_mtx_lock(&bt_host_lock);
+					tx_dropped += (unsigned)n;
+					lck_mtx_unlock(&bt_host_lock);
+					say("bt: TX DROPPED %u bytes (total %u)\n", (unsigned)n, tx_dropped);
+				}
 			}
 		}
 		/* what the controller says, a few packets at most, so that bluetoothd's packets are not kept waiting: an LE scan
@@ -779,6 +845,23 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		    controller->kick == NULL ? 5 : k == 0 ? 1000 : 0)) > 0;
 		    k++) {
 			received++;
+			if (length >= 7 && from_controller[0] == BT_H4_EVENT && from_controller[1] == 0x0e) {
+				uint16_t cc_op = (uint16_t)(from_controller[4] | ((unsigned)from_controller[5] << 8));
+				if (cc_op == 0x2041 && drop_scan_params > 0) {
+					drop_scan_params--;
+					if (from_controller[6] != 0) {
+						say("bt: LE_Set_Extended_Scan_Parameters status %#x\n", from_controller[6]);
+					}
+					continue;
+				}
+				if (cc_op == 0x2042 && drop_scan_enable > 0) {
+					drop_scan_enable--;
+					if (from_controller[6] != 0) {
+						say("bt: LE_Set_Extended_Scan_Enable status %#x\n", from_controller[6]);
+					}
+					continue;
+				}
+			}
 			trace_packet('<', from_controller, (unsigned)length);
 			for (unsigned slot = 0; slot < PENDING; slot++) {
 				if (pending[slot].sent != 0 && bt_untranslate(from_controller, (unsigned)length, pending[slot].sent,

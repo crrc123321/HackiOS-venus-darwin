@@ -23,6 +23,9 @@ extern void             psci_smp_cpu_off(void) __dead2;
 
 extern void             psci_smp_stop_others(void);
 extern void             psci_smp_stop_here(void);
+extern void             psci_smp_cpu_idle(void);
+extern void             psci_smp_cpu_idle_exit(void);
+extern uint64_t         psci_smp_wake_expired(void);
 
 /* The system's sleep, on the boot processor (GenericARMCPU::quiesceCPU()); and a wake asked for, in mach_absolute_time() */
 extern void             psci_smp_cpu_sleep(void) __dead2;
@@ -34,6 +37,7 @@ extern void             gic_v3_irq_signal(uint32_t phys_id);
 extern void             gic_v3_irq_signal_stop(uint32_t phys_id);
 extern void             gic_v3_irq_quiesce(void);
 extern void             gic_v3_irq_cpu_shutdown(void);
+extern void             gic_v3_irq_cpu_resume(void);
 
 __END_DECLS
 

@@ -104,6 +104,11 @@ void darwin_cpufreq_init(void);
 /* the kernel's log beside the console (board/input.c): what the parking of the small cores says there is not looked at */
 void darwin_tl(const char *format, ...) __printflike(1, 2);
 void darwin_tl(const char *format __unused, ...) {}
+static uint32_t fake_thermal_cap = ~0u;
+uint32_t darwin_thermal_max_row(unsigned domain, uint32_t top);
+uint32_t darwin_thermal_max_row(unsigned domain __unused, uint32_t top) { return MIN(top, fake_thermal_cap); }
+uint64_t psci_smp_wake_expired(void);
+uint64_t psci_smp_wake_expired(void) { return UINT64_MAX; }
 
 /*
  * (cpu_gov=0 in every scenario that raises the clocks: the governor board/cpufreq.c starts after them looks at the

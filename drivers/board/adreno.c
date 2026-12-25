@@ -98,6 +98,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
 #include <sys/stat.h>
@@ -762,6 +763,8 @@ count_clock(uint32_t ticks)
  */
 static LCK_GRP_DECLARE(measure_lck_grp, "darwin-adreno-measure");
 static LCK_MTX_DECLARE(measure_lock, &measure_lck_grp);   /* one user of the debug muxes at a time: bring-up, recovery, the thermal lines */
+static LCK_MTX_DECLARE(hfi_lock, &measure_lck_grp);       /* serializes runtime GMU HFI votes against teardown */
+static uint32_t base_gpu_speed, current_gpu_speed;
 
 static uint32_t measure_locked(uint32_t select);
 
@@ -829,6 +832,8 @@ measure_quietly(uint32_t select)
  * Measure the clocks step 5 has turned on. The crystal's comes first and aloud: its rate is known,
  * so it shows whether the counter can be believed; one that is off (the 3D core's) comes last.
  */
+static bool clock_counter_usable = true;
+
 static bool
 measure_clocks(void)
 {
@@ -851,8 +856,9 @@ measure_clocks(void)
 	}
 	printf("adreno: %u: measured: cxo runs at %u Hz (the crystal: 19200000)\n", step, hz);
 	if (hz < 18600000 || hz > 19800000) {
-		printf("adreno: %u: the counter does not show the crystal's rate: nothing it says can be used\n", step);
-		return false;
+		clock_counter_usable = false;
+		printf("adreno: %u: the counter does not show the crystal's rate here; going on on the registers\n", step);
+		return true;
 	}
 	for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
 		hz = measure_quietly(clocks[i].select);
@@ -901,6 +907,9 @@ cx_ready(void)
 		    cx_is_on() ? "on" : "off", gmu_clock);
 		return false;
 	}
+	if (!clock_counter_usable) {
+		return true;
+	}
 	ahb_hz = measure_quietly(GPUCC_DEBUG_AHB);
 	if (ahb_hz == MEASURE_FAILED) {
 		printf("adreno: %u: the frequency counter did not finish (step 5 shows whether it works)\n", step);
@@ -908,6 +917,12 @@ cx_ready(void)
 		printf("adreno: %u: the GPU block's register bus clock (ahb) measures %u Hz\n", step, ahb_hz);
 	}
 	if (ahb_hz == MEASURE_FAILED || ahb_hz < 1000000) {
+		uint32_t cxo_hz = measure_quietly(GPUCC_DEBUG_CXO);
+		if (cxo_hz < 18600000 || cxo_hz > 19800000) {
+			clock_counter_usable = false;
+			printf("adreno: %u: the register bus cannot be measured here; trusting the control registers\n", step);
+			return true;
+		}
 		printf("adreno: %u: without that clock a register of the GPU block would not answer: not touching it\n", step);
 		return false;
 	}
@@ -1216,7 +1231,7 @@ to_memory(vm_offset_t start, vm_size_t size)
 	darwin_barrier();
 }
 
-#define SPACE_TABLES            1024            /* 2 GB of addresses, were they all in use */
+#define SPACE_TABLES            2048            /* covers the full 3.5 GB GPU VA space (0xe0000000) */
 
 struct gpu_space {
 	const char *name;
@@ -2346,6 +2361,8 @@ step_core_power(void)
 	if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < perf.gpu_levels) {
 		vote[2] = speed;
 	}
+	base_gpu_speed = vote[2];
+	current_gpu_speed = vote[2];
 	core_khz = speeds[vote[2]].khz;
 	printf("adreno: %u: the speed wanted: %u MHz\n", step, core_khz / 1000);
 	announce("send the GMU its tables (speeds and supply levels, bus votes), \"start\", and the speed wanted; "
@@ -2639,7 +2656,7 @@ step_core_space(void)
  * (Step 21 is what tells whether the 3D core gets out of secure mode with it.) There was a
  * boot-arg adreno_zap=0 for the second and later runs of a started phone; nothing reads it now.
  */
-#define ZAP_MEMORY              0x8b71a000ull
+#define ZAP_MEMORY              ((gpu_profile && gpu_profile->zap_memory != 0) ? gpu_profile->zap_memory : 0x8b71a000ull)
 #define ZAP_MEMORY_SIZE         0x2000u
 
 /* TrustZone is to give the zap shader up, and its memory with it. */
@@ -2811,10 +2828,14 @@ step_core_start(void)
 	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config for this GPU: highest bank bit 14, and the
 	 * rest as below); Mesa is told the same (darwin_gpu_parameter()).
 	 */
-	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
-	put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
-	put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
-	put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
+	{
+		uint32_t hbb_reg = (gpu_profile && gpu_profile->highest_bank_bit >= 13) ? (gpu_profile->highest_bank_bit - 13u) : 1u;
+
+		put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | hbb_reg << 1);
+		put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), hbb_reg << 1);
+		put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | hbb_reg << 1);
+		put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), hbb_reg << 21);
+	}
 	put(&gpu, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
 	put(&gpu, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
 	put(&gpu, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | (gpu_profile ? gpu_profile->hang_cycles : 0x1fffff));
@@ -3064,9 +3085,21 @@ gpucc_running(uint32_t cbcr)
 static bool
 ahb_running(void)
 {
-	uint32_t hz = measure_quietly(GPUCC_DEBUG_AHB);
+	uint32_t hz;
 
-	return hz != MEASURE_FAILED && hz >= 1000000;
+	if (!clock_counter_usable) {
+		return true;
+	}
+	hz = measure_quietly(GPUCC_DEBUG_AHB);
+	if (hz != MEASURE_FAILED && hz >= 1000000) {
+		return true;
+	}
+	uint32_t cxo_hz = measure_quietly(GPUCC_DEBUG_CXO);
+	if (cxo_hz < 18600000 || cxo_hz > 19800000) {
+		clock_counter_usable = false;
+		return true;
+	}
+	return false;
 }
 
 static void
@@ -3172,6 +3205,7 @@ gpu_block_stop(void)
 		    core_stuck ? ", the 3D core's side too, and stays so" : " and let go again", rd(gpu.base + RBBM_GBIF_HALT_ACK),
 		    rd(gbif.base + GBIF_HALT_ACK));
 	}
+	lck_mtx_lock(&hfi_lock);
 	if (core_is_on) {
 		put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << 31);
 		core_is_on = false;
@@ -3185,6 +3219,7 @@ gpu_block_stop(void)
 		get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
 		gmu_talks = false;
 	}
+	lck_mtx_unlock(&hfi_lock);
 	if (gmu_runs) {
 		put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
 		gmu_runs = false;
@@ -3266,9 +3301,12 @@ gpu_block_stop(void)
  * end of a run, a panic). Only the two writes that keep the GMU out of memory that is no longer
  * its to use.
  */
+void darwin_display_quiesce(void);
+
 void
 darwin_adreno_quiesce(void)
 {
+	darwin_display_quiesce();
 	if (cx_off) {
 		return;
 	}
@@ -3458,6 +3496,7 @@ static void gpu_block_stop(void);
 void
 darwin_gpu_stop(void)
 {
+	darwin_display_quiesce();
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
@@ -3735,7 +3774,7 @@ darwin_gpu_to_memory(void *start, uint64_t size)
  * GPU frame after frame, 71 a second where the window server showed 54, each of the window server's waiting ~30 ms behind
  * them. Boot-arg gpu_fair_ms=N sets it (0: off); sysctl kern.darwin.gpu_fair_ms changes it in a run.
  */
-uint32_t darwin_gpu_fair_ms = 30;
+uint32_t darwin_gpu_fair_ms = 8;
 SYSCTL_DECL(_kern_darwin);
 SYSCTL_UINT(_kern_darwin, OID_AUTO, gpu_fair_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &darwin_gpu_fair_ms, 0,
     "every program but the window server waits for its last GPU submission, at most this many ms (0: off)");
@@ -4160,13 +4199,13 @@ static struct block tsens = { "tsens1", 0, 0x200 };                     /* soc: 
 #define TSENS_STATUS(sensor)    (0xa0 + 4 * (sensor))
 #define TSENS_VALID             (1u << 21)
 
-void
-darwin_adreno_minute(void)
+static bool
+adreno_gpu_temps(int32_t tenths[2])
 {
-	int32_t tenths[2];
+	bool ok = false;
 
-	if (!gpu_kept || tsens.phys == 0) {
-		return;
+	if (tsens.phys == 0) {
+		return false;
 	}
 	need(&tsens);
 	for (unsigned i = 0; i < 2; i++) {
@@ -4176,12 +4215,70 @@ darwin_adreno_minute(void)
 
 			if (status & TSENS_VALID) {
 				tenths[i] = (int32_t)(status << 20) >> 20;
+				ok = true;
 			}
 		}
+	}
+	return ok;
+}
+
+void
+darwin_adreno_minute(void)
+{
+	int32_t tenths[2];
+
+	if (!gpu_kept || !adreno_gpu_temps(tenths)) {
+		return;
 	}
 	printf("adreno: the GPU's sensors read %d.%d and %d.%d degrees; its clock is set to %u MHz\n", tenths[0] / 10,
 	    tenths[0] % 10 < 0 ? -(tenths[0] % 10) : tenths[0] % 10, tenths[1] / 10,
 	    tenths[1] % 10 < 0 ? -(tenths[1] % 10) : tenths[1] % 10, core_khz / 1000);
+}
+
+extern bool darwin_cpufreq_is_busy(void);
+void darwin_adreno_thermal_step(uint32_t th_step, uint32_t th_of);
+void
+darwin_adreno_thermal_step(uint32_t th_step, uint32_t th_of)
+{
+	uint32_t want, vote[4] = { 0, 1, 1, HFI_NO_INDEX };
+	int32_t tenths[2];
+
+	if (!gpu_kept || gpu_profile == NULL || base_gpu_speed <= 1) {
+		return;
+	}
+	if (!darwin_cpufreq_is_busy()) {
+		want = 1;
+	} else if (adreno_gpu_temps(tenths)) {
+		int32_t hot = tenths[0] > tenths[1] ? tenths[0] : tenths[1];
+
+		if (hot < 800) {
+			want = base_gpu_speed;
+		} else {
+			uint32_t drop = (uint32_t)((hot - 800) / 40 + 1);
+
+			want = drop < base_gpu_speed ? base_gpu_speed - drop : 1;
+		}
+	} else if (th_of != 0 && th_step >= th_of) {
+		want = 1;
+	} else if (th_step == 0 || th_of == 0) {
+		want = base_gpu_speed;
+	} else {
+		uint32_t drop = (base_gpu_speed - 1) * th_step / th_of;
+
+		want = drop < base_gpu_speed ? base_gpu_speed - drop : 1;
+	}
+	if (want == current_gpu_speed) {
+		return;
+	}
+	lck_mtx_lock(&hfi_lock);
+	if (gpu_kept && core_is_on && gmu_talks && cx_ready() && want != current_gpu_speed) {
+		vote[2] = want;
+		if (hfi_send("thermal GPU speed", HFI_GX_BW_PERF_VOTE, vote, 4)) {
+			current_gpu_speed = want;
+			core_khz = gpu_profile->speeds[want].khz;
+		}
+	}
+	lck_mtx_unlock(&hfi_lock);
 }
 
 /* ---- beside the steps: what the firmware left the display doing (boot-arg display_probe=1) ---------------- */
@@ -4479,6 +4576,37 @@ darwin_display_scan_start(void)
 	need(&disp_intf);
 	scan_ready = disp_intf.base != 0;
 	scan_video = scan_ready && rd(disp_intf.base + INTF_TIMING_ENGINE_EN) != 0;   /* (its own timing: a video panel) */
+	{
+		uint32_t probe = 0;
+		if (scan_ready && PE_parse_boot_argn("dpu_probe", &probe, sizeof(probe)) && probe != 0) {
+			static const uint64_t vig_phys[2] = { 0x0ae05000, 0x0ae07000 };
+			for (unsigned i = 0; i < 2; i++) {
+				vm_offset_t p = ml_io_map(vig_phys[i], 0x1000);
+				if (p) {
+					uint32_t src_xy = rd(p + 0x08), out_xy = rd(p + 0x10);
+					uint32_t qseed = rd(p + 0xa00);
+					printf("dpu_probe: VIG%u: src_xy=%u,%u out_xy=%u,%u qseed=%#x\n",
+					    i, src_xy & 0xffff, src_xy >> 16, out_xy & 0xffff, out_xy >> 16, qseed);
+				}
+			}
+			if (darwin_board() != NULL && darwin_board()->smmu.apps != 0) {
+				vm_offset_t s = ml_io_map(darwin_board()->smmu.apps, 0x100000);
+				if (s) {
+					uint32_t idr0 = rd(s + 0x20), idr1 = rd(s + 0x24);
+					uint32_t pg = (idr1 >> 31) ? 0x10000 : 0x1000;
+					uint32_t pages = 2u << ((idr1 >> 28) & 7);
+					uint32_t cb4 = (pages + 4) * pg;
+					uint32_t cbar4 = rd(s + pg + 0x0 + 4 * 4);
+					uint32_t cba2r4 = rd(s + pg + 0x800 + 4 * 4);
+					uint32_t sctlr = rd(s + cb4 + 0x0), tcr = rd(s + cb4 + 0x30);
+					uint64_t ttbr0 = (uint64_t)rd(s + cb4 + 0x24) << 32 | rd(s + cb4 + 0x20);
+					uint32_t fsr = rd(s + cb4 + 0x58);
+					printf("dpu_probe: smmu idr0=%#x idr1=%#x pg=%#x pages=%u cbar4=%#x cba2r4=%#x cb4_sctlr=%#x tcr=%#x ttbr0=%#llx fsr=%#x\n",
+					    idr0, idr1, pg, pages, cbar4, cba2r4, sctlr, tcr, ttbr0, fsr);
+				}
+			}
+		}
+	}
 	return scan_ready;
 }
 
@@ -4496,6 +4624,270 @@ darwin_display_scan(uint32_t *frame, uint32_t *line)
 	*line = rd(disp_intf.base + INTF_LINE_COUNT);
 	*frame = rd(disp_intf.base + INTF_FRAME_COUNT);
 	return true;
+}
+
+/*
+ * Hardware page-flip on SM8350 DPU (dual VIG0+VIG1 split-pipe on CTL0 -> INTF_1).
+ * UEFI DisplayDxe leaves apps_smmu CB4 (stream 0x820) with SCTLR.M=0 (bypass).
+ * We enable Stage-1 39-bit translation on CB4 with L1[3] identity-mapping bootfb
+ * (0xe2a00000) and two 32 MB IOVA slots (0x40000000 / 0x42000000) backed by arbitrary
+ * 64-bit physical memory, restoring VIG0/1 and CB4 cleanly on quiesce/stop.
+ */
+extern lck_mtx_t darwin_smmu_lock;
+static bool flip_ready, flip_smmu_active;
+static vm_offset_t flip_vig0, flip_vig1, flip_ctl0, flip_smmu, flip_cb4;
+static vm_offset_t flip_pt_va;
+static uint32_t flip_boot_phys;
+static uint32_t flip_old_cbar4, flip_old_cba2r4, flip_old_sctlr, flip_old_tcr, flip_old_tcr2, flip_old_mair0;
+static uint64_t flip_old_ttbr0;
+
+#define DPU_SSPP_SRC_SIZE           0x00
+#define DPU_SSPP_SRC_XY             0x08
+#define DPU_SSPP_SRC0_ADDR          0x14
+#define DPU_SSPP_SRC_YSTRIDE0       0x24
+#define DPU_SSPP_SW_PIX_EXT         0x100
+#define DPU_QSEED                   0xa00
+#define DPU_QSEED_OP_MODE           (DPU_QSEED + 0x04)
+#define DPU_QSEED_PHASE_STEP_Y_H    (DPU_QSEED + 0x10)
+#define DPU_QSEED_PHASE_STEP_Y_V    (DPU_QSEED + 0x14)
+#define DPU_QSEED_PHASE_STEP_UV_H   (DPU_QSEED + 0x18)
+#define DPU_QSEED_PHASE_STEP_UV_V   (DPU_QSEED + 0x1c)
+#define DPU_QSEED_PRELOAD           (DPU_QSEED + 0x20)
+#define DPU_QSEED_SRC_SIZE_Y_RGB_A  (DPU_QSEED + 0x40)
+#define DPU_QSEED_SRC_SIZE_UV       (DPU_QSEED + 0x44)
+#define DPU_QSEED_DST_SIZE          (DPU_QSEED + 0x48)
+#define DPU_QSEED_PHASE_INIT_Y_H    (DPU_QSEED + 0x90)
+
+static const uint32_t flip_vig_save_offs[13] = {
+	DPU_SSPP_SRC_SIZE, DPU_SSPP_SRC_XY, DPU_SSPP_SRC_YSTRIDE0,
+	0x100, 0x104, 0x108, 0x110, 0x114, 0x118, 0x120, 0x124, 0x128,
+	DPU_QSEED_OP_MODE
+};
+static uint32_t flip_vig_saved[2][13];
+
+static void
+dpu_dcache_clean(vm_offset_t start, vm_size_t len)
+{
+	for (uintptr_t line = start & ~(uintptr_t)63; line < start + len; line += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+dpu_smmu_tlb_sync(void)
+{
+	wr(flip_cb4 + SMMU_CB_TLBIASID, 4);
+	wr(flip_cb4 + SMMU_CB_TLBSYNC, 1);
+	for (unsigned ms = 0; (rd(flip_cb4 + SMMU_CB_TLBSTATUS) & 1) && ms < 100; ms++) {
+		sleep_us(100);
+	}
+}
+
+/*
+ * Map a contiguous physical buffer into permanent fallback slot 0 (0x40000000), 1 (0x41400000),
+ * or 2 (0x42800000), each 20 MB (L3 tables 0..9, 10..19, 20..29).
+ */
+bool
+darwin_display_map_slot(unsigned slot, uint64_t phys_addr, uint64_t size)
+{
+	if (!flip_ready || !flip_smmu_active || slot > 2 || (phys_addr & 0xfff) != 0 || size == 0 || size > (20u << 20)) {
+		return false;
+	}
+	uint64_t pages = (size + 4095) >> 12;
+	uint64_t *l3_base = (uint64_t *)(flip_pt_va + (2 + slot * 10) * 4096);
+	for (uint64_t i = 0; i < pages; i++) {
+		l3_base[i] = ((phys_addr + (i << 12)) & ~0xfffULL) | (1ULL << 10) | (3ULL << 8) | (1ULL << 2) | 3ULL;
+	}
+	dpu_dcache_clean((vm_offset_t)l3_base, pages * sizeof(uint64_t));
+	lck_mtx_lock(&darwin_smmu_lock);
+	dpu_smmu_tlb_sync();
+	lck_mtx_unlock(&darwin_smmu_lock);
+	return true;
+}
+
+/*
+ * Map an arbitrary array of 4KB physical pages (zero-copy MiniIOSurface) into dynamic slot 3 (0x43c00000),
+ * slot 4 (0x44c00000), or slot 5 (0x45c00000), each up to 16 MB (L3 tables 30..37, 38..45, and 46..53).
+ */
+bool
+darwin_display_map_pages(unsigned slot, const uint64_t *phys_pages, uint32_t page_count)
+{
+	if (!flip_ready || !flip_smmu_active || slot < 3 || slot > 5 || phys_pages == NULL || page_count == 0 || page_count > 4096) {
+		return false;
+	}
+	uint64_t *l3_base = (uint64_t *)(flip_pt_va + (2 + 30 + (slot - 3) * 8) * 4096);
+	for (uint32_t i = 0; i < page_count; i++) {
+		l3_base[i] = (phys_pages[i] & ~0xfffULL) | (1ULL << 10) | (3ULL << 8) | (1ULL << 2) | 3ULL;
+	}
+	dpu_dcache_clean((vm_offset_t)l3_base, page_count * sizeof(uint64_t));
+	lck_mtx_lock(&darwin_smmu_lock);
+	dpu_smmu_tlb_sync();
+	lck_mtx_unlock(&darwin_smmu_lock);
+	return true;
+}
+
+bool
+darwin_display_flip_init(void)
+{
+	if (flip_ready) {
+		return true;
+	}
+	if (!darwin_display_scan_start() || PE_state.video.v_baseAddr == 0 || (PE_state.video.v_baseAddr >> 32) != 0 ||
+	    darwin_board() == NULL || darwin_board()->smmu.apps == 0) {
+		return false;
+	}
+	flip_vig0 = ml_io_map(0x0ae05000, 0x1000);
+	flip_vig1 = ml_io_map(0x0ae07000, 0x1000);
+	flip_ctl0 = ml_io_map(0x0ae16000, 0x1000);
+	flip_smmu = ml_io_map(darwin_board()->smmu.apps, 0x100000);
+	if (!flip_vig0 || !flip_vig1 || !flip_ctl0 || !flip_smmu) {
+		return false;
+	}
+	flip_boot_phys = (uint32_t)PE_state.video.v_baseAddr;
+	if (rd(flip_vig0 + DPU_SSPP_SRC0_ADDR) != flip_boot_phys || rd(flip_vig1 + DPU_SSPP_SRC0_ADDR) != flip_boot_phys ||
+	    rd(flip_ctl0 + 0xf4) != 0x2) {
+		printf("dpu_flip: unexpected DPU layout (vig0=%#x vig1=%#x intf=%#x boot=%#x)\n",
+		    rd(flip_vig0 + DPU_SSPP_SRC0_ADDR), rd(flip_vig1 + DPU_SSPP_SRC0_ADDR), rd(flip_ctl0 + 0xf4), flip_boot_phys);
+		return false;
+	}
+	for (unsigned i = 0; i < 13; i++) {
+		flip_vig_saved[0][i] = rd(flip_vig0 + flip_vig_save_offs[i]);
+		flip_vig_saved[1][i] = rd(flip_vig1 + flip_vig_save_offs[i]);
+	}
+	uint32_t idr1 = rd(flip_smmu + SMMU_IDR1);
+	uint32_t pg = (idr1 >> 31) ? 0x10000 : 0x1000;
+	uint32_t pages = 2u << ((idr1 >> 28) & 7);
+	if (pg != 0x1000 || pages != 128) {
+		printf("dpu_flip: unexpected apps_smmu geometry pg=%#x pages=%u\n", pg, pages);
+		return false;
+	}
+	flip_cb4 = flip_smmu + (pages + 4) * pg;
+	if (kmem_alloc_contig(kernel_map, &flip_pt_va, 56 * 4096, 0, 0, 0,
+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		printf("dpu_flip: failed to alloc SMMU page tables\n");
+		return false;
+	}
+	uint64_t *l1 = (uint64_t *)flip_pt_va;
+	uint64_t *l2 = (uint64_t *)(flip_pt_va + 4096);
+	l1[3] = 0x00000000c0000000ULL | (1ULL << 10) | (3ULL << 8) | 1ULL; /* 1GB identity block for bootfb 0xe2a00000 */
+	l1[1] = kvtophys((vm_offset_t)l2) | 3ULL; /* 0x40000000..0x7fffffff */
+	for (unsigned i = 0; i < 54; i++) {
+		l2[i] = kvtophys(flip_pt_va + (2 + i) * 4096) | 3ULL;
+	}
+	dpu_dcache_clean(flip_pt_va, 56 * 4096);
+
+	lck_mtx_lock(&darwin_smmu_lock);
+	flip_old_cbar4 = rd(flip_smmu + pg + SMMU_CBAR(4));
+	flip_old_cba2r4 = rd(flip_smmu + pg + SMMU_CBA2R(4));
+	flip_old_sctlr = rd(flip_cb4 + SMMU_CB_SCTLR);
+	flip_old_tcr = rd(flip_cb4 + SMMU_CB_TCR);
+	flip_old_tcr2 = rd(flip_cb4 + SMMU_CB_TCR2);
+	flip_old_mair0 = rd(flip_cb4 + SMMU_CB_MAIR0);
+	flip_old_ttbr0 = (uint64_t)rd(flip_cb4 + SMMU_CB_TTBR0 + 4) << 32 | rd(flip_cb4 + SMMU_CB_TTBR0);
+
+	wr(flip_cb4 + SMMU_CB_SCTLR, 0);
+	wr(flip_smmu + pg + SMMU_CBA2R(4), SMMU_CBA2R_64_BIT);
+	wr(flip_smmu + pg + SMMU_CBAR(4), SMMU_CBAR_STAGE_1);
+	wr(flip_cb4 + SMMU_CB_TCR2, SMMU_TCR2);
+	wr(flip_cb4 + SMMU_CB_TCR, SMMU_TCR_39_BITS);
+	uint64_t root = kvtophys(flip_pt_va) | ((uint64_t)4 << 48);
+	wr(flip_cb4 + SMMU_CB_TTBR0, (uint32_t)root);
+	wr(flip_cb4 + SMMU_CB_TTBR0 + 4, (uint32_t)(root >> 32));
+	wr(flip_cb4 + SMMU_CB_TTBR1, 0);
+	wr(flip_cb4 + SMMU_CB_TTBR1 + 4, 0);
+	wr(flip_cb4 + SMMU_CB_MAIR0, SMMU_MAIR0);
+	wr(flip_cb4 + SMMU_CB_MAIR1, 0);
+	wr(flip_cb4 + SMMU_CB_FSR, SMMU_FSR_ALL);
+	dpu_smmu_tlb_sync();
+	wr(flip_cb4 + SMMU_CB_SCTLR, SMMU_SCTLR_ON);
+	flip_smmu_active = true;
+	lck_mtx_unlock(&darwin_smmu_lock);
+
+	flip_ready = true;
+	printf("dpu_flip: ready (VIG0+VIG1 -> CTL0 -> INTF_1, CB4 Stage-1 active, bootfb=%#x)\n", flip_boot_phys);
+	return true;
+}
+
+static void
+dpu_vig_scale(vm_offset_t pipe, uint32_t src_xy, uint32_t pipe_w, uint32_t src_h, uint32_t stride,
+    uint32_t step_x, uint32_t step_y, uint32_t op)
+{
+	uint32_t src_sz = (src_h << 16) | pipe_w;
+
+	for (uint32_t i = 0; i < 4; i++) {
+		wr(pipe + DPU_QSEED_PHASE_INIT_Y_H + 4 * i, 0);
+	}
+	wr(pipe + DPU_QSEED_PHASE_STEP_Y_H, step_x);
+	wr(pipe + DPU_QSEED_PHASE_STEP_Y_V, step_y);
+	wr(pipe + DPU_QSEED_PHASE_STEP_UV_H, step_x);
+	wr(pipe + DPU_QSEED_PHASE_STEP_UV_V, step_y);
+	wr(pipe + DPU_QSEED_PRELOAD, 4u | (3u << 8) | (4u << 16) | (3u << 24));
+	wr(pipe + DPU_QSEED_SRC_SIZE_Y_RGB_A, pipe_w | (src_h << 16));
+	wr(pipe + DPU_QSEED_SRC_SIZE_UV, pipe_w | (src_h << 16));
+	wr(pipe + DPU_QSEED_DST_SIZE, 720u | (3200u << 16));
+	for (uint32_t c = 0; c < 3; c++) {
+		wr(pipe + DPU_SSPP_SW_PIX_EXT + 0x10 * c, 0);
+		wr(pipe + DPU_SSPP_SW_PIX_EXT + 0x10 * c + 4, 0);
+		wr(pipe + DPU_SSPP_SW_PIX_EXT + 0x10 * c + 8, src_sz);
+	}
+	wr(pipe + DPU_SSPP_SRC_SIZE, src_sz);
+	wr(pipe + DPU_SSPP_SRC_XY, src_xy);
+	wr(pipe + DPU_SSPP_SRC_YSTRIDE0, stride);
+	wr(pipe + DPU_QSEED_OP_MODE, op);
+}
+
+bool
+darwin_display_flip_scaled(uint64_t iova_addr, uint32_t src_w, uint32_t src_h, uint32_t stride)
+{
+	static uint32_t cur_w, cur_h, cur_stride;
+	static bool cur_scaled, logged_scaled;
+
+	if (!flip_ready || iova_addr == 0 || (iova_addr >> 32) != 0 || (iova_addr & 63) != 0) {
+		return false;
+	}
+	if (dispcc.base == 0 || (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CBCR_OFF)) {
+		flip_ready = false;
+		return false;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	bool want_scaled = (src_w != 1440 || src_h != 3200 || stride != 5760);
+	if (src_w != cur_w || src_h != cur_h || stride != cur_stride || want_scaled != cur_scaled) {
+		if (!want_scaled) {
+			for (unsigned i = 0; i < 13; i++) {
+				wr(flip_vig0 + flip_vig_save_offs[i], flip_vig_saved[0][i]);
+				wr(flip_vig1 + flip_vig_save_offs[i], flip_vig_saved[1][i]);
+			}
+		} else {
+			uint32_t half_w = src_w / 2;
+			uint32_t step_x = (uint32_t)(((uint64_t)half_w << 21) / 720);
+			uint32_t step_y = (uint32_t)(((uint64_t)src_h << 21) / 3200);
+			/* enable, Y/RGB bilinear (3 << 16), blend (1 << 31), non-DX (1 << 14), alpha (1 << 10) bilinear (1 << 29) */
+			uint32_t op = 1u | (3u << 16) | (1u << 31) | (1u << 14) | (1u << 10) | (1u << 29);
+
+			dpu_vig_scale(flip_vig0, 0, half_w, src_h, stride, step_x, step_y, op);
+			dpu_vig_scale(flip_vig1, half_w, half_w, src_h, stride, step_x, step_y, op);
+			if (!logged_scaled) {
+				printf("dpu_flip: QSEED3 scaled %ux%u (stride %u, half %u) -> 1440x3200, steps %#x %#x, op %#x\n",
+				    src_w, src_h, stride, half_w, step_x, step_y, op);
+				logged_scaled = true;
+			}
+		}
+		cur_w = src_w;
+		cur_h = src_h;
+		cur_stride = stride;
+		cur_scaled = want_scaled;
+	}
+	wr(flip_vig0 + DPU_SSPP_SRC0_ADDR, (uint32_t)iova_addr);
+	wr(flip_vig1 + DPU_SSPP_SRC0_ADDR, (uint32_t)iova_addr);
+	wr(flip_ctl0 + 0x18, 0x3); /* CTL_FLUSH: VIG0 | VIG1 */
+	return true;
+}
+
+bool
+darwin_display_flip(uint64_t iova_addr)
+{
+	return darwin_display_flip_scaled(iova_addr, 1440, 3200, 5760);
 }
 
 /*

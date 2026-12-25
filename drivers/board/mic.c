@@ -80,7 +80,7 @@ static LCK_GRP_DECLARE(mic_lock_group, "darwin-mic");
 static LCK_MTX_DECLARE(mic_lock, &mic_lock_group);      /* what is asked for, and given back */
 
 static uint32_t level;
-static bool running;
+static volatile bool running;
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -969,6 +969,10 @@ codec_init(void)
  */
 static uint8_t bank_now;
 static uint32_t adc_on = 1;             /* boot-arg mic_adc=0 (a test): ADC1 and its mic bias left off, the port alone */
+static uint32_t adc_gain = 6;           /* boot-arg mic_adc_gain=N: WCD_ANA_TX_CH1 [4:0] (0..20, Mi 11 stock 12) */
+static uint32_t mic_gate;               /* boot-arg mic_gate=N: smooth noise-floor gate RMS threshold for Darwin */
+static uint32_t hpf_settled;            /* boot-arg mic_hpf=N: settled HPF [6:5] (0 as found, 1 75 Hz, 2 150 Hz) */
+static uint32_t unmute_ms = 200;        /* boot-arg mic_unmute_ms=MS: delay before unmuting the TX decimator PGA */
 static uint32_t main_timing;            /* boot-arg mic_main=1 (a test): the bus and ports of Android's one-microphone tables */
 static uint32_t tap;                    /* boot-arg mic_tap=1 (a test): the vibration motor (haptic=5) runs from 2 s to 3 s of listening */
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
@@ -1078,8 +1082,8 @@ adc1_on(void)
 	       codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) && codec_bits(WCD_MICB1_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_MICB3_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB4_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_ANA_MICB1, 0xc0, (test_bits & 1) ? 0x00 : 0x40) &&
-	       /* "ADC1 Volume" 6 (Xiaomi's mixer paths) */
-	       codec_bits(WCD_ANA_TX_CH1, 0x1f, 6) &&
+	       /* "ADC1 Volume" (Xiaomi's mixer paths default 12; driver baseline 6) */
+	       codec_bits(WCD_ANA_TX_CH1, 0x1f, (uint8_t)(adc_gain & 0x1f)) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
 	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, 0x05) &&
@@ -1209,8 +1213,10 @@ dec1_unmute(void)
 static bool
 dec1_settled(void)
 {
+	uint32_t hpf = hpf_settled != 0 ? (hpf_settled & 3u) : hpf_cut_off;
+
 	return codec_bits(WCD_ANA_TX_CH2, 0x40, (test_bits & 2) ? 0x40 : 0x00) &&
-	       put_bits(&tx_macro, "TX1_TX_PATH_CFG0: high-pass as it was", TX1_PATH_CFG0, 0x60, (uint32_t)hpf_cut_off << 5) &&
+	       put_bits(&tx_macro, "TX1_TX_PATH_CFG0: high-pass as it was", TX1_PATH_CFG0, 0x60, hpf << 5) &&
 	       put_bits(&tx_macro, "TX1_TX_PATH_SEC2: filter gate", TX1_PATH_SEC2, 0x03, 0x02) &&
 	       (spin_us(21), put_bits(&tx_macro, "TX1_TX_PATH_SEC2", TX1_PATH_SEC2, 0x03, 0x01));
 }
@@ -1597,7 +1603,8 @@ listen(bool for_darwin)
 	uint32_t run[3] = { 0, 0, 0 }, frames = 0, seconds = 0, peak = 0, periods = 0, empty = 0;
 	int64_t sum = 0;
 	uint64_t squares = 0;
-	unsigned next = 0;
+	unsigned next = 0, gate_hold = 0;
+	int32_t gate_q15 = 0;
 	bool unmuted = false, settled = false, tapping = false, heard_nothing = false;
 	uint64_t began = mach_absolute_time(), now, elapsed_ms, heard_ms = 0;   /* (heard_ms: the last period with samples) */
 	struct darwin_apr_answer answer = { 0 };
@@ -1625,7 +1632,7 @@ listen(bool for_darwin)
 	for (;;) {
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &now);
 		elapsed_ms = now / NSEC_PER_MSEC;
-		if (!unmuted && elapsed_ms >= 200) {            /* TX_MACRO_AMIC_UNMUTE_DELAY_MS */
+		if (!unmuted && elapsed_ms >= unmute_ms) {      /* TX_MACRO_AMIC_UNMUTE_DELAY_MS */
 			unmuted = dec1_unmute();
 		}
 		if (!settled && elapsed_ms >= 300) {            /* TX_MACRO_AMIC_HPF_DELAY_MS */
@@ -1665,6 +1672,7 @@ listen(bool for_darwin)
 		{
 			int16_t *samples = (int16_t *)(mic_memory + 4096 * next);
 			uint32_t got = read_sizes[next] / 2;
+			uint64_t block_sq = 0;
 			int16_t stereo[2 * 240];
 
 			darwin_cache_invalidate((uintptr_t)samples, (uintptr_t)samples + MIC_PERIOD_BYTES);
@@ -1676,12 +1684,31 @@ listen(bool for_darwin)
 			for (uint32_t i = 0; i < got; i++) {
 				int32_t v = samples[i];
 				uint32_t a = (uint32_t)(v < 0 ? -v : v);
+				uint64_t sq = (uint64_t)((int64_t)v * v);
 
 				sum += v;
-				squares += (uint64_t)((int64_t)v * v);
+				squares += sq;
+				block_sq += sq;
 				peak = a > peak ? a : peak;
 			}
 			frames += got;
+			if (for_darwin && mic_gate > 0 && got > 0) {
+				if (block_sq / got >= (uint64_t)mic_gate * mic_gate) {
+					gate_hold = 20;         /* 400 ms hold at 20 ms/period so pauses never chop */
+				} else if (gate_hold > 0) {
+					gate_hold--;
+				}
+				int32_t target = gate_hold > 0 ? 32768 : 0;
+
+				for (uint32_t i = 0; i < got; i++) {
+					if (gate_q15 < target) {
+						gate_q15 = gate_q15 + 128 > target ? target : gate_q15 + 128;
+					} else if (gate_q15 > target) {
+						gate_q15 = gate_q15 - 8 < target ? target : gate_q15 - 8;
+					}
+					samples[i] = (int16_t)(((int32_t)samples[i] * gate_q15) >> 15);
+				}
+			}
 			if (for_darwin) {
 				ring_put(samples, got);
 			}
@@ -1917,9 +1944,16 @@ darwin_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_secs", &mic_secs, sizeof(mic_secs));
 	PE_parse_boot_argn("mic_input", &smic_input, sizeof(smic_input));
 	PE_parse_boot_argn("mic_adc", &adc_on, sizeof(adc_on));
+	PE_parse_boot_argn("mic_adc_gain", &adc_gain, sizeof(adc_gain));
+	PE_parse_boot_argn("mic_gate", &mic_gate, sizeof(mic_gate));
+	PE_parse_boot_argn("mic_hpf", &hpf_settled, sizeof(hpf_settled));
+	PE_parse_boot_argn("mic_unmute_ms", &unmute_ms, sizeof(unmute_ms));
 	PE_parse_boot_argn("mic_main", &main_timing, sizeof(main_timing));
 	PE_parse_boot_argn("mic_test", &test_bits, sizeof(test_bits));
 	PE_parse_boot_argn("mic_tap", &tap, sizeof(tap));
+	adc_gain = adc_gain > 20 ? 20 : adc_gain;
+	mic_gate = mic_gate > 4096 ? 4096 : mic_gate;
+	unmute_ms = unmute_ms > 2000 ? 2000 : unmute_ms;
 	mic_secs = mic_secs < 1 ? 1 : mic_secs > 600 ? 600 : mic_secs;
 	running = true;
 	if (kernel_thread_start(mic_thread, NULL, &thread) != KERN_SUCCESS) {
@@ -1937,5 +1971,8 @@ darwin_mic_dsp_down(void)
 		lck_mtx_lock(&mic_lock);
 		undo();
 		lck_mtx_unlock(&mic_lock);
+		for (unsigned waited = 0; running && waited < 1000; waited++) {
+			sleep_ms(1);
+		}
 	}
 }

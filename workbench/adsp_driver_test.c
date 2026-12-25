@@ -105,6 +105,7 @@ void darwin_ssc_dsp_down(void) { }
 void darwin_fastrpc_dsp_up(void) { }
 void darwin_fastrpc_dsp_down(void) { }
 void darwin_fastrpc_input(const uint8_t *data __unused, uint32_t length __unused) { }
+void darwin_slpi_dsp_up(void) { }
 void loader_return(void) { }
 
 #pragma GCC diagnostic ignored "-Wformat"

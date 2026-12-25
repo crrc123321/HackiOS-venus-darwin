@@ -2495,12 +2495,26 @@ ramfs_pagein(struct vnop_pagein_args *ap)
 	upl_size_t valid = 0;
 	vm_offset_t addr;
 
-	if (upl == NULL || node->rn_type != VREG || ap->a_f_offset < 0 || (off & PAGE_MASK) != 0 ||
-	    ubc_upl_map(upl, &addr) != KERN_SUCCESS) {
+	if (upl == NULL || node->rn_type != VREG || ap->a_f_offset < 0 || (off & PAGE_MASK) != 0) {
 		if (commit && upl != NULL) {
 			ubc_upl_abort_range(upl, ap->a_pl_offset, size, UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY);
 		}
 		return EINVAL;
+	}
+	{
+		kern_return_t kr = ubc_upl_map(upl, &addr);
+		if (kr != KERN_SUCCESS) {
+			static _Atomic uint32_t upl_fails;
+			uint32_t n = os_atomic_inc(&upl_fails, relaxed);
+			if ((n & (n - 1)) == 0) {
+				printf("ramfs: pagein ubc_upl_map failed (%u total): kr %d, size %u\n",
+				    n, kr, (unsigned)size);
+			}
+			if (commit) {
+				ubc_upl_abort_range(upl, ap->a_pl_offset, size, UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY);
+			}
+			return ENOMEM;
+		}
 	}
 	addr += ap->a_pl_offset;
 

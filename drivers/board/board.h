@@ -67,8 +67,11 @@ enum {
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
 	DARWIN_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
-	DARWIN_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	DARWIN_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* a Synaptics TCM touch screen on SPI, wired as touch { } says (board/synaptics.c) */
+	DARWIN_HAS_TOUCH_ST_FTS    = 1u << 26,  /* an STMicroelectronics FTS (FTM5) controller on SPI, wired as touch { } says */
+	DARWIN_HAS_SPEAKER_CS35L41 = 1u << 24,  /* two Cirrus Logic CS35L41 amplifiers on I2C (board/speaker.c, board/sound.c) */
+	DARWIN_HAS_HAPTIC_AW8697   = 1u << 25,  /* an Awinic AW8697 vibration motor driver (board/haptic.c) */
+	DARWIN_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -129,6 +132,7 @@ struct darwin_board {
 		uint32_t dsi;                   /* the DSI controller's registers */
 		uint32_t raw_min, raw_max;      /* the panel's numbers for the lowest and highest brightness */
 		uint32_t raw_restore;           /* what the panel is left at for the loader */
+		uint32_t als_scale;             /* ambient-lux multiplier before auto-brightness curve (0: 1) */
 	} backlight;
 
 	/* the Adreno's blocks (soc: adreno { }); what differs from one phone to the next is gpu { } below */
@@ -150,6 +154,7 @@ struct darwin_board {
 		uint32_t highest_bank_bit;
 		uint32_t gcc_debug_gpucc;       /* the GPU clock controller's place in GCC's debug multiplexer */
 		uint8_t zap_must_authenticate;  /* stop when TrustZone does not confirm the zap shader */
+		uint64_t zap_memory;            /* reserved physical memory for zap shader (0: default 0x8b71a000) */
 		uint8_t speed_count, default_speed;     /* how many of speeds_khz; the one to run at, counted from 1 */
 		uint32_t speeds_khz[5], speed_levels[5];        /* the core clock's steps and their supply levels */
 	} gpu;
@@ -299,6 +304,7 @@ struct darwin_board {
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
 		uint16_t enable_ppid;
+		uint16_t enable_gpio;
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];
@@ -345,6 +351,9 @@ struct darwin_board {
 		uint32_t memory;                /* where its reserved memory is */
 		uint32_t memory_size;           /* how much of it the image may take */
 		uint32_t charge_counter_divisor;        /* the battery manager's charge counter, in this many parts of a uAh */
+		uint32_t slpi_memory;           /* the sensor DSP's reserved memory, where sensors live on SLPI; 0: on ADSP */
+		uint32_t slpi_memory_size;      /* ... and how much of it the image may take */
+		uint32_t fastrpc_stream;        /* SMMU stream ID for sensorspd FastRPC; 0: the default (0x1803) */
 	} adsp;
 
 	/* the microphones' codec (board: mic { }) */
@@ -379,10 +388,13 @@ struct darwin_board {
 			uint8_t reset;                  /* the sensor's reset pin */
 			uint8_t mclk, mclk_pin;         /* which of camcc's MCLKs it runs on, and that clock's pin */
 			uint8_t csiphy;                 /* the CSI receiver its lanes go to */
-			uint8_t focus_motor;            /* 1: a DW9800 moves its lens */
+			uint8_t focus_motor;            /* 1: a DW9800, 2: an AK7377 moves its lens */
+			uint8_t ois;                    /* 0: none, 1: a BU63169 stabilises and centres its lens */
 			uint8_t upside_down;            /* 1: its pictures are turned half round from the way Darwin has that camera's */
-			char focus_supply[8];           /* the motor's supply, by its RPMh name, when it has to be switched on; "": none */
+			char focus_supply[8];           /* the motor's supply: "ldo1".."ldo7" on the sensors' PMIC, or RPMh name; "": none */
 			uint16_t focus_mv;              /* ... and its voltage */
+			char ois_supply[8];             /* the OIS actuator's supply: "ldo1".."ldo7" or RPMh name; "": none */
+			uint16_t ois_mv;                /* ... and its voltage */
 			struct darwin_camera_supply {
 				uint8_t kind;           /* DARWIN_SUPPLY_NONE, _LDO (one of the PMIC's), _GPIO (a pin switches it) */
 				uint8_t ldo;            /* _LDO: which */
@@ -416,6 +428,7 @@ struct darwin_board {
 	struct {
 		uint32_t tsens[DARWIN_TSENS_MAX];       /* the TSENS controllers' readings, 0: none */
 		uint32_t floor_mhz[DARWIN_CPU_GROUPS];  /* the slowest each group of cores is held back to */
+		uint32_t trip, clear, critical;         /* tenths of a degree C (0: driver default 700/620/950) */
 	} thermal;
 };
 

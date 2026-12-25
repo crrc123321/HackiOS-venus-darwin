@@ -46,6 +46,7 @@
 #include <sys/board/motion.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
+#include "board.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -152,11 +153,31 @@ put(struct block *b, uint32_t offset, uint32_t value)
 #define SMMU_FSR_ALL            0xc00001fe
 #define PTE                     (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)       /* as board/sound.c's */
 
-#define FRPC_STREAM             0x1803
-#define FRPC_STREAM_BITS        (3ull << 32)    /* the stream's low bits (0x1803 & 0xf), where the DSP takes them from */
+#define FRPC_DEFAULT_STREAM     0x1803
 #define FRPC_ADDRESSES          0x40000000ull   /* where our memory is in the stream's space */
 #define POOL_PAGES              1024            /* 4 MB: the calls' arguments, and what the DSP asks for */
 #define CALL_BYTES              (512 * 1024)    /* the first of it: one call's arguments at a time */
+
+static const struct darwin_fastrpc_ops adsp_fastrpc_ops = {
+	.open = darwin_adsp_fastrpc_open,
+	.send = darwin_adsp_fastrpc_send,
+};
+static const struct darwin_fastrpc_ops *frpc_transport = &adsp_fastrpc_ops;
+
+static uint32_t
+frpc_stream(void)
+{
+	const struct darwin_board *board = darwin_board();
+
+	return board != NULL && board->adsp.fastrpc_stream != 0 ? board->adsp.fastrpc_stream : FRPC_DEFAULT_STREAM;
+}
+
+static uint64_t
+frpc_stream_bits(void)
+{
+	/* the stream's low bits (stream & 0xf), where the DSP takes them from (qcom,smmu-sid-mask 0xf) */
+	return (uint64_t)(frpc_stream() & 0xf) << 32;
+}
 
 static struct {
 	bool found, on;
@@ -169,9 +190,18 @@ static uint32_t pool_used = CALL_BYTES; /* what apps_mem has given the DSP, behi
 static bool
 space_find(void)
 {
+	uint32_t target_stream = frpc_stream();
 	bool used[256] = { false };
-	uint32_t scr0 = get(&apps_smmu, SMMU_SCR0), idr0 = get(&apps_smmu, SMMU_IDR0), idr1 = get(&apps_smmu, SMMU_IDR1);
-	uint32_t matches = idr0 & 0xff, contexts = idr1 & 0xff;
+	uint32_t scr0, idr0, idr1, matches, contexts;
+
+	if (darwin_board() != NULL && darwin_board()->smmu.apps != 0) {
+		apps_smmu.phys = darwin_board()->smmu.apps;
+	}
+	scr0 = get(&apps_smmu, SMMU_SCR0);
+	idr0 = get(&apps_smmu, SMMU_IDR0);
+	idr1 = get(&apps_smmu, SMMU_IDR1);
+	matches = idr0 & 0xff;
+	contexts = idr1 & 0xff;
 
 	if (scr0 & 1u << 3) {
 		tell("fastrpc: this SMMU numbers its streams with 16 bits, which nothing here is written for\n");
@@ -190,9 +220,9 @@ space_find(void)
 
 		if (smr >> 31) {
 			used[s2cr & 0xff] = true;
-			if (((stream ^ FRPC_STREAM) & ~mask) == 0) {
+			if (((stream ^ target_stream) & ~mask) == 0) {
 				tell("fastrpc: match register %u covers stream %#x already (stream %#x mask %#x, s2cr %#x): it is "
-				    "somebody's, and is left alone\n", n, FRPC_STREAM, stream, mask, s2cr);
+				    "somebody's, and is left alone\n", n, target_stream, stream, mask, s2cr);
 				return false;
 			}
 		} else if (space.match == ~0u) {
@@ -223,6 +253,7 @@ space_on(void)
 {
 	uint64_t *root, *second, table_root;
 	uint32_t thirds = POOL_PAGES / 512, smr = SMMU_SMR(space.match), s2cr = SMMU_S2CR(space.match);
+	uint32_t target_stream = frpc_stream();
 
 	if (kmem_alloc(kernel_map, &space.tables, (2 + thirds) * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
@@ -269,15 +300,15 @@ space_on(void)
 	put(&apps_smmu_context, SMMU_CB_SCTLR, SMMU_SCTLR_ON);
 	space.on = true;
 	put(&apps_smmu, s2cr, space.context);
-	put(&apps_smmu, smr, 1u << 31 | FRPC_STREAM);
-	if (get(&apps_smmu, smr) != (1u << 31 | FRPC_STREAM) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
+	put(&apps_smmu, smr, 1u << 31 | target_stream);
+	if (get(&apps_smmu, smr) != (1u << 31 | target_stream) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
 	    !(get(&apps_smmu_context, SMMU_CB_SCTLR) & 1)) {
-		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", FRPC_STREAM,
+		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", target_stream,
 		    space.context);
 		return false;
 	}
 	tell("fastrpc: stream %#x goes through context %u of the SMMU (match register %u): %u KB of ours at %#llx for the DSP\n",
-	    FRPC_STREAM, space.context, space.match, POOL_PAGES * 4, FRPC_ADDRESSES);
+	    target_stream, space.context, space.match, POOL_PAGES * 4, FRPC_ADDRESSES);
 	return true;
 }
 
@@ -316,7 +347,7 @@ space_off(void)
 static uint64_t
 dsp_address(vm_offset_t at)
 {
-	return FRPC_STREAM_BITS | (FRPC_ADDRESSES + (at - pool));
+	return frpc_stream_bits() | (FRPC_ADDRESSES + (at - pool));
 }
 
 static void
@@ -448,12 +479,12 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 		.scalars = scalars, .address = dsp_address(pool), .size = (at + 4095) & ~(size_t)4095,
 	};
 	frpc.calls++;
-	error = darwin_adsp_fastrpc_send(&message, sizeof(message));
+	error = frpc_transport->send(&message, sizeof(message));
 	if (error != 0) {
 		return error;
 	}
 	while (!frpc.answered) {
-		if (!frpc.wanted || !darwin_adsp_fastrpc_open()) {
+		if (!frpc.wanted || !frpc_transport->open()) {
 			return ECANCELED;
 		}
 		sleep_ms(1);
@@ -477,7 +508,7 @@ static char *manifest;                  /* /fw/sensors/manifest: a path a line, 
 static uint64_t manifest_size;
 
 static struct {
-	bool used, dir;
+	bool used, dir, writable;
 	const uint8_t *data;            /* a file's bytes, whole */
 	uint64_t size, at;              /* its size and our place in it; a directory's: the place in the manifest */
 	char path[160];                 /* a directory's, with its slash */
@@ -487,19 +518,62 @@ static struct {
 static bool
 our_path(const char *theirs, char *ours, size_t room)
 {
-	const char *p = theirs;
+	const char *p = theirs, *parts[32];
+	size_t lens[32], pos = 0;
+	int n = 0;
+	char raw[200];
 
 	while (*p == '/') {
 		p++;
 	}
 	if (strncmp(p, "persist/", 8) == 0) {
-		snprintf(ours, room, "mnt/vendor/%s", p);
+		snprintf(raw, sizeof(raw), "mnt/vendor/%s", p);
 	} else if (strncmp(p, "system/vendor/", 14) == 0) {
-		snprintf(ours, room, "%s", p + 7);
+		snprintf(raw, sizeof(raw), "%s", p + 7);
 	} else {
-		snprintf(ours, room, "%s", p);
+		snprintf(raw, sizeof(raw), "%s", p);
 	}
-	return strnstr(ours, "..", room) == NULL;
+	for (char *s = raw; *s != 0;) {
+		char *slash;
+		size_t len;
+
+		while (*s == '/') {
+			s++;
+		}
+		if (*s == 0) {
+			break;
+		}
+		slash = strchr(s, '/');
+		len = slash != NULL ? (size_t)(slash - s) : strlen(s);
+		if (len == 1 && s[0] == '.') {
+			/* skip "." */
+		} else if (len == 2 && s[0] == '.' && s[1] == '.') {
+			if (n == 0) {
+				return false;
+			}
+			n--;
+		} else {
+			if (n >= (int)(sizeof(parts) / sizeof(parts[0]))) {
+				return false;
+			}
+			parts[n] = s;
+			lens[n] = len;
+			n++;
+		}
+		s += len;
+	}
+	for (int i = 0; i < n; i++) {
+		if (pos + (i > 0 ? 1 : 0) + lens[i] + 1 > room) {
+			return false;
+		}
+		if (i > 0) {
+			ours[pos++] = '/';
+		}
+		memcpy(ours + pos, parts[i], lens[i]);
+		pos += lens[i];
+	}
+	ours[pos] = 0;
+	return true;
 }
 
 static int
@@ -520,6 +594,24 @@ file_bytes(const char *path, uint64_t *size)
 
 	snprintf(name, sizeof(name), "sensors/%s", path);
 	return darwin_adsp_fw_file(name, size);
+}
+
+/* Whether an exact file path appears in the manifest (even as a zero-byte sentinel file). */
+static bool
+is_manifest_file(const char *path)
+{
+	size_t n = strlen(path);
+
+	for (const char *line = manifest; line != NULL && line < manifest + manifest_size;) {
+		const char *end = memchr(line, '\n', (size_t)(manifest + manifest_size - line));
+		size_t len = end != NULL ? (size_t)(end - line) : (size_t)(manifest + manifest_size - line);
+
+		if (len == n && memcmp(line, path, n) == 0) {
+			return true;
+		}
+		line = end != NULL ? end + 1 : NULL;
+	}
+	return false;
 }
 
 /* Whether a directory of that name (with its slash) has anything in the manifest. */
@@ -634,13 +726,31 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		if (fd >= FILES || !files[fd].used || files[fd].dir || out_length[0] < 8 || out_length[1] < size) {
 			return AEE_EBADPARM;
 		}
-		n = files[fd].at >= files[fd].size ? 0 : (uint32_t)MIN((uint64_t)size, files[fd].size - files[fd].at);
-		memcpy(out[1], files[fd].data + files[fd].at, n);
+		n = files[fd].data == NULL || files[fd].at >= files[fd].size ? 0 :
+		    (uint32_t)MIN((uint64_t)size, files[fd].size - files[fd].at);
+		if (n > 0) {
+			memcpy(out[1], files[fd].data + files[fd].at, n);
+		}
 		files[fd].at += n;
 		memcpy(out[0], &n, 4);
 		n = n < size;
 		memcpy(out[0] + 4, &n, 4);
 		reads++;
+		return 0;
+	}
+	case 5: {       /* fwrite: {fd}, the bytes -> {written, eof} */
+		uint32_t written = in->n > 1 ? in->b[1].length : 0, eof = 0;
+
+		fd = word(in, 0);
+		if (fd >= FILES || !files[fd].used || files[fd].dir || !files[fd].writable || out_length[0] < 8) {
+			return AEE_EBADPARM;
+		}
+		files[fd].at += written;
+		if (files[fd].at > files[fd].size) {
+			files[fd].size = files[fd].at;
+		}
+		memcpy(out[0], &written, 4);
+		memcpy(out[0] + 4, &eof, 4);
 		return 0;
 	}
 	case 9: {       /* fseek: {fd, offset, whence} */
@@ -668,9 +778,20 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		}
 		opens++;
 		if (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL) {
-			refusals++;
-			tell("fastrpc: the DSP opens \"%s\" to write (\"%s\"): refused, files are read only here\n", theirs, mode);
-			return AEE_EUNSUPPORTED;
+			if ((slot = file_slot()) < 0) {
+				return AEE_EFAILED;
+			}
+			files[slot].used = true;
+			files[slot].writable = true;
+			files[slot].data = NULL;
+			files[slot].size = 0;
+			files[slot].at = 0;
+			fd = (uint32_t)slot;
+			memcpy(out[0], &fd, 4);
+			if (refusals++ == 0) {
+				tell("fastrpc: serving DSP write \"%s\" (\"%s\") in scratch memory\n", theirs, mode);
+			}
+			return 0;
 		}
 		if (theirs[0] != '/') {
 			/* (a name on a search path: the DSP's libraries, ADSP_LIBRARY_PATH, or the audio's, ADSP_AVS_CFG_PATH) */
@@ -685,10 +806,14 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		}
 		files[slot].data = file_bytes(ours, &files[slot].size);
 		if (files[slot].data == NULL) {
-			if (missing++ < 24) {
-				tell("fastrpc: the DSP opens \"%s\": not here\n", theirs);
+			if (is_manifest_file(ours)) {
+				files[slot].size = 0;
+			} else {
+				if (missing++ < 24) {
+					tell("fastrpc: the DSP opens \"%s\": not here\n", theirs);
+				}
+				return AEE_EFAILED;
 			}
-			return AEE_EFAILED;
 		}
 		files[slot].used = true;
 		files[slot].at = 0;
@@ -804,6 +929,9 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		if ((data = file_bytes(ours, &size)) != NULL) {
 			darwin_adsp_fw_free(data, size);
 			mode_bits = 0100444;
+		} else if (is_manifest_file(ours)) {
+			size = 0;
+			mode_bits = 0100444;
 		} else {
 			strlcat(ours, "/", sizeof(ours));
 			if (!is_dir(ours)) {
@@ -818,11 +946,22 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		mode_bits = 1;
 		memcpy(out[0] + 28, &mode_bits, 4);
 		memcpy(out[0] + 40, &size, 8);
+		{
+			uint64_t mtime = 1230768000ull;         /* Android /vendor/etc/sensors/config mtime in sns_reg_config */
+
+			memcpy(out[0] + 64, &mtime, 8);
+			memcpy(out[0] + 80, &mtime, 8);
+		}
 		return 0;
 	}
+	case 15:        /* frename */
+	case 29:        /* fremove (extended) */
+	case 30:        /* frename (extended) */
+	case 33:        /* rename / frename (extended) */
+		return 0;
 	default:
 		if (refusals++ < 16) {
-			tell("fastrpc: the DSP asks apps_std for method %u: not served\n", method);
+			tell("fastrpc: the DSP asks apps_std for method %u (in %u): not served\n", method, in->n);
 		}
 		return AEE_EUNSUPPORTED;
 	}
@@ -955,9 +1094,11 @@ out_sizes(uint32_t handle, uint32_t method, const struct buffers *in, uint32_t c
 	} else if (handle == 0 && method == 1 && count == 2) {  /* close: {error}, the error text */
 		sizes[0] = 4;
 		sizes[1] = word(in, 4);
-	} else if (handle == 1 && method == 4 && count == 2) {  /* fread: {read, eof}, the bytes */
+	} else if (handle == 1 && (method == 4 || method == 5) && count == 1 + (method == 4)) { /* fread / fwrite */
 		sizes[0] = 8;
-		sizes[1] = word(in, 4);
+		if (method == 4) {
+			sizes[1] = word(in, 4);
+		}
 	} else if (handle == 1 && (method == 19) && count == 1) {
 		sizes[0] = 4;
 	} else if (handle == 1 && method == 26 && count == 1) {
@@ -989,10 +1130,10 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 	int error;
 	unsigned waited;
 
-	for (waited = 0; waited < 15000 && frpc.wanted && !darwin_adsp_fastrpc_open(); waited += 10) {
+	for (waited = 0; waited < 15000 && frpc.wanted && !frpc_transport->open(); waited += 10) {
 		sleep_ms(10);
 	}
-	if (!darwin_adsp_fastrpc_open()) {
+	if (!frpc_transport->open()) {
 		tell("fastrpc: the DSP's channel \"fastrpcglink-apps-dsp\" is not open: the sensors' domain is not served\n");
 		goto out;
 	}
@@ -1136,7 +1277,7 @@ out:
 }
 
 void
-darwin_fastrpc_dsp_up(void)
+darwin_fastrpc_up(const struct darwin_fastrpc_ops *transport)
 {
 	uint32_t on = 0;
 	thread_t thread;
@@ -1144,6 +1285,7 @@ darwin_fastrpc_dsp_up(void)
 	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0 || frpc.runs) {
 		return;
 	}
+	frpc_transport = transport != NULL ? transport : &adsp_fastrpc_ops;
 	frpc.wanted = true;
 	frpc.runs = true;
 	if (kernel_thread_start(frpc_thread, NULL, &thread) != KERN_SUCCESS) {
@@ -1151,6 +1293,12 @@ darwin_fastrpc_dsp_up(void)
 		return;
 	}
 	thread_deallocate(thread);
+}
+
+void
+darwin_fastrpc_dsp_up(void)
+{
+	darwin_fastrpc_up(&adsp_fastrpc_ops);
 }
 
 void

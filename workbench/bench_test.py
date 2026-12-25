@@ -80,6 +80,9 @@ if args[0] == 'boot' and mode == 'fastboot':
 if args == ['reboot']:
     to('android')
     said('Rebooting  OKAY [  0.001s]')
+if args == ['reboot', 'bootloader']:
+    to('fastboot')
+    said('Rebooting into bootloader  OKAY [  0.001s]')
 if mode != 'loader':
     said('FAILED (remote: unknown command)')
 if args[0] == 'stage':
@@ -87,6 +90,19 @@ if args[0] == 'stage':
     said(f"Sending '{args[1]}' (1 KB)  OKAY [  0.001s]")
 if args[:2] == ['oem', 'run'] or args == ['oem', 'selftest']:
     (D / 'polls').write_text('0')
+    said('OKAY [  0.001s]')
+if args[:2] == ['oem', 'read']:
+    import struct, zlib
+    off = int(args[3], 16)
+    length = int(args[4], 16)
+    base = 3121152 * 4096
+    payload = (D / 'kernel.log').read_bytes()
+    hdr_prefix = struct.pack('<QIIQQQQI', 0x4D3639474F4C4B48, 1, 4096, 1, 1, 96 * 1024 * 1024 - 4096, len(payload), 2)
+    crc = zlib.crc32(hdr_prefix + b'\x00\x00\x00\x00') & 0xFFFFFFFF
+    hdr = hdr_prefix + struct.pack('<I', crc) + b'\x00' * (4096 - 56)
+    rel = off - base
+    buf = (hdr + payload + b'\x00' * length)[rel:rel + length]
+    (D / 'prepared').write_bytes(buf)
     said('OKAY [  0.001s]')
 if args == ['oem', 'log']:
     shutil.copy(D / 'kernel.log', D / 'prepared')
@@ -157,7 +173,7 @@ class Bench(unittest.TestCase):
     def bench(self, *arguments, **env):
         environment = {'PATH': f'{self.bin}:/usr/bin:/bin', 'HOME': str(self.dir), 'FAKE_PHONE': str(self.phone),
                        'XDG_RUNTIME_DIR': str(self.runtime), 'BENCH_KERNEL': str(self.kernel), 'BENCH_RAMDISK': 'none',
-                       'BENCH_FOLLOW': '', 'XNU_SRC': str(self.dir / 'xnu')}
+                       'XNU_SRC': str(self.dir / 'xnu')}
         environment.update(env)
         return subprocess.run([str(self.top / 'bench'), *arguments], capture_output=True, text=True, env=environment,
                               timeout=120)
@@ -195,7 +211,7 @@ class Bench(unittest.TestCase):
         self.assertNotIn('cpus=8', cmdline)
         self.assertNotIn('ramdisk', entries, 'BENCH_RAMDISK=none')
         self.assertIn('fastboot oem run', calls)
-        self.assertIn('result: returned (code 0)', done.stdout)
+        self.assertIn('flags=CLEAN_RETURN', done.stdout)
         logs = self.top / 'logs'
         self.assertEqual((logs / 'last.log').read_text(), KERNEL_LOG)
         self.assertRegex(done.stdout, r'Flashlight +ok', 'what each part said, looked at')
@@ -239,27 +255,25 @@ class Bench(unittest.TestCase):
     def test_a_second_run_in_one_session(self):
         self.at('loader')
         self.assertEqual(self.bench('run').returncode, 0)
+        calls = self.calls()
+        self.assertIn('fastboot reboot bootloader', calls, 'run resets to clean bootloader before fetchlog')
         done = self.bench('run')
-        self.assertIn('warning: a kernel has already run in this session of the loader', done.stdout)
+        self.assertEqual(done.returncode, 0)
+        self.assertNotIn('warning: a kernel has already run', done.stdout, 'already on a clean kernel-less loader')
 
     def test_a_fresh_loader_before_the_next_run(self):
-        # a kernel has run in this session: the phone restarted, the loader started anew, the resident image sent again --
-        # one too big for the restart's own resending (over 64 MB) as well
+        # run ends by rebooting into a clean kernel-less loader for fetchlog; a subsequent fresh leaves it ready
         self.at('loader')
         image = self.dir / 'system image.apfs'
         with open(image, 'wb') as f:
             f.truncate(65 << 20)
         self.assertEqual(self.bench('ramdisk', str(image)).returncode, 0)
         self.assertEqual(self.bench('run').returncode, 0)
-        (self.phone / 'calls').write_text('')
         done = self.bench('fresh')
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        calls = self.calls()
-        self.assertIn('fastboot reboot', calls)
-        self.assertLess(calls.index('fastboot reboot'), calls.index('adb reboot bootloader'))
-        self.assertIn(f'fastboot stage {image}', calls, 'the resident image sent again')
         self.assertIn('no kernel run in it yet', done.stdout)
         done = self.bench('run')
+        self.assertEqual(done.returncode, 0)
         self.assertNotIn('warning: a kernel has already run', done.stdout)
 
     def test_a_fresh_loader_is_left_as_it_is(self):
@@ -302,7 +316,7 @@ class Bench(unittest.TestCase):
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             done = self.bench('ramdisk', 'none')
             self.assertEqual(done.returncode, 1)
-            self.assertIn('a run is in progress: only state, screenshot, log, stop and reboot now', done.stderr)
+            self.assertIn('a run is in progress: only state, screenshot, stop and reboot now', done.stderr)
             done = self.bench('state')
             self.assertEqual(done.returncode, 0, 'state is taken')
 

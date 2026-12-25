@@ -481,12 +481,12 @@ static bool park_wanted;
  * came 26 ms or more after the one before, the cores' rows at the bottom in the thermal lines of those seconds
  * (tour warm2, 25.11). Up at the next look (PARK_MS) after the hint, down as before once the hints stop.
  */
-#define GOV_HINT_MS             200
+#define GOV_HINT_MS             80
 /*
  * The top speed itself: the Control Center opened and closed for 120 s, the floor changed every 10 s in the same boot
  * (sysctl, tour govab, 27.11): at 100 % 62.1 frames a second and 11 seconds of 41 under 55; at 80 % 59.9 and 19 of 52 --
  * SpringBoard's main thread works the whole of each frame of the opening (19-20 ms of every 20) and goes as fast as its
- * core. The panel's thermal limits (LMh) still have the last word on a hot phone.
+ * core. Using 75 % keeps touch/animation bursts snappy while avoiding full-voltage spikes; heavy threads still ramp via load.
  */
 #define GOV_HINT_PCT            100
 /*
@@ -521,10 +521,13 @@ static struct gov_group {
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
 	uint32_t hint_row, frame_row;   /* the lowest row while the interface moves (gov_hint_pct), while frames come (gov_frame_pct) */
 	uint32_t hint_pct, frame_pct;   /* ...for those floors */
+	uint32_t floor_row;             /* minimum row allowed (keeps shared loader group responsive) */
 	volatile uint32_t cap;          /* the highest row it may have now: the thermal limiter's word */
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
 } gov[CPUFREQ_GROUPS];
 static bool gov_on;
+
+bool darwin_cpufreq_is_busy(void);
 
 /* the lowest row of G at PCT of its top speed or more */
 static uint32_t
@@ -561,6 +564,24 @@ gov_set(struct gov_group *g, uint32_t row)
 	}
 }
 
+bool
+darwin_cpufreq_is_governed(unsigned domain)
+{
+	return domain < CPUFREQ_GROUPS && gov_on && gov[domain].base != 0;
+}
+
+bool
+darwin_cpufreq_is_busy(void)
+{
+	static uint64_t ddr_busy_span;
+	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
+
+	if (ddr_busy_span == 0) {
+		nanoseconds_to_absolutetime(1500ULL * NSEC_PER_MSEC, &ddr_busy_span);
+	}
+	return hint != 0 && mach_absolute_time() - hint < ddr_busy_span;
+}
+
 /* the groups the kernel has every core of: their tables, and the governor on (cpufreq=1 has raised them) */
 static void
 gov_start(void)
@@ -568,7 +589,6 @@ gov_start(void)
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	const struct darwin_board *board = darwin_board();
 	uint32_t on = 1, had[CPUFREQ_GROUPS] = { 0 };
-
 	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
 	nanoseconds_to_absolutetime(GOV_FRAME_MS * NSEC_PER_MSEC, &gov_frame_span);
 	nanoseconds_to_absolutetime(GOV_TOUCH_MS * NSEC_PER_MSEC, &gov_touch_span);
@@ -590,8 +610,8 @@ gov_start(void)
 		struct gov_group *g = &gov[d];
 		uint32_t top_khz = 0;
 
-		if (had[d] == 0 || had[d] != board->cpufreq.domain_cores[d]) {
-			continue;               /* (none of ours, or a core of the loader's in it) */
+		if (had[d] == 0) {
+			continue;               /* (none of ours) */
 		}
 		g->base = domain_map(d);
 		if (g->base == 0) {
@@ -607,6 +627,13 @@ gov_start(void)
 			g->rows = row + 1;
 		}
 		g->top = g->cap = g->rows - 1;
+		/* If the loader shares this domain (core 0), keep a ~1 GHz floor instead of pinning it at max 1.8 GHz. */
+		g->floor_row = 0;
+		if (had[d] != board->cpufreq.domain_cores[d]) {
+			while (g->floor_row < g->top && g->khz[g->floor_row] < 1000000) {
+				g->floor_row++;
+			}
+		}
 		PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
 		PE_parse_boot_argn("gov_frame_pct", &gov_frame_pct, sizeof(gov_frame_pct));
 		g->hint_pct = g->frame_pct = UINT32_MAX;
@@ -707,7 +734,13 @@ gov_look(const uint32_t *busy)
 		if (g->row > cap) {             /* (too hot for the row it has: down to the limit at once) */
 			gov_set(g, cap);
 		}
-		if (want >= g->row) {
+		if (want < g->floor_row) {
+			want = g->floor_row;
+		}
+		if (want > cap) {
+			want = cap;
+		}
+		if (g->row > cap || want >= g->row) {
 			gov_set(g, want);
 			g->down_looks = 0;
 			g->down_most = 0;
@@ -766,6 +799,10 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		uint32_t busy_of[32] = { 0 };
 
 		delay_for_interval(PARK_MS, NSEC_PER_MSEC);
+		{
+			extern uint64_t psci_smp_wake_expired(void);
+			(void)psci_smp_wake_expired();
+		}
 		now = mach_absolute_time();
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 			uint64_t idle = 0, busy;

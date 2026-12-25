@@ -669,7 +669,8 @@ sample_event(unsigned s, uint64_t hub_time, const uint8_t *data, size_t length)
 	if (s == DARWIN_MOTION_LIGHT) {
 		long long millilux = milli(v[0]);
 
-		darwin_als_report(millilux < 0 ? 0 : millilux > 0xffffffffll ? 0xffffffffu : (uint32_t)millilux, "stk3a5x");
+		darwin_als_report(millilux < 0 ? 0 : millilux > 0xffffffffll ? 0xffffffffu : (uint32_t)millilux,
+		    ssc.sensor[s].name[0] ? ssc.sensor[s].name : "ssc");
 	}
 	if (count <= 2 && s == DARWIN_MOTION_PROXIMITY) {
 		tell("ssc: proximity %u: %s (reading %u)\n", count, v[0] ? "near" : "far", v[1]);
@@ -938,7 +939,7 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 		sleep_ms(10);
 	}
 	if (ssc.peer == 0) {
-		tell("ssc: no sensor hub (service %u) on the audio DSP's router after %u ms: no sensors\n", QMI_SSC, waited * 10);
+		tell("ssc: no sensor hub (service %u) on the DSP's router after %u ms: no sensors\n", QMI_SSC, waited * 10);
 		goto out;
 	}
 	/*

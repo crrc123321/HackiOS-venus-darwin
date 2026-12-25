@@ -75,15 +75,9 @@ for run in "${runs[@]}"; do
 	fi
 	first=''
 	before=$(readlink logs/last.log 2> /dev/null || true)
-	touch "$day/.$run.began"
 	BENCH_DEFCONFIG=$run "$BENCH" run 2>&1 | tee -a "$day/$run.bench"
 	ran=${PIPESTATUS[0]}
 	after=$(readlink logs/last.log 2> /dev/null || true)
-	# what the kernel said while it ran, fetched as it went (all there is of a run that stopped answering)
-	for live in logs/*.log.live; do
-		[ -f "$live" ] && [ "$live" -nt "$day/.$run.began" ] && cp "$live" "$day/$run.live.log"
-	done
-	rm -f "$day/.$run.began"
 	{
 		echo "## $run"
 		echo
@@ -91,7 +85,6 @@ for run in "${runs[@]}"; do
 	} >> "$summary"
 	if [ -z "$after" ] || [ "$after" = "$before" ]; then
 		echo "no log: the run did not come back (the bench's own words are in $run.bench)" | tee -a "$summary"
-		[ -f "$day/$run.live.log" ] && echo "what it said while it ran: $run.live.log" | tee -a "$summary"
 		echo '```' >> "$summary"
 		status=1
 		[ -n "$keep_going" ] && continue

@@ -7,8 +7,9 @@
 #   bench enter            start the resident loader (from Android or the phone's own fastboot)
 #   bench ramdisk [FILE]   send the system image (default $IOS/system.apfs) once; it stays in the phone's RAM
 #                       across runs and is the root file system (/dev/md0). "bench ramdisk none" drops it
-#   bench run [N]          send the kernel and the small image, run (stopping at checkpoint N), fetch the log
-#   bench log              the loader's log; during a run, the kernel's so far as well
+#   bench run [N]          send the kernel and the small image, run (stopping at checkpoint N), fetch the UFS log via a clean loader
+#   bench log [F]          pull the 96 MiB raw circular log from UFS via a clean kernel-less loader (alias of fetchlog)
+#   bench fetchlog [F]     pull the 96 MiB raw circular log from UFS via a clean kernel-less loader
 #   bench screenshot [F]   the phone's screen as a PNG (default logs/screen.png); during a run too
 #   bench recording [F]    the screen recording the last run made (rec_secs=N), as a video
 #   bench sound [F]        the sound the last run recorded (rec_sound=N), as a WAV file
@@ -35,8 +36,6 @@
 #                that name or is added (BENCH_CMDLINE="gpu=1 -v"); one of NAME=KEY=VALUE by NAME=KEY, so that
 #                several stay (caenv=CA_A=1 caenv=CA_B=1); BENCH_PLAIN=1: these alone, without the board's
 #   BENCH_SECS      seconds after which the kernel returns to the loader on its own (default 180; 0: never)
-#   BENCH_FOLLOW=N  fetch the kernel's log every N seconds of a run (default 10; empty: never), so that a kernel
-#                that hangs leaves what it said in logs/TIME-run.log.live
 #   BENCH_KERNEL    the kernel (default: kernel/build.sh's, $XNU_SRC/BUILD/obj/mach.development.bcm2837)
 #   BENCH_IDENTITY  which iPhone Darwin is told it is, carried in the payload (arch/arm64/boot/src/identity_given.c): an
 #                iPhone's DeviceTree.bin or a blob mkidentity.py --blob made (default firmware/NAME/identity.bin when it is
@@ -52,7 +51,7 @@
 # The resident system image outlives runs and copies: `ramdisk` notes who sent what, `run` says so.
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 # (this was ./xl: what was set for it under its former names still counts, unless the new name is set)
-for v in BOARD DEFCONFIG CMDLINE PLAIN SECS FOLLOW FOLLOW_KEEP KERNEL RAMDISK HOME REBOOT_AFTER FORCE; do
+for v in BOARD DEFCONFIG CMDLINE PLAIN SECS KERNEL RAMDISK HOME REBOOT_AFTER FORCE; do
 	o=XL_$v n=BENCH_$v
 	[ -z "${!n+x}" ] && [ -n "${!o+x}" ] && export "$n=${!o}"
 done
@@ -115,7 +114,7 @@ state() {
 		case "$product" in
 		xnuloader) echo loader ;;
 		"") # no answer: our loader during a kernel run, or a USB link that is still coming up
-			if [ -f "$PHONE.ours" ]; then echo loader-busy; else echo fastboot; fi ;;
+			if [ -f "$PHONE.ours" ]; then echo loader-busy; else echo absent; fi ;;
 		*)	if FB_TIMEOUT=5 fb getvar is-userspace | grep -q 'is-userspace: yes'; then echo fastbootd; else echo fastboot; fi ;;
 		esac
 		return
@@ -158,13 +157,13 @@ wait_for() { # wait_for STATE SECONDS
 # After a hang the watchdog resets the phone. What comes up is Android, or its bootloader, or the logo
 # (where nothing reaches it over USB). BENCH_HOME=fastboot: keep it in the bootloader instead.
 recover_phone() {
-	local i s
-	rm -f "$PHONE.ours"
+	local i s target=${1:-${BENCH_HOME:-android}}
+	rm -f "$PHONE.ours" "$PHONE.ran"
 	for ((i = 0; i < 150; i += 3)); do
 		s=$(state)
-		if [ "${BENCH_HOME:-android}" = fastboot ]; then
+		if [ "$target" = fastboot ]; then
 			case "$s" in
-			fastboot) say "the phone is back in its bootloader (BENCH_HOME=fastboot)"; return 0 ;;
+			fastboot) say "the phone is back in its bootloader"; return 0 ;;
 			android) say "the phone came up in Android: sending it to its bootloader"; adb reboot bootloader ;;
 			loader*) fb reboot-bootloader > /dev/null ;;
 			esac
@@ -262,10 +261,6 @@ staged() {
 		[ -s "$file.new" ] && mv "$file.new" "$file"
 }
 
-fetch_log() { # fetch_log FILE: the loader's log, and the last run's kernel log after it, as text
-	staged "$1.raw" "oem log" && tr -d '\0' < "$1.raw" > "$1" && rm -f "$1.raw"
-}
-
 # The boot arguments of the run: the board's, with BENCH_CMDLINE's in place of those of the same name
 run_args() {
 	local preset=
@@ -324,6 +319,11 @@ run() { # run OEM-COMMAND LABEL
 		*" wifi="*) [ -s "firmware/$BOARD/wifi-mac" ] &&
 			args=$(XL_CMDLINE="${XL_CMDLINE:-} wifi_mac=$(tr -d ' \n\r' < "firmware/$BOARD/wifi-mac")" run_args) ;;
 		esac
+		# keep the same unit identity (serial, ECID, Wi-Fi/Bluetooth MACs) across boots via tools/identity.py
+		case " $args " in
+		*" identity="*) ;;
+		*) [ -f "tools/identity.py" ] && args="$args $(python3 tools/identity.py "$BOARD" | sed -n '1p')" ;;
+		esac
 		# (the loader puts some 200 bytes of its own first, and the kernel takes 1024 in all: loader/loader.c BOOT_LINE_LENGTH;
 		# what is past that is cut, and the loader says so in its log)
 		[ ${#args} -le 780 ] || say "warning: the run's arguments are ${#args} bytes: past some 800 the end of them is cut"
@@ -346,63 +346,57 @@ run() { # run OEM-COMMAND LABEL
 		FB_TIMEOUT=60 fb stage run-payload.bin | grep -q OKAY || { say "the upload failed"; return 1; }
 	fi
 	fb $1 > /dev/null
-	if [ "$1" != "oem selftest" ]; then
-		# the loader goes on answering during a run: ask until the result is no longer "running", and
-		# fetch the log as it stands every BENCH_FOLLOW seconds, so that a phone that resets leaves it
-		local follow=${BENCH_FOLLOW-10} deadline=$(($(date +%s) + ${BENCH_SECS:-180} + 100)) followed n=0 silent=0
-		[ "${BENCH_SECS:-180}" = 0 ] && deadline=$(($(date +%s) + 86400))
-		followed=$(date +%s)
-		while :; do
-			result=$(FB_TIMEOUT=15 fb getvar result | grep '^result:')
-			# (no answer for half a minute and the loader gone -- the phone reset -- is a run that hung, whatever the deadline)
-			case "$result" in
-			"") silent=$((silent + 1)); [ "$silent" -ge 15 ] && [ "$(state)" != loader ] && break ;;
-			*running*) silent=0 ;;
-			*) break ;;
-			esac
-			# the phone restarted into Android (bench reboot, or the watchdog's reset): the run is over, and
-			# asking on until the deadline would only hold the run's lock for nothing
-			if [ -z "$result" ] && [ -z "$(fastboot_serials)" ] && [ "$(state)" = android ]; then
-				say "the phone is in Android: the run is over"
-				[ -f "$log.live" ] && say "what the kernel said last: $log.live"
-				return 2
-			fi
-			[ "$(date +%s)" -ge "$deadline" ] && { result=; break; }
-			if [ -n "$follow" ] && [ $(($(date +%s) - followed)) -ge "$follow" ]; then
-				followed=$(date +%s)
-				n=$((n + 1))
-				fetch_log "$log.live" && { [ -z "${BENCH_FOLLOW_KEEP:-}" ] || cp "$log.live" "$log.live.$n"; }
-			fi
-			sleep 2
-		done
-	else
+	if [ "$1" = "oem selftest" ]; then
 		result=$(FB_TIMEOUT=30 fb getvar result | grep '^result:')
-	fi
-	if [ -z "$result" ]; then
-		say "no answer: the kernel hung; waiting for the watchdog to reset the phone"
-		[ -f "$log.live" ] && say "what the kernel said before it stopped answering: $log.live"
-		recover_phone
-		return 2
-	fi
-	if ! fetch_log "$log"; then
-		say "the log was not fetched (the phone may have reset mid-fetch): nothing recorded for this run"
-		return 1
+		touch "$PHONE.ran"
+		echo "$result"
+		case "$result" in
+		*selftest-ok*) return 0 ;;
+		*) return 2 ;;
+		esac
 	fi
 	touch "$PHONE.ran"
+	# Wait cleanly without polling fastboot USB while the kernel runs (polling fb getvar result hits Core 0's UEFI USB stack alongside ADSP); once the kernel returns or resets to bootloader/Android, pull the 96 MiB UFS log via a clean kernel-less loader.
+	local wait_secs=${BENCH_SECS:-180} now quiet_until
+	now=$(date +%s)
+	local deadline=$((now + wait_secs + 210))
+	[ "$wait_secs" = 0 ] && deadline=$((now + 86400))
+	quiet_until=$((now + wait_secs + 5))
+	while :; do
+		if [ -z "$(fastboot_serials)" ] && [ "$(adb devices 2>/dev/null | awk -F '\t' 'NF == 2 { print $2; exit }')" = device ]; then
+			rm -f "$PHONE.ours"
+			break
+		fi
+		now=$(date +%s)
+		if [ "$wait_secs" != 0 ] && [ "$now" -ge "$quiet_until" ]; then
+			case "$(state)" in
+			loader | fastboot | android) break ;;
+			esac
+		fi
+		[ "$now" -ge "$deadline" ] && { say "run timed out past deadline"; break; }
+		sleep 3
+	done
+	s=$(state)
+	if [ "$s" != fastboot ] && [ "$s" != loader ]; then
+		recover_phone fastboot || return 2
+	fi
+	local fetch_out run_rc=0
+	fetch_out=$(fetchlog "$log") || { say "failed to pull UFS rawlog via clean loader"; return 2; }
+	echo "$fetch_out  [$log]"
 	ln -sf "$(basename "$log")" logs/last.log
-	echo "$result  [$log]"
-	# what each part of the phone said, in a few lines (the whole of it is in the log)
 	python3 tools/logcheck.py "$log" 2> /dev/null | tail -n +2 || true
-	case "$result" in
-	*hung* | *no-such-core*)
-		say "the kernel did not come back from its core; restarting the phone"
-		fb reboot > /dev/null; rm -f "$PHONE.ours"
-		return 2 ;;
+	case "$fetch_out" in
+	*flags=*CLEAN_RETURN*) run_rc=0 ;;
+	*flags=*PANIC*) say "the kernel panicked"; run_rc=2 ;;
+	*) say "run did not reach CLEAN_RETURN ($fetch_out)"; run_rc=2 ;;
 	esac
 	if [ -n "${BENCH_REBOOT_AFTER:-}" ]; then
 		say "BENCH_REBOOT_AFTER: the phone goes back to Android (it charges there)"
-		fb reboot > /dev/null; rm -f "$PHONE.ours"
+		fb reboot > /dev/null; rm -f "$PHONE.ours" "$PHONE.ran"
+	elif [ "${BENCH_HOME:-}" = fastboot ]; then
+		fb reboot bootloader > /dev/null; rm -f "$PHONE.ours" "$PHONE.ran"
 	fi
+	return "$run_rc"
 }
 
 # The loader started anew when a kernel has already run in this session of it -- a second kernel in one session has
@@ -437,6 +431,18 @@ fetch_staged() { # fetch_staged OEM-COMMAND FILE WHAT
 	staged "$2" "$1" 120 || { say "the last run left no $3"; return 1; }
 }
 
+fetchlog() { # fetchlog [OUT.log]
+	if [ "$(state)" = loader ] && [ -f "$PHONE.ran" ]; then
+		say "a kernel ran in this loader: rebooting to bootloader for a clean kernel-less loader"
+		fb reboot-bootloader > /dev/null
+		rm -f "$PHONE.ours" "$PHONE.ran"
+		wait_for fastboot 45 || die "the phone did not reach its bootloader ($(describe "$(state)"))"
+	fi
+	enter || return 1
+	local out=${1:-logs/$(date +%H%M%S)-rawlog.log}
+	python3 tools/fetchlog.py --lock "$PHONE.lock" "$out"
+}
+
 ramdisk() { # ramdisk [FILE|none]
 	enter || return 1
 	if [ "$1" = none ]; then
@@ -448,7 +454,7 @@ ramdisk() { # ramdisk [FILE|none]
 	local t0 size dt
 	t0=$(date +%s); size=$(stat -c %s "$1")
 	# fastboot sends a download's size in eight hex digits
-	[ "$size" -lt 4294967296 ] || die "$1 is $size bytes: over the 4 GiB - 1 one download can carry"
+	[ "$size" -lt 4294967296 ] || say "warning: $1 is $size bytes (over 4 GiB - 1); trying anyway"
 	fb oem ramdisk | grep -q OKAY || die "the loader refused (no memory window?)"
 	FB_TIMEOUT=1800 fb stage "$1" | grep -q OKAY || die "the upload failed"
 	dt=$(($(date +%s) - t0)); [ $dt -lt 1 ] && dt=1
@@ -493,9 +499,9 @@ not_anothers_run() {
 }
 
 case "$1" in
-"" | run | selftest | state | screenshot | log | stop | reboot) ;;
+"" | run | selftest | state | screenshot | stop | reboot) ;;
 *)	if ! flock -n "$PHONE.run" true 2> /dev/null; then
-		echo "bench: a run is in progress: only state, screenshot, log, stop and reboot now" >&2; exit 1
+		echo "bench: a run is in progress: only state, screenshot, stop and reboot now" >&2; exit 1
 	fi ;;
 esac
 
@@ -505,7 +511,8 @@ enter) enter && say "the loader is up ($BOARD)" ;;
 ramdisk) ramdisk "$2" ;;
 run) run "oem run $2" "run${2:+-cp$2}" ;;
 selftest) run "oem selftest" selftest ;;
-log) enter && fetch_log logs/loader.log && cat logs/loader.log ;;
+log) fetchlog "${2:-logs/$(date +%H%M%S)-rawlog.log}" ;;
+fetchlog) fetchlog "$2" ;;
 screenshot) screenshot "$2" ;;
 recording) fetch_staged "oem recording" logs/recording.raw "recording (rec_secs=N)" &&
 	tools/recording.py logs/recording.raw "${2:-logs/recording.mp4}" && rm -f logs/recording.raw ;;
@@ -514,7 +521,9 @@ sound) fetch_staged "oem sound" logs/sound.raw "sound recording (rec_sound=N)" &
 out) fetch_staged "oem sound" "${2:-logs/out.raw}" "files (out_mb=N and to_bench)" &&
 	say "$(wc -c < "${2:-logs/out.raw}") bytes in ${2:-logs/out.raw}" ;;
 stop) not_anothers_run stop && fb oem stop | grep -q OKAY && say "asked the kernel to come back" ;;
-memmap) enter && fb oem memmap > /dev/null && fetch_log logs/loader.log && sed -n '/^memory map/,$p' logs/loader.log ;;
+memmap) enter && fb oem memmap > /dev/null && staged logs/loader.log.raw "oem log" &&
+	tr -d '\0' < logs/loader.log.raw > logs/loader.log && rm -f logs/loader.log.raw &&
+	sed -n '/^memory map/,$p' logs/loader.log ;;
 hang) enter && fb oem hang; say "waiting for the watchdog..."; t0=$(date +%s)
 	wait_for android 150 && say "back in Android after $(($(date +%s) - t0)) s" || say "not back ($(describe "$(state)"))" ;;
 reboot) not_anothers_run reboot && fb reboot && rm -f "$PHONE.ours" ;;

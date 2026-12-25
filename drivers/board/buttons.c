@@ -206,7 +206,7 @@ static uint8_t pon_kpdpwr = PON_GEN3_KPDPWR, pon_resin = PON_GEN3_RESIN;   /* (t
 #define GPIO_REG_PULL           0x42            /* [2:0]: 0 to 3 up (30, 1.5, 31.5 uA, 1.5 with a boost), 4 down, 5 none */
 #define GPIO_REG_ENABLE         0x46            /* [7] */
 
-#define POLL_MS                 16
+#define POLL_MS                 32
 #define MINUTE_TICKS            (60 * 1000 / POLL_MS)
 #define LET_GO_LOOKS            (1000 / POLL_MS)        /* a second of looks without a read: its held keys let go */
 

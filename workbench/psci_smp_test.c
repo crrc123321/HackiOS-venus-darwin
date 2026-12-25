@@ -89,6 +89,7 @@ static void test_flush(vm_offset_t address, size_t size);     /* (below: what a 
 #define FlushPoC_DcacheRegion(address, size)    test_flush((address), (size))
 
 /* the interrupt controller: who was sent the "stop" signal */
+uint64_t gic_cpu_resume_count;
 static uint32_t stops_sent[16];
 static unsigned nstops;
 static void (*on_stop_signal)(uint32_t phys_id);
@@ -176,6 +177,7 @@ static uint64_t firmware(uint64_t function, uint64_t arg1, uint64_t arg2, uint64
  * psci_call()'s two instructions are the firmware's door. Here: its register variables become plain ones (__asm__ with
  * an argument is nothing), and "__asm__ volatile (...)" an empty asm statement and a call of firmware() with them.
  */
+#define DARWIN_HOST_TEST 1
 #define __asm__(...)
 #define volatile(...)   ("" ::: "memory"); x0 = firmware(x0, x1, x2, x3)
 #define GENERIC_PSCI_SMP 1
@@ -188,6 +190,7 @@ bool darwin_buttons_power_down(void) { return false; }
 bool darwin_sleep_alive(bool feed) { (void)feed; return true; }
 void gic_v3_irq_sleep_enter(void) {}
 void gic_v3_irq_sleep_exit(void) {}
+void gic_v3_irq_cpu_resume(void) {}
 void arm_init_cpu(cpu_data_t *cpu_data_ptr, uint64_t hib_header_phys) { (void)cpu_data_ptr; (void)hib_header_phys; abort(); }
 #undef volatile
 #undef __asm__

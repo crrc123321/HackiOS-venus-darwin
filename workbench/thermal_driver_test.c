@@ -175,6 +175,11 @@ darwin_scmi_perf_set(unsigned domain, uint32_t level)
 	return 0;
 }
 
+bool darwin_cpufreq_is_governed(unsigned domain);
+bool darwin_cpufreq_is_governed(unsigned domain __unused) { return false; }
+void darwin_adreno_thermal_step(uint32_t step, uint32_t of);
+void darwin_adreno_thermal_step(uint32_t step __unused, uint32_t of __unused) {}
+
 #include "board/board.c"
 #define DARWIN_MMIO_TEST 1
 #include "board/thermal.c"
@@ -270,9 +275,9 @@ heat_and_cool(void)
 	WAIT_FOR(get("step") >= 2, 2000);
 	CHECK(perf[0] <= ROWS - 3 && perf[0] >= 3, "a step a look: row %u", perf[0]);
 	/* (the step is counted, then the groups' rows and the panel's limit follow it: waited for all of them) */
-	WAIT_FOR(get("step") == 5 && perf[0] == 3 && perf[1] == 4 && perf[2] == 4 && cap == 600, 3000);
+	WAIT_FOR(get("step") == 5 && perf[0] == 3 && perf[1] == 4 && perf[2] == 4 && cap == 850, 3000);
 	CHECK(perf[0] == 3 && perf[1] == 4 && perf[2] == 4, "at the floors: %u %u %u", perf[0], perf[1], perf[2]);
-	CHECK(cap == 600, "the panel held back too: %u", cap);
+	CHECK(cap == 850, "the panel held back too: %u", cap);
 	WAIT_FOR(logged("held back 5 of 5 (rows 3 4 4)"), 1000);
 	CHECK(logged("thermal: 72.0 C: held back 1 of 5 (rows 7 7 7)") && logged("held back 5 of 5 (rows 3 4 4)"), "each step is said: %s", log_text);
 	/* the two groups whose floor is a row higher are at it one step before the first: not written again */

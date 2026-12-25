@@ -18,6 +18,7 @@
 #include <sys/board/apfs_check.h>
 #include <sys/board/audio.h>
 #include <sys/board/input.h>
+#include <sys/board/motion.h>
 #include <sys/board/sparse.h>
 #include <sys/board/virtio_blk.h>
 
@@ -58,11 +59,11 @@ touch_controller_init(void)
 		} else {
 			darwin_say("touch: this board's FocalTech FT5x06-family touch screen has no driver in this kernel (CONFIG_TOUCH_FT5X06)\n");
 		}
-	} else if (darwin_board_has(DARWIN_HAS_TOUCH_GOODIX)) {
+	} else if (darwin_board_has(DARWIN_HAS_TOUCH_GOODIX) || darwin_board_has(DARWIN_HAS_TOUCH_ST_FTS)) {
 		if (CONFIG_TOUCH_GOODIX) {
 			darwin_goodix_init();
 		} else {
-			darwin_say("touch: this board's Goodix touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX)\n");
+			darwin_say("touch: this board's SPI touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX)\n");
 		}
 	} else if (PE_parse_boot_argn("touchscreen", &asked, sizeof(asked)) && asked != 0) {
 		/* boot-arg touchscreen=1 asks for the touch screen; read here only to say that this board has none */
@@ -129,6 +130,7 @@ darwin_drivers_init(void)
 	}
 	if (CONFIG_AUDIO_DSP) {
 		darwin_adsp_init();  /* boot-arg adsp=1: the audio DSP; sound, the microphones and the battery's details follow it */
+		darwin_slpi_init();  /* boot-arg slpi=1 / slpi_step=N: the sensor DSP (SLPI) when brought up without adsp=1 */
 	}
 	if (CONFIG_MODEM_SM7325) {
 		darwin_mpss_init();  /* boot-arg modem=1: the modem started and linked (board feature "modem-sm7325") */

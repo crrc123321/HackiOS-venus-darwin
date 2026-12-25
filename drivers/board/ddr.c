@@ -136,11 +136,16 @@ ddr_slots(void)
 #define BCM_VALID               (1u << 29)
 #define BCM_VOTE(x, y)          (BCM_COMMIT | BCM_VALID | ((uint32_t)(x) & 0x3fff) << 14 | ((uint32_t)(y) & 0x3fff))
 #define BCM_ACV_APPS            8
+#define DDR_IDLE_VOTE           2048            /* dynamic idle/warm vote requested by user */
+#define DDR_HOT_VOTE            8192            /* busy cap at >= 50% thermal step */
+#define DDR_WARM_VOTE           12288           /* busy cap while thermally throttled */
 #define DDR_REST                1024            /* the vote left for the loader (ddr_rest=N); see darwin_ddr_quiesce() */
 
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
 static bool ddr_voted;
+static uint32_t ddr_vote_now;
+static uint32_t ddr_vote_max = 0x3fff;
 
 /* (bsd/dev/board/input.c: the RPMh command slots are the touch driver's and the Wi-Fi's too) */
 extern void darwin_rpmh_lock(void);
@@ -206,8 +211,47 @@ ddr_raise(void)
 	 * like one that was answered (else the loader and the next kernel run with the memory at its top)
 	 */
 	ddr_voted = problem == NULL || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0;     /* (the words, not where they are) */
+	if (ddr_voted) {
+		ddr_vote_max = vote;
+		ddr_vote_now = vote;
+	}
 	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0,
 	    problem == NULL ? "" : ddr_voted ? ": FAILED, or perhaps not: given back at the run's end all the same" : ": FAILED");
+}
+
+void darwin_ddr_update(bool busy, uint32_t th_step, uint32_t th_of);
+void
+darwin_ddr_update(bool busy, uint32_t th_step, uint32_t th_of)
+{
+	static uint32_t ddr_log_count;
+	uint32_t want;
+	const char *problem;
+
+	if (!ddr_voted || ddr_rsc == 0) {
+		return;
+	}
+	if (!busy) {
+		want = MIN(DDR_IDLE_VOTE, ddr_vote_max);
+	} else if (th_of > 0 && th_step * 2 >= th_of) {
+		want = MIN(DDR_HOT_VOTE, ddr_vote_max);
+	} else if (th_of > 0 && th_step > 0) {
+		want = MIN(DDR_WARM_VOTE, ddr_vote_max);
+	} else {
+		want = ddr_vote_max;
+	}
+	if (want == ddr_vote_now) {
+		return;
+	}
+	darwin_rpmh_lock();
+	problem = ddr_vote(want);
+	darwin_rpmh_unlock();
+	if (problem == NULL) {
+		ddr_vote_now = want;
+		if (ddr_log_count < 10) {
+			ddr_log_count++;
+			tell("ddr: dynamic vote -> %u (%s, th %u/%u)\n", want, busy ? "busy" : "idle", th_step, th_of);
+		}
+	}
 }
 
 /* On the way back to the loader (osfmk/arm64/loader_return.c: loader_return(), whatever the reason; the other processors are stopped) */

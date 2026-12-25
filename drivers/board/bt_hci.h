@@ -346,6 +346,7 @@ bt_rewrite(uint8_t *p, unsigned n, uint32_t quirks)
 	if (n >= 3 && p[0] == BT_H4_EVENT && p[1] == 0xff && (quirks & BT_Q_VENDOR_EVENTS)) {
 		return 0;
 	}
+	/* QCA6490 emits unsolicited diagnostic ACL packets on handle 0x0edc (header 0x2edc) */
 	if (n >= 5 && p[0] == BT_H4_ACL && p[1] == 0xdc && p[2] == 0x2e && (quirks & BT_Q_DEBUG_LOG)) {
 		return 0;
 	}

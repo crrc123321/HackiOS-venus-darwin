@@ -52,6 +52,8 @@ extern void darwin_wifi_stop(void);
 extern void darwin_wifi_quiesce(void);
 extern void darwin_adsp_stop(void);
 extern void darwin_adsp_quiesce(void);
+extern void darwin_slpi_stop(void);
+extern void darwin_slpi_quiesce(void);
 extern void darwin_mpss_stop(void);
 extern void darwin_mpss_quiesce(void);
 extern void darwin_ddr_quiesce(void);
@@ -67,6 +69,7 @@ extern void darwin_backlight_quiesce(void);
 extern void darwin_display_quiesce(void);   /* iokit/Kernel/MiniIOMobileFramebuffer.cpp: flipping undone */
 extern void darwin_thermal_quiesce(void);
 extern void darwin_scmi_perf_quiesce(void);
+extern void darwin_camera_stop(void);
 extern void darwin_camera_quiesce(void);
 extern void darwin_mic_quiesce(void);
 extern void darwin_bt_uart_quiesce(void);
@@ -77,7 +80,12 @@ extern void darwin_virtio_input_quiesce(void);
 extern void darwin_virtio_sound_quiesce(void);
 extern void darwin_virtio_blk_quiesce(void);
 extern void darwin_var_save_on_return(void);   /* bsd/dev/board/ufs.c: the data volume into the flash */
+extern void darwin_raw_log_stop(void);
+extern void darwin_raw_log_flush_sync(bool is_panic);
+size_t darwin_raw_log_copy(uint64_t *cursor, uint8_t *dst, size_t max_len,
+    uint64_t *total_out, uint64_t *dropped_out);
 void loader_checkpoint(uint64_t n);
+static void hv_wdt_feed(void);
 
 /*
  * Also referenced from the early exception vector in start.s, which writes it back to RAM 64 bytes (a
@@ -97,6 +105,12 @@ static uint32_t loader_log_ring_at;      /* where the next character goes in the
 static bool     loader_log_wrapped;
 static bool     loader_log_linear;       /* the pieces have been put in order: only appending from now on */
 static char     loader_log_scratch[LOADER_LOG_RING];
+
+#define LOADER_RAW_RING_SIZE (2u << 20)
+static char     raw_log_ring[LOADER_RAW_RING_SIZE];
+static uint64_t raw_log_total;
+static uint64_t raw_log_dropped;
+static bool     loader_clean_returning;
 
 /*
  * Characters come from every processor, and from interrupt handlers on top of whatever was
@@ -332,6 +346,8 @@ loader_log_line(const char *line)
 static void
 loader_log_put_locked(char c)
 {
+	raw_log_ring[raw_log_total & (LOADER_RAW_RING_SIZE - 1u)] = c;
+	raw_log_total++;
 	if (!loader_log_linear && !loader_keep_replaying) {
 		loader_keep_char(c);
 	}
@@ -349,6 +365,58 @@ loader_log_put_locked(char c)
 			loader_log_len = LOADER_LOG_HEAD + loader_log_ring_at;
 		}
 	}
+}
+
+size_t
+darwin_raw_log_copy(uint64_t *cursor, uint8_t *dst, size_t max_len,
+    uint64_t *total_out, uint64_t *dropped_out)
+{
+	uint64_t daif, from, total, oldest, avail;
+	size_t n = 0;
+	bool locked;
+
+	if (cursor == NULL || dst == NULL || max_len == 0) {
+		return 0;
+	}
+	daif = __builtin_arm_rsr64("DAIF");
+	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
+	locked = loader_log_lock_take();
+	from = *cursor;
+	total = raw_log_total;
+	oldest = (total > LOADER_RAW_RING_SIZE) ? (total - LOADER_RAW_RING_SIZE) : 0;
+	if (from < oldest) {
+		raw_log_dropped += oldest - from;
+		from = oldest;
+	}
+	if (from > total) {
+		from = total;
+	}
+	avail = total - from;
+	n = (avail > max_len) ? max_len : (size_t)avail;
+	if (n > 0) {
+		size_t idx = (size_t)(from & (LOADER_RAW_RING_SIZE - 1u));
+		size_t first = LOADER_RAW_RING_SIZE - idx;
+
+		if (first >= n) {
+			__builtin_memcpy(dst, &raw_log_ring[idx], n);
+		} else {
+			__builtin_memcpy(dst, &raw_log_ring[idx], first);
+			__builtin_memcpy(dst + first, raw_log_ring, n - first);
+		}
+		from += n;
+	}
+	*cursor = from;
+	if (total_out != NULL) {
+		*total_out = total;
+	}
+	if (dropped_out != NULL) {
+		*dropped_out = raw_log_dropped;
+	}
+	if (locked) {
+		os_atomic_store(&loader_log_lock, 0, release);
+	}
+	__builtin_arm_wsr64("DAIF", daif);
+	return n;
 }
 
 /* Oldest first: the head, a note about what was dropped, then the ring from its oldest character. */
@@ -616,10 +684,10 @@ loader_return(void)
 	}
 	quiescing = true;
 	darwin_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
-	darwin_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	darwin_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
 	darwin_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	darwin_bt_wcn6750_quiesce();   /* the WCN6750 (board/bt_wcn6750.c) held in reset, its UART stopped */
+	darwin_slpi_quiesce();         /* nor the sensor DSP */
 	darwin_adsp_quiesce();         /* nor the audio DSP */
 	darwin_mpss_quiesce();         /* nor the modem */
 	darwin_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
@@ -662,6 +730,10 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
+	hv_wdt_feed();
+	darwin_raw_log_flush_sync(!loader_clean_returning);
+	hv_wdt_feed();
+	darwin_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	loader_jump(0, 0);
 }
 
@@ -731,6 +803,37 @@ hk_stack_snapshot_call(__unused thread_call_param_t p0, __unused thread_call_par
 	hk_stack_snapshot();
 }
 
+static void hv_wdt_feed(void);
+
+/* Stop persistent/active board subsystems cleanly while threads and interrupts are still up. */
+static void
+loader_stop_subsystems(void)
+{
+	static const struct {
+		const char *label;
+		void (*fn)(void);
+	} steps[] = {
+		{ "return: var_save\n", darwin_var_save_on_return },
+		{ "return: camera_stop\n", darwin_camera_stop },
+		{ "return: adreno_stop\n", darwin_adreno_stop },
+		{ "return: wifi_stop\n", darwin_wifi_stop },
+		{ "return: slpi_stop\n", darwin_slpi_stop },
+		{ "return: adsp_stop\n", darwin_adsp_stop },
+		{ "return: mpss_stop\n", darwin_mpss_stop },
+		{ "return: raw_log_stop\n", darwin_raw_log_stop },
+	};
+
+	loader_clean_returning = true;
+
+	for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		hv_wdt_feed();
+		loader_log_puts(steps[i].label);
+		steps[i].fn();
+	}
+	hv_wdt_feed();
+	loader_log_puts("return: subsystems_done\n");
+}
+
 static void
 loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
@@ -748,11 +851,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		hk_stack_snapshot();
 	}
 	if (!as_panic) {
-		darwin_var_save_on_return();   /* the data volume kept, while the system is still whole */
-		darwin_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
-		darwin_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
-		darwin_adsp_stop();            /* and the audio DSP */
-		darwin_mpss_stop();            /* and the modem */
+		loader_stop_subsystems();
 	}
 	/*
 	 * The return is the boot processor's to make (it is the core the loader gave the kernel; the others
@@ -818,11 +917,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		for (const char *c = banner; *c; c++) {
 			loader_log_putc(*c);
 		}
-		darwin_var_save_on_return();
-		darwin_adreno_stop();
-		darwin_wifi_stop();
-		darwin_adsp_stop();
-		darwin_mpss_stop();
+		loader_stop_subsystems();
 		loader_return();
 	}
 	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
@@ -951,6 +1046,7 @@ memory_short(void)
 	memory_volatile_surfaces(" (memory short)");
 }
 
+/* Feed the hypervisor watchdog once right now when hv_wdt_pet=1 is active. */
 static void
 hv_wdt_feed(void)
 {
@@ -981,7 +1077,6 @@ darwin_sleep_alive(bool feed)
 	}
 	return loader_live.stop != 0;
 }
-
 /* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */
 static void
 hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)

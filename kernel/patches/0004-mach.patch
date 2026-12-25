@@ -44,7 +44,19 @@ diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
  #if XNU_TARGET_OS_XR || XNU_TARGET_OS_BRIDGE
  	int notused;
  	if (PE_parse_boot_argn("-restore", &notused, sizeof(notused))) {
-@@ -15715,7 +15725,11 @@ OSKext::foreachKextInBacktrace(
+@@ -10399,7 +10409,11 @@ OSKext::handleKextRequest(
+ 	    predicate->isEqualTo(kKextRequestPredicateMissingAuxKCBundles) ||
+ 	    predicate->isEqualTo(kKextRequestPredicateAuxKCBundleAvailable) ||
+ 	    predicate->isEqualTo(kKextRequestPredicateDaemonReady)) {
+ 		if (!iokitDaemonAvailable()) {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++			result = kOSKextReturnUnsupported;
++			goto finish;
++#endif
+ 			panic("Received unexpected request in environment where " kIOKitDaemonName " is unavailable");
+ 		}
+ 		if (hostPriv == HOST_PRIV_NULL) {
+@@ -15715,7 +15729,11 @@ OSKext::foreachKextInBacktrace(
  		IOLockLock(sKextSummariesLock);
  	}
  
@@ -463,6 +475,21 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
+diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -86,9 +86,9 @@ sched_realtime_timebase_init(void)
+ 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
+ 	min_rt_quantum = (uint32_t)abstime;
+ 
+-	/* maximum rt computation (50 ms) */
++	/* maximum rt computation (100 ms; covers CoreAudio's 24 MHz 50 ms quantum at 19.2 MHz) */
+ 	clock_interval_to_absolutetime_interval(
+-		50, 1000 * NSEC_PER_USEC, &abstime);
++		100, 1000 * NSEC_PER_USEC, &abstime);
+ 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
+ 	max_rt_quantum = (uint32_t)abstime;
+ 
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
@@ -542,6 +569,24 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 -
  	bsd_scale_setup(scale);
  }
+diff --git a/osfmk/kern/task_policy.c b/osfmk/kern/task_policy.c
+--- a/osfmk/kern/task_policy.c
++++ b/osfmk/kern/task_policy.c
+@@ -2966,8 +2966,12 @@ task_set_cpuusage(task_t task, uint8_t percentage, uint64_t interval, uint64_t d
+ 				}
+ #endif
+ 
+-				printf("process %s[%d] denied attempt to escape CPU monitor"
+-				    " (missing required entitlement).\n", procname, pid);
++				static uint32_t cpumon_warn_count = 0;
++				if (cpumon_warn_count < 3) {
++					cpumon_warn_count++;
++					printf("process %s[%d] denied attempt to escape CPU monitor"
++					    " (missing required entitlement).\n", procname, pid);
++				}
+ 			}
+ 
+ 			/* configure the limit values */
 diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
 --- a/osfmk/kern/thread.c
 +++ b/osfmk/kern/thread.c

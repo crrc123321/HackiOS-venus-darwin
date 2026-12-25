@@ -157,7 +157,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		 * the kernel does it too, but whether that counts from another core is not known.
 		 * After that a kernel that neither returns nor hangs visibly meets the watchdog.
 		 */
-		if (wdt_armed && seconds_since(last_pet) >= 5 && seconds_since(started) < budget + 60) {
+		if (wdt_armed && seconds_since(last_pet) >= 5 && seconds_since(started) < budget + 170) {
 			watch_stage(WATCH_WDT, 0);
 			wdt_pet();
 			last_pet = READ_SYSREG(CNTVCT_EL0);

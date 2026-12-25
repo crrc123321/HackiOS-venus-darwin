@@ -148,6 +148,10 @@ static const struct chip {
 	{ "S5KHM2SD", "camera-s5khm2sd.tab", REGS_SMIA, 1, 2, true, 32, 0x800 },
 	{ "OV16A1Q", "camera-ov16a1q.tab", REGS_OV16, 3, 0, false, 0x100, 0xf80 },
 	{ "S5K4H7", "camera-s5k4h7.tab", REGS_SMIA, 1, 2, false, 32, 0x200 },
+	{ "S5KHMX", "camera-s5khmx.tab", REGS_SMIA, 1, 2, true, 32, 0x200 },
+	{ "S5K3T2", "camera-s5k3t2.tab", REGS_SMIA, 2, 2, true, 32, 0x200 },
+	{ "OV13B10", "camera-ov13b10.tab", REGS_OV16, 3, 0, true, 0x80, 0x7c0 },
+	{ "S5K5E9YX04", "camera-s5k5e9yx04.tab", REGS_SMIA, 1, 2, true, 32, 0x200 },
 };
 /* a sensor as the rest of this file works on it: the board's wiring, its chip's ways, its clocks' registers */
 struct sensor_hw {
@@ -161,12 +165,16 @@ struct sensor_hw {
 	unsigned        csiphy;
 	uint32_t        phy_cbcr, timer_cmd, timer_cbcr;
 	uint8_t         regs, bayer, pattern_bayer;
-	bool            exposure, focus_motor;
+	bool            exposure;
+	uint8_t         focus_motor;    /* 1: DW9800, 2: AK7377 */
+	uint8_t         ois;            /* 0: none, 1: BU63169 */
 	const char *    chip;           /* for the frames' header */
 	uint16_t        gain_unity, gain_max;
 };
 static struct sensor_hw sensors[4];
 static unsigned sensor_count;
+static uint8_t darwin_ultra_index = DARWIN_CAMERA_NONE;
+static uint8_t darwin_macro_index = DARWIN_CAMERA_NONE;
 static const struct sensor_hw *hw = &sensors[0];
 
 /* The board's sensors, each with its chip's ways; false (and said why) when one of them cannot be worked with. */
@@ -211,7 +219,13 @@ sensors_from_board(void)
 		to->vana = wired->vana;
 		to->vdig = wired->vdig;
 		to->vio = wired->vio;
-		to->focus_motor = wired->focus_motor != 0;
+		to->focus_motor = wired->focus_motor;
+		to->ois = wired->ois;
+		if (strcmp(wired->name, "ultra") == 0 || strcmp(wired->name, "ultra-wide") == 0) {
+			darwin_ultra_index = (uint8_t)i;
+		} else if (strcmp(wired->name, "macro") == 0) {
+			darwin_macro_index = (uint8_t)i;
+		}
 		sensor_count = i + 1;
 	}
 	if (sensor_count == 0) {
@@ -352,6 +366,7 @@ i2c_transfer(struct bus *b, uint8_t address, const uint8_t *out, unsigned out_co
 #include "spmi.h"
 
 #define PGPIO_ID                (darwin_board()->cameras.pmic_reset)    /* the board's camera { } pmic-reset */
+#define PGPIO_IS_TLMM           (PGPIO_ID < 0x100)                      /* SoC TLMM pin (< 0x100) vs SPMI PMIC GPIO */
 #define PGPIO_TYPE              0x04    /* 0x10: a GPIO */
 #define PGPIO_SUBTYPE           0x05
 #define PGPIO_RT_STS            0x10    /* [0] what the pin is at */
@@ -433,6 +448,12 @@ pgpio_put(uint8_t reg, uint8_t value, bool force)
 static void
 pgpio_find(void)
 {
+	if (PGPIO_IS_TLMM) {
+		pgpio_found = true;
+		pgpio_writable = true;
+		say("camera: TLMM gpio%u is the PM8008i's reset GPIO\n", PGPIO_ID);
+		return;
+	}
 	for (uint32_t n = 0; n < arb.channels; n++) {
 		uint32_t map = darwin_spmi_channel_map(&arb, n), owner;
 
@@ -455,6 +476,7 @@ pgpio_find(void)
 
 /* GPIO 3 as Android's "pm8008i_active" has it: enabled, an output of the normal function, high, VIN0, no pull. */
 static uint8_t pgpio_found_regs[5];             /* DIG_VIN_CTL, DIG_PULL_CTL, MODE_CTL, OUT_SOURCE_CTL, EN_CTL as found */
+static uint32_t found_pmic_reset_cfg, found_pmic_reset_io;
 static bool pgpio_changed;
 
 static bool
@@ -489,18 +511,27 @@ pgpio_read_all(uint8_t *regs)
 #define LDO_MODE_CTL1           0x45    /* [2:0] 7 normal, 4 low power */
 #define LDO_ENABLE              0x46    /* [7] */
 
-/* LDO n is one of the sensor's supplies, at that set point. */
+static bool
+supply_ldo_matches(const char *supply, uint16_t supply_mv, unsigned n, unsigned mv)
+{
+	return strncmp(supply, "ldo", 3) == 0 && supply[3] == (char)('0' + n) &&
+	    supply[4] == '\0' && (mv == 0 || supply_mv == mv);
+}
+
+/* LDO n is one of the sensor's supplies (or its focus/OIS motor's), at that set point. */
 static bool
 sensor_ldo(unsigned n, unsigned mv)
 {
 	const struct darwin_camera_supply *all[3] = { &hw->vana, &hw->vdig, &hw->vio };
+	const struct darwin_camera_sensor *wired = &darwin_board()->cameras.sensors[hw_index];
 
 	for (int i = 0; i < 3; i++) {
 		if (all[i]->kind == DARWIN_SUPPLY_LDO && all[i]->ldo == n && (mv == 0 || all[i]->mv == mv)) {
 			return true;
 		}
 	}
-	return false;
+	return supply_ldo_matches(wired->focus_supply, wired->focus_mv, n, mv) ||
+	    supply_ldo_matches(wired->ois_supply, wired->ois_mv, n, mv);
 }
 
 /*
@@ -1194,6 +1225,8 @@ power_step(const struct ctab_entry *e, bool up)
 			supply_off(s);
 		}
 		break;
+	case 4:                                 /* VAF (autofocus actuator rail, unused) */
+		break;
 	default:
 		say("camera: a power step of kind %u, which this does not know\n", e->address);
 		give_up("a power sequence not understood");
@@ -1251,16 +1284,23 @@ power_down(void)
 		chip_enable_switched = false;
 	}
 	if (leaving && pgpio_changed) {
-		uint8_t now[5] = { 0 };
-		bool all = pgpio_read_all(now);
+		if (PGPIO_IS_TLMM) {
+			wr(GPIO_IO(PGPIO_ID), found_pmic_reset_io & 2);
+			wr(GPIO_CFG(PGPIO_ID), found_pmic_reset_cfg);
+			say("camera: the PM8008i's reset GPIO back as it was found\n");
+			pgpio_changed = false;
+		} else {
+			uint8_t now[5] = { 0 };
+			bool all = pgpio_read_all(now);
 
-		for (int i = 4; all && i >= 0; i--) {
-			if (now[i] != pgpio_found_regs[i]) {
-				all &= pgpio_put(pgpio_which[i], pgpio_found_regs[i], true);
+			for (int i = 4; all && i >= 0; i--) {
+				if (now[i] != pgpio_found_regs[i]) {
+					all &= pgpio_put(pgpio_which[i], pgpio_found_regs[i], true);
+				}
 			}
+			say("camera: the PM8008i's reset GPIO %s\n", all ? "back as it was found" : "COULD NOT BE PUT BACK");
+			pgpio_changed = false;
 		}
-		say("camera: the PM8008i's reset GPIO %s\n", all ? "back as it was found" : "COULD NOT BE PUT BACK");
-		pgpio_changed = false;
 	}
 	if (reset_driven && pins_found) {
 		wr(GPIO_IO(hw->reset), found_reset_io & 2);
@@ -1281,27 +1321,48 @@ pm8008_up(void)
 {
 	uint8_t regs[5], revid[4] = { 0 }, enable = 0;
 
-	if (!pgpio_read_all(regs)) {
-		give_up("the PM8008i's reset GPIO cannot be read");
-		return false;
-	}
-	if (!pgpio_changed) {           /* (as Android left it, which is what the run's end puts back) */
-		memcpy(pgpio_found_regs, regs, sizeof(regs));
-	}
-	if (!pgpio_active(regs)) {
-		uint8_t want[5] = { (uint8_t)(regs[0] & ~7), (uint8_t)((regs[1] & ~7) | 5), (uint8_t)((regs[2] & ~3) | 1), 0x80,
-			            (uint8_t)(regs[4] | 0x80) };
+	if (PGPIO_IS_TLMM) {
+		uint32_t cfg = rd(GPIO_CFG(PGPIO_ID)), io = rd(GPIO_IO(PGPIO_ID));
 
-		say("camera: the PM8008i is held in reset (GPIO 3 vin, pull, mode, source, enable: %02x %02x %02x %02x %02x): let out as "
-		    "Android lets it out\n", regs[0], regs[1], regs[2], regs[3], regs[4]);
-		pgpio_changed = true;
-		for (int i = 0; i < 5; i++) {
-			/* (only what differs, in the order Android's pinctrl driver writes them: the enable last) */
-			if (want[i] != regs[i] && !pgpio_put(pgpio_which[i], want[i], false)) {
+		if (!pgpio_changed) {
+			found_pmic_reset_cfg = cfg;
+			found_pmic_reset_io = io;
+		}
+		if (!(cfg & CFG_OUTPUT) || !(io & 2)) {
+			say("camera: the PM8008i is held in reset (TLMM gpio%u cfg %#x io %#x): let out as Android lets it out\n",
+			    PGPIO_ID, cfg, io);
+			pgpio_changed = true;
+			wr(GPIO_IO(PGPIO_ID), 2);
+			wr(GPIO_CFG(PGPIO_ID), CFG_OUTPUT | CFG_DRIVE_MA(2));
+			if ((rd(GPIO_CFG(PGPIO_ID)) & 0x3ff) != (CFG_OUTPUT | CFG_DRIVE_MA(2)) || !(rd(GPIO_IO(PGPIO_ID)) & 2)) {
+				give_up("the PM8008i's reset GPIO does not read back");
 				return false;
 			}
+			wait_ms(5);
 		}
-		wait_ms(5);
+	} else {
+		if (!pgpio_read_all(regs)) {
+			give_up("the PM8008i's reset GPIO cannot be read");
+			return false;
+		}
+		if (!pgpio_changed) {           /* (as Android left it, which is what the run's end puts back) */
+			memcpy(pgpio_found_regs, regs, sizeof(regs));
+		}
+		if (!pgpio_active(regs)) {
+			uint8_t want[5] = { (uint8_t)(regs[0] & ~7), (uint8_t)((regs[1] & ~7) | 5), (uint8_t)((regs[2] & ~3) | 1), 0x80,
+				            (uint8_t)(regs[4] | 0x80) };
+
+			say("camera: the PM8008i is held in reset (GPIO 3 vin, pull, mode, source, enable: %02x %02x %02x %02x %02x): let out as "
+			    "Android lets it out\n", regs[0], regs[1], regs[2], regs[3], regs[4]);
+			pgpio_changed = true;
+			for (int i = 0; i < 5; i++) {
+				/* (only what differs, in the order Android's pinctrl driver writes them: the enable last) */
+				if (want[i] != regs[i] && !pgpio_put(pgpio_which[i], want[i], false)) {
+					return false;
+				}
+			}
+			wait_ms(5);
+		}
 	}
 	if (!pm8008_get(PM8008_CHIP, REVID_BASE, revid, 4)) {
 		give_up("the PM8008i does not answer");
@@ -1869,6 +1930,16 @@ static struct branch branches[] = {            /* (the same) */
 	{ .name = "cpas_ahb" }, { .name = "camnoc_axi" }, { .name = "csiphyN" }, { .name = "csiNphytimer" },
 	{ .name = "ife_lite_0_csid" }, { .name = "ife_lite_0_cphy_rx" }, { .name = "ife_lite_0" },
 };
+static struct branch titan580_branches[] = {     /* (SM8350 / camcc-lahaina extra IFE-lite branches) */
+	{ .name = "ife_lite_axi", .cbcr = 0xc040 },
+	{ .name = "ife_lite_ahb", .cbcr = 0xc044 },
+};
+
+static inline bool
+is_titan580(void)
+{
+	return darwin_board()->camera.csid == darwin_board()->camera.ife + 0x200;
+}
 
 /*
  * The writes of clocks_up(), through qcom_cc.h: what each sets read back (an RCG's configuration as camcc_any(),
@@ -1902,6 +1973,7 @@ clocks_up(void)
 	const uint32_t branch_at[] = { CAMERA.gcc_hf_axi_branch, CAMERA.gcc_sf_axi_branch, CAMERA.cpas_ahb_branch,
 	                               CAMERA.camnoc_axi_branch, hw->phy_cbcr, hw->timer_cbcr, CAMERA.ife_csid_branch,
 	                               CAMERA.ife_cphy_rx_branch, CAMERA.ife_branch };
+	unsigned n_branches = (unsigned)(sizeof(branches) / sizeof(branches[0]));
 
 	_Static_assert(sizeof(rcg_at) / sizeof(rcg_at[0]) == sizeof(rcgs) / sizeof(rcgs[0]), "an RCG's place each");
 	_Static_assert(sizeof(branch_at) / sizeof(branch_at[0]) == sizeof(branches) / sizeof(branches[0]), "a branch's each");
@@ -1932,8 +2004,17 @@ clocks_up(void)
 			return false;
 		}
 	}
-	say("camera: the camera's clocks on (%u RCGs, %u branches)\n", (unsigned)(sizeof(rcgs) / sizeof(rcgs[0])),
-	    (unsigned)(sizeof(branches) / sizeof(branches[0])));
+	if (is_titan580()) {
+		for (unsigned i = 0; i < sizeof(titan580_branches) / sizeof(titan580_branches[0]); i++) {
+			if (!darwin_cc_branch_on(&titan_clocks, titan580_branches[i].gcc ? &titan_gcc : &titan_camcc,
+			    titan580_branches[i].cbcr, titan580_branches[i].name)) {
+				give_up("a clock that does not come on");
+				return false;
+			}
+		}
+		n_branches += (unsigned)(sizeof(titan580_branches) / sizeof(titan580_branches[0]));
+	}
+	say("camera: the camera's clocks on (%u RCGs, %u branches)\n", (unsigned)(sizeof(rcgs) / sizeof(rcgs[0])), n_branches);
 	return true;
 }
 
@@ -2183,7 +2264,7 @@ smmu_down(void)
 		return;
 	}
 	smmu_faults();
-	if (!leaving) {
+	if (!leaving && ml_get_interrupts_enabled()) {
 		lck_mtx_lock(&darwin_smmu_lock);
 	}
 	if (smmu_match_taken) {
@@ -2195,7 +2276,7 @@ smmu_down(void)
 		wr(smmu_context + SMMU_CB_TLBIASID, smmu_context_n);
 		wr(smmu_context + SMMU_CB_TLBSYNC, 1);
 	}
-	if (!leaving) {
+	if (!leaving && ml_get_interrupts_enabled()) {
 		lck_mtx_unlock(&darwin_smmu_lock);
 	}
 	smmu_on = false;
@@ -2299,8 +2380,93 @@ smmu_down(void)
 #define WM0_FRAME_INC           0x2258
 #define WM0_BURST_LIMIT         0x225c
 
+/* SM8350 Titan 580: vfe-lite580 (vfe48x) Top and Bus Ver3 */
+#define VFE48X_GLOBAL_RESET     0x000c
+#define VFE48X_RDI0_REG_UPDATE  0x0020
+#define VFE48X_IRQ_GLOBAL_CLEAR 0x0024
+#define VFE48X_IRQ_MASK0        0x0028
+#define VFE48X_IRQ_MASK1        0x002c
+#define VFE48X_IRQ_CLEAR0       0x0034
+#define VFE48X_IRQ_CLEAR1       0x0038
+#define VFE48X_IRQ_CLEAR2       0x003c
+#define VFE48X_IRQ_STATUS0      0x0040
+#define VFE48X_IRQ_STATUS1      0x0044
+#define VFE48X_IRQ_STATUS2      0x0048
+#define VFE48X_BUS_HW_VERSION   0x1a00
+#define VFE48X_BUS_CGC_OVD      0x1a08
+#define VFE48X_BUS_IRQ_MASK0    0x1a18
+#define VFE48X_BUS_IRQ_MASK1    0x1a1c
+#define VFE48X_BUS_IRQ_CLEAR0   0x1a20
+#define VFE48X_BUS_IRQ_CLEAR1   0x1a24
+#define VFE48X_BUS_IRQ_STATUS0  0x1a28
+#define VFE48X_BUS_IRQ_STATUS1  0x1a2c
+#define VFE48X_BUS_IRQ_GLOBAL_CLEAR 0x1a30
+#define VFE48X_BUS_VIOLATION_STATUS 0x1a68
+#define VFE48X_WM0_CFG          0x1c00
+#define VFE48X_WM0_IMAGE_ADDR   0x1c04
+#define VFE48X_WM0_FRAME_INC    0x1c08
+#define VFE48X_WM0_IMAGE_CFG_0  0x1c0c
+#define VFE48X_WM0_IMAGE_CFG_1  0x1c10
+#define VFE48X_WM0_IMAGE_CFG_2  0x1c14
+#define VFE48X_WM0_PACKER       0x1c18
+#define VFE48X_WM0_IRQ_SUB_PERIOD    0x1c30
+#define VFE48X_WM0_IRQ_SUB_PATTERN   0x1c34
+#define VFE48X_WM0_FRAMEDROP_PERIOD  0x1c38
+#define VFE48X_WM0_FRAMEDROP_PATTERN 0x1c3c
+#define VFE48X_WM0_STATUS1      0x1c60
+#define VFE48X_WM0_BURST_LIMIT  0x1c64
+#define VFE48X_WM0_MMU_PREFETCH 0x1c78
+
 static vm_offset_t csid, ife, csiphy;
 static bool csid_running, ife_running, tpg_running;
+
+static inline uint32_t
+ife_sof_status(void)
+{
+	return is_titan580() ? rd(csid + CSID_RDI0_IRQ_STATUS) : rd(ife + IFE_IRQ_STATUS0);
+}
+
+static inline uint32_t
+ife_wm0_done_status(void)
+{
+	return is_titan580() ? ((rd(ife + VFE48X_BUS_IRQ_STATUS0) >> 4) & 1u) : (rd(ife + BUS_IRQ_STATUS1) & 1u);
+}
+
+static inline void
+ife_sof_clear(uint32_t mask)
+{
+	if (is_titan580()) {
+		wr(csid + CSID_RDI0_IRQ_CLEAR, mask);
+		wr(csid + CSID_IRQ_CMD, 1);
+	} else {
+		wr(ife + IFE_IRQ_CLEAR0, mask);
+		wr(ife + IFE_IRQ_GLOBAL_CLEAR, 1);
+	}
+}
+
+static inline void
+ife_bus_irq_clear1(uint32_t mask)
+{
+	if (is_titan580()) {
+		wr(ife + VFE48X_BUS_IRQ_CLEAR0, mask << 4);
+		wr(ife + VFE48X_BUS_IRQ_GLOBAL_CLEAR, 1);
+	} else {
+		wr(ife + BUS_IRQ_CLEAR1, mask);
+		wr(ife + BUS_IRQ_GLOBAL_CLEAR, 1);
+	}
+}
+
+static inline void
+ife_wm0_next(uint32_t address)
+{
+	if (is_titan580()) {
+		wr(ife + VFE48X_WM0_IMAGE_ADDR, address);
+		wr(ife + VFE48X_RDI0_REG_UPDATE, 1);
+	} else {
+		wr(ife + WM0_IMAGE_ADDR, address);
+		wr(ife + IFE_REG_UPDATE, 0x2);
+	}
+}
 
 /* A register of the three camera blocks: written, and read back where it is one that keeps what it is given. */
 static bool
@@ -2378,7 +2544,7 @@ csid_config(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc, uint32_t wi
 	uint32_t cfg0 = vc << 22 | RAW10_DT << 16 | 0u << 27 | 0xfu << 12 | 0u << 10 | 1u << 2 | 3u;
 
 	if (!blk_put(csid, "CSID", CSID_CSI2_RX_CFG0, (lanes - 1) | lane_cfg << 4 | (uint32_t)cphy << 24 |
-	    (uint32_t)(phy < 0 ? 0 : phy & 3) << 20,
+	    (uint32_t)(phy < 0 ? 0 : phy & 7) << 20,
 	    true) || !blk_put(csid, "CSID", CSID_CSI2_RX_CFG1, 1u << 6 | 1u, true)) {
 		return false;
 	}
@@ -2408,7 +2574,7 @@ csid_config(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc, uint32_t wi
 	csid_running = true;
 	/* cam_ife_csid_enable_rdi_path(): resume at the frame's boundary; the reset, overflow and count errors seen */
 	return blk_put(csid, "CSID", CSID_RDI0_CTRL, 1, true) &&
-	       blk_put(csid, "CSID", CSID_RDI0_IRQ_MASK, 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4 | 1u << 5 | 1u << 6, true);
+	       blk_put(csid, "CSID", CSID_RDI0_IRQ_MASK, 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4 | 1u << 5 | 1u << 6 | 1u << 12, true);
 }
 
 static bool
@@ -2426,6 +2592,43 @@ tpg_start(void)
 static bool
 ife_config(uint64_t address, uint32_t frame_bytes, uint32_t frame_inc)
 {
+	if (is_titan580()) {
+		blk_put(ife, "IFE", VFE48X_IRQ_MASK0, 1u << 17, false);
+		blk_put(ife, "IFE", VFE48X_GLOBAL_RESET, 0x2, false);
+		if (!wait_reg(ife, VFE48X_IRQ_STATUS0, 1u << 17, 1u << 17, 100000)) {
+			say("camera: the IFE does not reset (irq %#x)\n", rd(ife + VFE48X_IRQ_STATUS0));
+			give_up("an IFE that does not reset");
+			return false;
+		}
+		blk_put(ife, "IFE", VFE48X_IRQ_CLEAR0, 0xffffffff, false);
+		blk_put(ife, "IFE", VFE48X_IRQ_CLEAR1, 0xffffffff, false);
+		blk_put(ife, "IFE", VFE48X_IRQ_CLEAR2, 0xffffffff, false);
+		blk_put(ife, "IFE", VFE48X_IRQ_GLOBAL_CLEAR, 1, false);
+		blk_put(ife, "IFE", VFE48X_IRQ_MASK1, 0x1, false);
+		say("camera: IFE-lite 0 reset (version %#x, bus %#x)\n", rd(ife + IFE_HW_VERSION), rd(ife + VFE48X_BUS_HW_VERSION));
+		if (!blk_put(ife, "IFE", VFE48X_BUS_CGC_OVD, 0xfffff, false) ||
+		    !blk_put(ife, "IFE", VFE48X_BUS_IRQ_CLEAR0, 0xffffffff, false) ||
+		    !blk_put(ife, "IFE", VFE48X_BUS_IRQ_CLEAR1, 0xffffffff, false) ||
+		    !blk_put(ife, "IFE", VFE48X_BUS_IRQ_GLOBAL_CLEAR, 1, false) ||
+		    !blk_put(ife, "IFE", VFE48X_BUS_IRQ_MASK0, 1u << 4, false) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_BURST_LIMIT, 0xf, false) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_IMAGE_CFG_0, 0xff01, true) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_IMAGE_CFG_1, 0, true) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_IMAGE_CFG_2, 0xff01, true) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_PACKER, 0, true) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_FRAMEDROP_PERIOD, 0, true) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_FRAMEDROP_PATTERN, 1, true) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_IRQ_SUB_PERIOD, 0, true) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_IRQ_SUB_PATTERN, 1, true) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_IMAGE_ADDR, (uint32_t)address, false) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_FRAME_INC, frame_inc, true) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_MMU_PREFETCH, 0xb00, false) ||
+		    !blk_put(ife, "IFE", VFE48X_WM0_CFG, (1u << 16) | 1u, true)) {
+			return false;
+		}
+		ife_running = true;
+		return blk_put(ife, "IFE", VFE48X_RDI0_REG_UPDATE, 1, false);
+	}
 	blk_put(ife, "IFE", IFE_IRQ_MASK0, 1u << 31, false);
 	blk_put(ife, "IFE", IFE_GLOBAL_RESET, 0x3f9f, false);
 	if (!wait_reg(ife, IFE_IRQ_STATUS0, 1u << 31, 1u << 31, 100000)) {
@@ -2456,12 +2659,34 @@ ife_config(uint64_t address, uint32_t frame_bytes, uint32_t frame_inc)
 static void
 show_paths(const char *when)
 {
+	uint32_t ife0, ife1, viol, bus0, bus1, bus2, comp, wm0s0, wm0s1;
+
+	if (is_titan580()) {
+		ife0 = rd(ife + VFE48X_IRQ_STATUS0);
+		ife1 = rd(ife + VFE48X_IRQ_STATUS1);
+		viol = rd(ife + VFE48X_BUS_VIOLATION_STATUS);
+		bus0 = rd(ife + VFE48X_BUS_IRQ_STATUS0);
+		bus1 = rd(ife + VFE48X_BUS_IRQ_STATUS1);
+		bus2 = 0;
+		comp = 0;
+		wm0s0 = 0;
+		wm0s1 = rd(ife + VFE48X_WM0_STATUS1);
+	} else {
+		ife0 = rd(ife + IFE_IRQ_STATUS0);
+		ife1 = rd(ife + IFE_IRQ_STATUS1);
+		viol = rd(ife + IFE_VIOLATION_STATUS);
+		bus0 = rd(ife + BUS_IRQ_STATUS0);
+		bus1 = rd(ife + BUS_IRQ_STATUS1);
+		bus2 = rd(ife + BUS_IRQ_STATUS2);
+		comp = rd(ife + BUS_COMP_ERROR);
+		wm0s0 = rd(ife + WM0_STATUS0);
+		wm0s1 = rd(ife + WM0_STATUS1);
+	}
 	say("camera: %s: CSID rx irq %#x, packets %u, ecc %#x, crc %u; RDI0 irq %#x status %#x, bytes %u/%u; IFE irq %#x %#x, "
 	    "violation %#x; bus irq %#x %#x %#x, comp error %#x; WM0 status %#x %#x\n", when, rd(csid + CSID_CSI2_RX_IRQ_STATUS),
 	    rd(csid + CSID_CSI2_RX_PKTS), rd(csid + CSID_CSI2_RX_ECC), rd(csid + CSID_CSI2_RX_CRC), rd(csid + CSID_RDI0_IRQ_STATUS),
-	    rd(csid + CSID_RDI0_STATUS), rd(csid + CSID_RDI0_BYTES_PING), rd(csid + CSID_RDI0_BYTES_PONG), rd(ife + IFE_IRQ_STATUS0),
-	    rd(ife + IFE_IRQ_STATUS1), rd(ife + IFE_VIOLATION_STATUS), rd(ife + BUS_IRQ_STATUS0), rd(ife + BUS_IRQ_STATUS1),
-	    rd(ife + BUS_IRQ_STATUS2), rd(ife + BUS_COMP_ERROR), rd(ife + WM0_STATUS0), rd(ife + WM0_STATUS1));
+	    rd(csid + CSID_RDI0_STATUS), rd(csid + CSID_RDI0_BYTES_PING), rd(csid + CSID_RDI0_BYTES_PONG), ife0, ife1, viol, bus0,
+	    bus1, bus2, comp, wm0s0, wm0s1);
 }
 
 static void
@@ -2480,8 +2705,13 @@ paths_down(void)
 		csid_running = false;
 	}
 	if (ife_running) {
-		wr(ife + WM0_CFG, 0);
-		wr(ife + IFE_REG_UPDATE, 0x2);
+		if (is_titan580()) {
+			wr(ife + VFE48X_WM0_CFG, 0);
+			wr(ife + VFE48X_RDI0_REG_UPDATE, 1);
+		} else {
+			wr(ife + WM0_CFG, 0);
+			wr(ife + IFE_REG_UPDATE, 0x2);
+		}
 		spin_us(1000);
 		ife_running = false;
 	}
@@ -2544,7 +2774,7 @@ capture_tpg(void)
 	h = (struct cam_header *)frames;
 	for (unsigned ms = 0; ms < 2000; ms += 100) {
 		wait_ms(100);
-		if (rd(ife + BUS_IRQ_STATUS1) & 1) {
+		if (ife_wm0_done_status() & 1) {
 			h->frames = 1;
 			say("camera: write master 0 says its frame is done after %u ms\n", ms + 100);
 			break;
@@ -2583,6 +2813,24 @@ capture_tpg(void)
  * handled). The settle count is the module file's for the mode (the macro's 20, the wide one's 34,
  * in periods of the 300 MHz timer). Boot-arg cam_settle=N sets it instead.
  */
+static bool
+cci_write(const uint8_t *out, unsigned n)
+{
+	static unsigned cci_retries;
+
+	for (unsigned tries = 0; tries < 5; tries++) {
+		if (i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0)) {
+			if (tries > 0 && ++cci_retries <= 10) {
+				say("camera: CCI write retried (%u tries, reg %#x)\n", tries,
+				    n >= 2 ? ((unsigned)out[0] << 8) | out[1] : out[0]);
+			}
+			return true;
+		}
+		spin_us(100);
+	}
+	return false;
+}
+
 /* One of the sensor's tables written in order, as Android's sensor driver writes it. */
 static bool
 sensor_table(const char *name)
@@ -2612,7 +2860,7 @@ sensor_table(const char *name)
 			out[n++] = (uint8_t)(e[i].data >> 8);
 		}
 		out[n++] = (uint8_t)e[i].data;
-		if (broken || !i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0)) {
+		if (broken || !cci_write(out, n)) {
 			say("camera: \"%s\" %u: %#x <- %#x not acknowledged\n", name, i, e[i].address, e[i].data);
 			give_up("a sensor write nobody acknowledged");
 			return false;
@@ -2632,7 +2880,8 @@ static bool
 csiphy_common(uint32_t lane_enable, bool cphy)
 {
 	if (!blk_put(csiphy, "CSIPHY", 0x814, lane_enable, true) || !blk_put(csiphy, "CSIPHY", 0x818, 0x01, true) ||
-	    !blk_put(csiphy, "CSIPHY", 0x81c, cphy ? 0x52 : 0x02, true)) {
+	    !blk_put(csiphy, "CSIPHY", 0x81c, is_titan580() ? 0x5a : cphy ? 0x52 : 0x02, true) ||
+	    (is_titan580() && !cphy && !blk_put(csiphy, "CSIPHY", 0x824, 0x72, true))) {
 		return false;
 	}
 	wr(csiphy + 0x800, 0x03);
@@ -2641,7 +2890,7 @@ csiphy_common(uint32_t lane_enable, bool cphy)
 	return true;
 }
 
-/* D-PHY: csiphy_2ph_v1_2_1_reg, every lane position (data lanes 0..3 and the clock lane) */
+/* D-PHY: csiphy_2ph_v1_2_1_reg (or v1.2.3 on Titan 580), every lane position (data lanes 0..3 and the clock lane) */
 static bool
 csiphy_dphy(unsigned settle)
 {
@@ -2649,6 +2898,27 @@ csiphy_dphy(unsigned settle)
 		{ 0x000, 0x900 }, { 0x700, 0xc80 }, { 0x200, 0xa00 }, { 0x400, 0xb00 }, { 0x600, 0xc00 },
 	};
 
+	if (is_titan580()) {
+		for (unsigned l = 0; l < 5; l++) {
+			uint32_t b = lanes[l][0];
+			bool clock = l == 1;
+
+			if (!blk_put(csiphy, "CSIPHY", b + 0x30, 0x00, true) || !blk_put(csiphy, "CSIPHY", b + 0x24, 0x00, true) ||
+			    (clock && !blk_put(csiphy, "CSIPHY", b + 0x28, 0x04, true)) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x00, clock ? 0x80 : 0x91, true) ||
+			    (clock && !blk_put(csiphy, "CSIPHY", b + 0x0c, 0xff, true)) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x38, clock ? 0x1f : 0xfe, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x2c, 0x01, true) || !blk_put(csiphy, "CSIPHY", b + 0x34, 0x0f, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x10, 0x52, true) || !blk_put(csiphy, "CSIPHY", b + 0x1c, 0x0a, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x14, 0x60, true) || !blk_put(csiphy, "CSIPHY", b + 0x3c, 0xb8, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x04, 0x0c, true) || !blk_put(csiphy, "CSIPHY", b + 0x20, 0x00, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x08, settle & 0xff, true) ||
+			    !blk_put(csiphy, "CSIPHY", 0x800, 0x02, true)) {
+				return false;
+			}
+		}
+		return true;
+	}
 	for (unsigned l = 0; l < 5; l++) {
 		uint32_t b = lanes[l][0], m = lanes[l][1];
 		bool clock = l == 1;
@@ -2671,9 +2941,9 @@ csiphy_dphy(unsigned settle)
 }
 
 /*
- * C-PHY: csiphy_3ph_v1_2_1_reg, every trio position (three), then cam_csiphy_cphy_data_rate_config()'s
- * deltas of data_rate_delta_table_1_2_1 for the first rate that covers this one (its rows go up to
- * 2.5, 3.5 and 4.5 Gsym/s a trio, 2.28 bits a symbol).
+ * C-PHY: csiphy_3ph_v1_2_1_reg (or v1.2.3 on Titan 580), every trio position (three), then
+ * cam_csiphy_cphy_data_rate_config()'s deltas of data_rate_delta_table for the first rate that
+ * covers this one (its rows go up to 2.5, 3.5 and 4.5 Gsym/s a trio, 2.28 bits a symbol).
  */
 static bool
 csiphy_cphy(unsigned settle, uint64_t bits_per_trio)
@@ -2687,6 +2957,55 @@ csiphy_cphy(unsigned settle, uint64_t bits_per_trio)
 	};
 	unsigned r = 0;
 
+	while (r < 2 && bits_per_trio > rates[r].bandwidth) {
+		r++;
+	}
+	if (is_titan580()) {
+		static const struct {
+			uint8_t         r144, rb4;
+			bool            set_00_08;
+		} rates_123[3] = {
+			{ 0x22, 0x03, false }, { 0xb2, 0x02, true }, { 0xb2, 0x01, true },
+		};
+
+		for (unsigned t = 0; t < 3; t++) {
+			uint32_t b = trios[t][0], m = trios[t][1];
+
+			if (!blk_put(csiphy, "CSIPHY", m + 0x10, 0x08, true) || !blk_put(csiphy, "CSIPHY", m + 0x14, 0x08, true) ||
+			    !blk_put(csiphy, "CSIPHY", m + 0x18, 0x1a, true) || !blk_put(csiphy, "CSIPHY", m + 0x0c, 0xaf, true)) {
+				return false;
+			}
+			spin_us(100);
+			if (!blk_put(csiphy, "CSIPHY", b + 0x68, 0x80, true) || !blk_put(csiphy, "CSIPHY", b + 0x6c, 0x25, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x5c, 0x46, true) || !blk_put(csiphy, "CSIPHY", b + 0x04, 0x06, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x14, 0x20, true) || !blk_put(csiphy, "CSIPHY", b + 0x50, 0x00, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x88, 0x00, true) || !blk_put(csiphy, "CSIPHY", b + 0x8c, 0x7f, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x90, 0x7f, true) || !blk_put(csiphy, "CSIPHY", b + 0x18, 0x3e, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x1c, 0x41, true) || !blk_put(csiphy, "CSIPHY", b + 0x20, 0x41, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x24, 0x7f, true) || !blk_put(csiphy, "CSIPHY", b + 0x28, 0x00, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x2c, 0x00, true) || !blk_put(csiphy, "CSIPHY", b + 0x60, 0x02, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0xcc, 0x41, true) || !blk_put(csiphy, "CSIPHY", b + 0x64, 0x33, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0xdc, 0x50, true) || !blk_put(csiphy, "CSIPHY", m + 0x04, 0x20, true) ||
+			    !blk_put(csiphy, "CSIPHY", m + 0x30, 0x01, true) || !blk_put(csiphy, "CSIPHY", 0x800, 0x0e, true)) {
+				return false;
+			}
+		}
+		for (unsigned t = 0; t < 3; t++) {
+			uint32_t b = trios[t][0], m = trios[t][1];
+
+			if (!blk_put(csiphy, "CSIPHY", b + 0x0c, settle & 0xff, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x08, (settle >> 8) & 0xff, true) ||
+			    !blk_put(csiphy, "CSIPHY", b + 0x44, rates_123[r].r144, true) ||
+			    (rates_123[r].set_00_08 && (!blk_put(csiphy, "CSIPHY", m + 0x08, 0x05, true) ||
+			    !blk_put(csiphy, "CSIPHY", m + 0x00, 0x60, true))) ||
+			    !blk_put(csiphy, "CSIPHY", m + 0x34, rates_123[r].rb4, true)) {
+				return false;
+			}
+			spin_us(10);
+		}
+		say("camera: CSIPHY %u: C-PHY rate row %u (up to %llu bit/s a trio) for %llu\n", hw->csiphy, r, rates[r].bandwidth, bits_per_trio);
+		return true;
+	}
 	for (unsigned t = 0; t < 3; t++) {
 		uint32_t b = trios[t][0], m = trios[t][1];
 
@@ -2712,9 +3031,6 @@ csiphy_cphy(unsigned settle, uint64_t bits_per_trio)
 		    !blk_put(csiphy, "CSIPHY", 0x800, 0x0e, true) || !blk_put(csiphy, "CSIPHY", 0x884, 0x01, true)) {
 			return false;
 		}
-	}
-	while (r < 2 && bits_per_trio > rates[r].bandwidth) {
-		r++;
 	}
 	for (unsigned t = 0; t < 3; t++) {
 		uint32_t b = trios[t][0], m = trios[t][1];
@@ -2818,10 +3134,9 @@ sensor_write(uint16_t address, uint16_t value, bool sixteen)
 	if (hw->regs == REGS_OV_PAGED) {
 		out[0] = (uint8_t)address;
 		out[1] = (uint8_t)value;
-		return i2c_transfer(&cci_bus, sensor_address(), out, 2, NULL, 0);
+		return cci_write(out, 2);
 	}
-	return sixteen ? i2c_transfer(&cci_bus, sensor_address(), out, 4, NULL, 0) :
-	       i2c_transfer(&cci_bus, sensor_address(), (uint8_t[]){ out[0], out[1], out[3] }, 3, NULL, 0);
+	return sixteen ? cci_write(out, 4) : cci_write((uint8_t[]){ out[0], out[1], out[3] }, 3);
 }
 
 /*
@@ -2836,20 +3151,41 @@ sensor_write(uint16_t address, uint16_t value, bool sixteen)
  * on (and back off at the end) and it is asked again; at the end the lens is let down to 0 and the chip
  * powered down.
  */
+#define AF_NONE                 0
+#define AF_DW9800               1
+#define AF_AK7377               2
 #define AF_ADDRESS              0x0c
-#define AF_CONTROL              0x02            /* [0] power down, [1] ring control */
-#define AF_POSITION             0x03            /* and 0x04: ten bits */
+#define AF_CONTROL              0x02            /* [0] power down, [1] ring control (DW9800) */
+#define AF_POSITION             0x03            /* and 0x04: ten bits (DW9800) */
 #define AF_MODE                 0x06
 #define AF_TIMING               0x07
+#define AK_POSITION             0x00            /* and 0x01: ten bits << 6 (AK7377) */
+#define AK_CONTROL              0x02            /* 0x00 active, 0x40 standby, 0x20 sleep (AK7377) */
 #define VRM_VOLTAGE             0x0             /* an RPMh VRM resource's registers (rpmh-regulator.c) */
 #define VRM_ENABLE              0x4
 #define VRM_MODE                0x8
 #define VRM_MODE_HPM            7               /* a PMIC5 LDO's high power mode */
 
-static bool vaf_voted;                  /* a vote of ours on the lens motor's supply was sent: to be given back */
-static uint32_t vaf_at;                 /* ... to that resource (the sensor's then: another may be chosen before it is given back) */
-static const char *vaf_name;
+struct rail_state {
+	bool            voted;                  /* a vote of ours on the supply was sent: to be given back */
+	uint32_t        at;                     /* ... to that resource */
+	const char *    name;
+	uint8_t         ldo;                    /* PM8008 LDO switched on (1..7), 0 if none */
+};
+
+static struct rail_state af_rail, ois_rail;
 static uint32_t af_position = DARWIN_CAMERA_NO_FOCUS;
+static bool ois_active;
+
+#define OIS_NONE                0
+#define OIS_BU63169             1
+#define OIS_BU63169_ADDR        0x0e            /* 7-bit I2C address (8-bit 0x1c) */
+#define OIS_BU63169_PROG_REG    0x80
+#define OIS_BU63169_COEFF_REG   0x82
+#define OIS_BU63169_CTRL_REG    0x847f
+#define OIS_BU63169_CENTER      0x0c0c
+#define OIS_BU63169_OFF         0x0000
+#define OIS_FW_CHUNK            64
 
 /* (a look, for now: what the LDOs say after the motor does something; said only when not all is well) */
 static void
@@ -2870,6 +3206,22 @@ af_write(uint8_t reg, uint16_t value)
 {
 	uint8_t out[3] = { reg, (uint8_t)value, 0 };
 
+	if (hw->focus_motor == AF_AK7377) {
+		if (reg != AK_CONTROL && reg != AK_POSITION) {
+			return false;
+		}
+		if (reg == AK_POSITION) {
+			out[1] = (uint8_t)((value >> 2) & 0xff);
+			out[2] = (uint8_t)((value << 6) & 0xff);
+			if (i2c_transfer(&cci_bus, AF_ADDRESS, out, 3, NULL, 0)) {
+				return true;
+			}
+			uint8_t hi[2] = { 0x00, out[1] }, lo[2] = { 0x01, out[2] };
+			return i2c_transfer(&cci_bus, AF_ADDRESS, hi, 2, NULL, 0) &&
+			    i2c_transfer(&cci_bus, AF_ADDRESS, lo, 2, NULL, 0);
+		}
+		return i2c_transfer(&cci_bus, AF_ADDRESS, out, 2, NULL, 0);
+	}
 	if (reg != AF_CONTROL && reg != AF_POSITION && reg != AF_MODE && reg != AF_TIMING) {
 		return false;
 	}
@@ -2881,40 +3233,50 @@ af_write(uint8_t reg, uint16_t value)
 }
 
 /*
- * The lens motor's supply (the sensor node's focus-supply) on in high power mode, or given back: its enable,
- * mode and voltage each back to 0, no request of ours, as the rails are given back. True: RPMh has said done.
- * The vote is marked (vaf_voted) once it was sent, answered or not, and the mark goes only when RPMh has said
- * done to its withdrawal: af_down() asks again, at the latest at the run's end.
+ * An actuator rail (focus-supply or ois-supply) on in high power mode, or given back: either a
+ * PM8008i LDO ("ldo1".."ldo7") or an RPMh VRM resource.
  */
 static bool
-vaf(bool on)
+rail_supply(bool on, const char *what, const char *supply, uint16_t mv, struct rail_state *st)
 {
-	const struct darwin_camera_sensor *wired = &darwin_board()->cameras.sensors[hw_index];
 	uint16_t levels[1];
 	unsigned count;
 	uint32_t base, addresses[3], values[3];
 	enum rpmh_sent sent;
 
 	if (!on) {
-		if (!vaf_voted) {
+		if (st->ldo != 0) {
+			ldo_off(st->ldo);
+			st->ldo = 0;
+		}
+		if (!st->voted) {
 			return true;    /* (nothing of ours to give back) */
 		}
-		base = vaf_at;
+		base = st->at;
 		addresses[0] = base + VRM_ENABLE;
 		addresses[1] = base + VRM_MODE;
 		addresses[2] = base + VRM_VOLTAGE;
 		values[0] = values[1] = values[2] = 0;
 	} else {
-		if (wired->focus_supply[0] == 0) {
-			say("camera: the board names no supply for the lens motor (focus-supply)\n");
+		if (supply[0] == 0) {
+			say("camera: the board names no supply for %s\n", what);
 			return false;
 		}
-		if ((base = rpmh_resource(wired->focus_supply, levels, 1, &count)) == 0) {
-			say("camera: RPMh has no %s (the lens motor's supply)\n", wired->focus_supply);
+		if (strncmp(supply, "ldo", 3) == 0 && supply[3] >= '1' && supply[3] <= '7' && supply[4] == '\0') {
+			unsigned n = (unsigned)(supply[3] - '0');
+
+			if (!ldo_on(n, mv)) {
+				return false;
+			}
+			st->ldo = (uint8_t)n;
+			return true;
+		}
+		if ((base = rpmh_resource(supply, levels, 1, &count)) == 0) {
+			say("camera: RPMh has no %s (the %s's supply)\n", supply, what);
 			return false;
 		}
 		addresses[0] = base + VRM_VOLTAGE;
-		values[0] = wired->focus_mv;
+		values[0] = mv;
 		addresses[1] = base + VRM_MODE;
 		values[1] = VRM_MODE_HPM;
 		addresses[2] = base + VRM_ENABLE;
@@ -2922,70 +3284,207 @@ vaf(bool on)
 	}
 	sent = rpmh_write(3, addresses, values);
 	if (on && sent != RPMH_NOT_SENT) {
-		vaf_voted = true;
-		vaf_at = base;
-		vaf_name = wired->focus_supply;
+		st->voted = true;
+		st->at = base;
+		st->name = supply;
 	} else if (!on && sent == RPMH_DONE) {
-		vaf_voted = false;
+		st->voted = false;
 	}
 	if (on) {
 		say("camera: RPMh %s %s (%#x) on, %u mV\n", sent == RPMH_DONE ? "took" : sent == RPMH_NOT_SENT ? "WAS NOT ASKED FOR" :
-		    "DID NOT SAY IT TOOK", wired->focus_supply, base, wired->focus_mv);
+		    "DID NOT SAY IT TOOK", supply, base, mv);
 	} else {
 		say("camera: RPMh %s %s (%#x) given back%s\n", sent == RPMH_DONE ? "took" : sent == RPMH_NOT_SENT ? "WAS NOT ASKED FOR" :
-		    "DID NOT SAY IT TOOK", vaf_name, base, vaf_voted ? ": to be asked again" : "");
+		    "DID NOT SAY IT TOOK", st->name, base, st->voted ? ": to be asked again" : "");
 	}
 	return sent == RPMH_DONE;
+}
+
+static bool
+vaf(bool on)
+{
+	const struct darwin_camera_sensor *wired = &darwin_board()->cameras.sensors[hw_index];
+
+	return rail_supply(on, "the lens motor", wired->focus_supply, wired->focus_mv, &af_rail);
+}
+
+static bool
+ois_write16(uint16_t reg, uint16_t val)
+{
+	uint8_t out[4] = { (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(val >> 8), (uint8_t)val };
+
+	return i2c_transfer(&cci_bus, OIS_BU63169_ADDR, out, sizeof(out), NULL, 0);
+}
+
+static bool
+ois_write_table(const uint16_t pairs[][2], unsigned count)
+{
+	for (unsigned i = 0; i < count; i++) {
+		if (!ois_write16(pairs[i][0], pairs[i][1])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+ois_write_fw(uint8_t reg, const char *fw_name, uint64_t *bytes_written)
+{
+	uint64_t size = 0;
+	const uint8_t *fw = darwin_wifi_file(fw_name, &size);
+	uint8_t pkt[1 + OIS_FW_CHUNK];
+
+	if (fw == NULL || size == 0) {
+		say("camera: OIS: missing %s in /darwin/fw\n", fw_name);
+		return false;
+	}
+	pkt[0] = reg;
+	for (uint64_t off = 0; off < size; ) {
+		uint64_t rem = size - off;
+		unsigned chunk = (unsigned)(rem > OIS_FW_CHUNK ? OIS_FW_CHUNK : rem);
+
+		memcpy(pkt + 1, fw + off, chunk);
+		if (!i2c_transfer(&cci_bus, OIS_BU63169_ADDR, pkt, 1 + chunk, NULL, 0)) {
+			return false;
+		}
+		off += chunk;
+	}
+	*bytes_written = size;
+	return true;
+}
+
+static void
+ois_up(bool sensor_frames)
+{
+	static const uint16_t pre_init[][2] = {
+		{ 0x8262, 0xff02 }, { 0x8263, 0x9f05 }, { 0x8264, 0x6040 }, { 0x8260, 0x1130 },
+		{ 0x8265, 0x8000 }, { 0x8261, 0x0280 }, { 0x8261, 0x0380 }, { 0x8261, 0x0988 },
+	};
+	/* Post-init PID/Hall parameters from venus_semco_s5khmx_wide, holding 0x847f at 0x0c0c (static centering). */
+	static const uint16_t post_init[][2] = {
+		{ 0x847f, 0x0c0c }, { 0x8436, 0xfd7f }, { 0x8440, 0xf03f }, { 0x8443, 0xa023 },
+		{ 0x841b, 0x8000 }, { 0x84b6, 0xfd7f }, { 0x84c0, 0xf03f }, { 0x84c3, 0xa023 },
+		{ 0x849b, 0x8000 }, { 0x8438, 0xe014 }, { 0x84b8, 0xe014 }, { 0x8447, 0xff24 },
+		{ 0x84c7, 0xff24 }, { 0x8290, 0xfd7f }, { 0x8296, 0x8001 }, { 0x8291, 0x0500 },
+		{ 0x8292, 0x0200 }, { 0x8299, 0x8004 }, { OIS_BU63169_CTRL_REG, OIS_BU63169_CENTER },
+	};
+	const struct darwin_camera_sensor *wired = &darwin_board()->cameras.sensors[hw_index];
+	uint64_t prog_sz = 0, coeff_sz = 0;
+	const char *step = "supply";
+
+	ois_active = false;
+	if (hw->ois != OIS_BU63169 || !sensor_frames) {
+		return;
+	}
+	if (!rail_supply(true, "the OIS actuator", wired->ois_supply, wired->ois_mv, &ois_rail)) {
+		return;
+	}
+	wait_ms(5);
+	af_look("OIS supply on");
+	step = "pre-init";
+	if (!ois_write_table(pre_init, sizeof(pre_init) / sizeof(pre_init[0]))) {
+		goto failed;
+	}
+	step = "prog";
+	if (!ois_write_fw(OIS_BU63169_PROG_REG, "ois-bu63169.prog", &prog_sz)) {
+		goto failed;
+	}
+	step = "coeff";
+	if (!ois_write_fw(OIS_BU63169_COEFF_REG, "ois-bu63169.coeff", &coeff_sz)) {
+		goto failed;
+	}
+	step = "post-init";
+	if (!ois_write_table(post_init, sizeof(post_init) / sizeof(post_init[0]))) {
+		goto failed;
+	}
+	ois_active = true;
+	af_look("OIS centered");
+	say("camera: OIS (BU63169 at 0x%02x) centered (prog %llu B, coeff %llu B)\n", OIS_BU63169_ADDR, prog_sz, coeff_sz);
+	return;
+failed:
+	say("camera: OIS (BU63169) failed during %s: disabled in this session\n", step);
+	(void)rail_supply(false, "the OIS actuator", wired->ois_supply, wired->ois_mv, &ois_rail);
+}
+
+static void
+ois_down(void)
+{
+	const struct darwin_camera_sensor *wired = &darwin_board()->cameras.sensors[hw_index];
+
+	if (ois_active) {
+		(void)ois_write16(OIS_BU63169_CTRL_REG, OIS_BU63169_OFF);
+		wait_ms(1);
+		ois_active = false;
+	}
+	if (ois_rail.voted || ois_rail.ldo != 0) {
+		(void)rail_supply(false, "the OIS actuator", wired->ois_supply, wired->ois_mv, &ois_rail);
+	}
 }
 
 static void
 af_up(bool sensor_frames)
 {
+	bool ak = hw->focus_motor == AF_AK7377;
+	const char *chip = ak ? "AK7377" : "DW9800";
+	uint8_t ctrl = ak ? AK_CONTROL : AF_CONTROL;
+	uint8_t pos = ak ? AK_POSITION : AF_POSITION;
+	uint8_t probe = ak ? 0x00 : 0x01;
+	const char *step = "probe";
+
 	af_position = DARWIN_CAMERA_NO_FOCUS;
-	if (!hw->focus_motor || !sensor_frames) {
+	if (hw->focus_motor == AF_NONE || !sensor_frames) {
 		return;
 	}
-	if (!af_write(AF_CONTROL, 0x01)) {
-		say("camera: the lens motor (DW9800 at 0x0c) does not answer: its supply on\n");
+	if (!af_write(ctrl, probe)) {
+		say("camera: the lens motor (%s at 0x0c) does not answer: its supply on\n", chip);
 		if (!vaf(true)) {
 			(void)vaf(false);       /* (sent but not answered, it may be in force: given back; nothing when it was not sent) */
 			return;
 		}
-		wait_ms(2);
+		wait_ms(ak ? 10 : 2);
 		af_look("the lens motor's supply on");
-		if (!af_write(AF_CONTROL, 0x01)) {
+		if (!af_write(ctrl, probe)) {
 			say("camera: the lens motor does not answer with its supply on either: no focus in this session\n");
 			(void)vaf(false);
 			return;
 		}
 	}
-	if (!af_write(AF_CONTROL, 0x00)) {
+	if (!ak && !af_write(AF_CONTROL, 0x00)) {
+		step = "active";
 		goto failed;
 	}
 	wait_ms(1);
-	if (!af_write(AF_CONTROL, 0x02) || !af_write(AF_MODE, 0x40) || !af_write(AF_TIMING, 0x07) || !af_write(AF_POSITION, 0x190)) {
+	if (!ak && (!af_write(AF_CONTROL, 0x02) || !af_write(AF_MODE, 0x40) || !af_write(AF_TIMING, 0x07))) {
+		step = "mode";
+		goto failed;
+	}
+	if (!af_write(pos, 0x190)) {
+		step = "pos 0x190";
 		goto failed;
 	}
 	wait_ms(20);
-	if (!af_write(AF_POSITION, 0x12c)) {
+	if (!af_write(pos, 0x12c)) {
+		step = "pos 0x12c";
 		goto failed;
 	}
 	af_position = 0x12c;
 	af_look("the lens motor initialised");
-	say("camera: the lens motor (DW9800) is up, the lens at %u\n", af_position);
+	say("camera: the lens motor (%s) is up, the lens at %u\n", chip, af_position);
 	return;
 failed:
-	say("camera: the lens motor stopped answering during its initialisation: no focus in this session\n");
+	say("camera: the lens motor stopped answering during its initialisation (%s): no focus in this session\n", step);
 }
 
 static void
 af_move(uint32_t position)
 {
+	uint8_t pos = hw->focus_motor == AF_AK7377 ? AK_POSITION : AF_POSITION;
+
 	if (af_position == DARWIN_CAMERA_NO_FOCUS) {
 		return;
 	}
 	position = position > 1023 ? 1023 : position;
-	if (position != af_position && af_write(AF_POSITION, (uint16_t)position)) {
+	if (position != af_position && af_write(pos, (uint16_t)position)) {
 		char when[48];
 
 		snprintf(when, sizeof(when), "the lens from %u to %u", af_position, position);
@@ -3008,10 +3507,17 @@ af_down(void)
 			}
 			wait_ms(10);
 		}
-		(void)af_write(AF_CONTROL, 0x01);
+		if (hw->focus_motor == AF_AK7377) {
+			(void)af_write(AK_CONTROL, 0x40);
+			wait_ms(1);
+			(void)af_write(AK_CONTROL, 0x20);
+			wait_ms(1);
+		} else {
+			(void)af_write(AF_CONTROL, 0x01);
+		}
 		af_position = DARWIN_CAMERA_NO_FOCUS;
 	}
-	if (vaf_voted) {
+	if (af_rail.voted || af_rail.ldo != 0) {
 		(void)vaf(false);
 	}
 }
@@ -3140,19 +3646,16 @@ capture_sensor(void)
 		/* frames one after the other into the two places, the last of `wanted' kept (the first ones come before the exposure) */
 		for (unsigned ms = 0, done = 0; ms < 5000 && done < wanted; ms += 2) {
 			sensor_delay(2000);
-			if (!(rd(ife + BUS_IRQ_STATUS1) & 1)) {
+			if (!(ife_wm0_done_status() & 1)) {
 				continue;
 			}
 			done++;
 			if (done <= 3 || done == wanted) {
 				say("camera: frame %u written, %u ms after the sensor was started\n", done, ms + 2);
 			}
-			blk_put(ife, "IFE", BUS_IRQ_CLEAR1, 1, false);
-			blk_put(ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false);
+			ife_bus_irq_clear1(1);
 			if (done < wanted) {
-				blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)(FRAME_ADDRESSES + CAM_HEADER_BYTES + (uint64_t)(done & 1) *
-				    stride * height), false);
-				blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
+				ife_wm0_next((uint32_t)(FRAME_ADDRESSES + CAM_HEADER_BYTES + (uint64_t)(done & 1) * stride * height));
 			}
 			h->frames = done < CAM_FRAMES ? done : CAM_FRAMES;
 			h->last = (done - 1) & 1;
@@ -3205,8 +3708,8 @@ capture_sensor(void)
 #define GAIN_UNITY              (hw->gain_unity)
 #define GAIN_MAX                (hw->gain_max)
 #define FRAME_LINES_MAX         0xfff0
-#define RDI0_SOF                (1u << 27)      /* IFE_IRQ_STATUS0 (cam_vfe_lite16x.h: sof_irq_mask of RDI 0) */
-#define WM0_DONE                1u              /* BUS_IRQ_STATUS1 */
+#define RDI0_SOF                (is_titan580() ? (1u << 12) : (1u << 27))      /* CSID RDI0 INPUT_SOF (Titan 580) or IFE_IRQ_STATUS0 */
+#define WM0_DONE                1u              /* BUS_IRQ_STATUS1 (or bit 4 of STATUS0 via ife_wm0_done_status()) */
 
 /* QUEUED: the address given for the next frame, which the IFE takes at the next SOF -- not a reader's to take meanwhile */
 enum { PLACE_FREE, PLACE_WRITING, PLACE_READY, PLACE_READING, PLACE_QUEUED };
@@ -3224,7 +3727,9 @@ static uint32_t ring_frame_bytes, darwin_odd_frames;
 static const struct ctab_mode *darwin_mode;
 static uint32_t darwin_mode_n, darwin_line_ns;
 static volatile bool darwin_open, darwin_streaming, darwin_wanted;  /* open; frames coming; a read wants them */
+static volatile bool darwin_stopping, darwin_thread_started, darwin_thread_done;
 #define DARWIN_OPEN_CHANNEL        ((void *)(uintptr_t)&darwin_open)  /* what a wait on darwin_open sleeps on: its address */
+#define DARWIN_DONE_CHANNEL        ((void *)(uintptr_t)&darwin_thread_done)
 static uint64_t darwin_last_read, darwin_given, darwin_frames_done, darwin_writes_late;
 /*
  * Reads copying out of the ring now (camdev_read, which copies with darwin_lock let go): the ring is not freed
@@ -3407,6 +3912,7 @@ darwin_stop(const char *why)
 		(void)sensor_table("off");
 	}
 	darwin_sensor_on = false;
+	ois_down();
 	af_down();
 	/* (only when the paths were set up: a start that failed before them -- a PMIC that did not answer -- has no CSID mapped) */
 	if (csid_running || ife_running) {
@@ -3525,10 +4031,15 @@ darwin_start(void)
 	lck_mtx_unlock(&darwin_lock);
 	exposure_limits(&lines, &gain, &frame_lines);
 	darwin_sensor_on = true;
-	if (!sensor_table("on") || !exposure_write(lines, gain, frame_lines)) {
+	if (!sensor_table("on")) {
+		return false;
+	}
+	spin_us(2000);
+	if (!exposure_write(lines, gain, frame_lines)) {
 		return false;
 	}
 	af_up(darwin_source == SOURCE_SENSOR);
+	ois_up(darwin_source == SOURCE_SENSOR);
 	darwin_now.lines = darwin_next.lines = lines;
 	darwin_now.gain = darwin_next.gain = gain;
 	darwin_now.frame_lines = darwin_next.frame_lines = frame_lines;
@@ -3562,20 +4073,19 @@ darwin_session(void)
 	darwin_started_mode = darwin_mode_n;
 	darwin_longest_lines = darwin_now.frame_lines;
 	last_frame = darwin_ms();
-	blk_put(ife, "IFE", IFE_IRQ_CLEAR0, 0xffffffff, false);
-	blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
+	ife_sof_clear(0xffffffff);
 	lck_mtx_lock(&darwin_lock);
 	darwin_streaming = true;
 	darwin_last_read = darwin_ms();
 	lck_mtx_unlock(&darwin_lock);
-	while (!broken && darwin_open && darwin_switch_to == 0) {
+	while (!broken && !darwin_stopping && darwin_open && darwin_switch_to == 0) {
 		uint32_t top, bus;
 		uint64_t now;
 
 		wait_ms(1);
 		now = darwin_ms();
-		top = rd(ife + IFE_IRQ_STATUS0);
-		bus = rd(ife + BUS_IRQ_STATUS1);
+		top = ife_sof_status();
+		bus = ife_wm0_done_status();
 		if (!(top & RDI0_SOF) && !(bus & WM0_DONE)) {
 			/*
 			 * (no frame for 1.5 s, or for two frames' time where Darwin asked for frames that long: a frame length
@@ -3592,10 +4102,8 @@ darwin_session(void)
 			}
 			continue;
 		}
-		blk_put(ife, "IFE", IFE_IRQ_CLEAR0, top & RDI0_SOF, false);
-		blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
-		blk_put(ife, "IFE", BUS_IRQ_CLEAR1, bus & WM0_DONE, false);
-		blk_put(ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false);
+		ife_sof_clear(top & RDI0_SOF);
+		ife_bus_irq_clear1(bus & WM0_DONE);
 		lck_mtx_lock(&darwin_lock);
 		if (bus & WM0_DONE) {
 			uint32_t ping = rd(csid + CSID_RDI0_BYTES_PING), pong = rd(csid + CSID_RDI0_BYTES_PONG);
@@ -3636,8 +4144,7 @@ darwin_session(void)
 		if (top & RDI0_SOF) {
 			place_started(&writing, &next);
 			if (next >= 0) {
-				blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)(FRAME_ADDRESSES + (uint64_t)next * ring_place_bytes), false);
-				blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
+				ife_wm0_next((uint32_t)(FRAME_ADDRESSES + (uint64_t)next * ring_place_bytes));
 			}
 		}
 		bool ask = (bus & WM0_DONE) && darwin_ask.pending, focus = (bus & WM0_DONE) && darwin_ask.focus_pending;
@@ -3681,7 +4188,7 @@ darwin_session(void)
 			}
 		}
 	}
-	darwin_stop(broken ? "a fault" : !darwin_open ? "closed" : darwin_switch_to != 0 ? "another sensor asked for" : "nobody reads");
+	darwin_stop(broken ? "a fault" : darwin_stopping ? "the run is ending" : !darwin_open ? "closed" : darwin_switch_to != 0 ? "another sensor asked for" : "nobody reads");
 	return true;
 }
 
@@ -3778,7 +4285,7 @@ fake_session(void)
 	lck_mtx_unlock(&darwin_lock);
 	say("camera: the frames for Darwin: cam_fake's colour chart, %ux%u in %s's order, %u a second\n", darwin_mode->width, darwin_mode->height,
 	    hw->chip, fps);
-	while (darwin_open && darwin_switch_to == 0) {
+	while (!darwin_stopping && darwin_open && darwin_switch_to == 0) {
 		int p = -1;
 
 		wait_ms(1000 / fps);
@@ -3849,7 +4356,7 @@ darwin_res(void)
 static int
 camdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	if (broken) {
+	if (broken || darwin_stopping) {
 		return EIO;
 	}
 	darwin_open = true;
@@ -3882,7 +4389,7 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		wakeup(DARWIN_OPEN_CHANNEL);
 	}
 	for (;;) {
-		if (broken) {
+		if (broken || darwin_stopping) {
 			lck_mtx_unlock(&darwin_lock);
 			return EIO;
 		}
@@ -3942,6 +4449,8 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	f.upside_down = darwin_board()->cameras.sensors[hw_index].upside_down;
 	f.darwin_back = darwin_board()->cameras.darwin_sensor;
 	f.darwin_front = darwin_board()->cameras.darwin_front;
+	f.darwin_ultra_p1 = darwin_ultra_index == DARWIN_CAMERA_NONE ? 0 : (uint8_t)(darwin_ultra_index + 1);
+	f.darwin_macro_p1 = darwin_macro_index == DARWIN_CAMERA_NONE ? 0 : (uint8_t)(darwin_macro_index + 1);
 	lck_mtx_unlock(&darwin_lock);
 
 	error = uiomove((caddr_t)&f, (int)MIN(sizeof(f), (size_t)uio_resid(uio)), uio);
@@ -4118,8 +4627,9 @@ darwin_select(unsigned index, uint32_t mode_n)
 		for (uint32_t m = 0; m < ctab->modes; m++) {
 			const struct ctab_mode *o = &ctab_modes[m];
 			uint64_t pixels = (uint64_t)o->width * o->height;
+			uint32_t diff = o->width * 3 >= o->height * 4 ? o->width * 3 - o->height * 4 : o->height * 4 - o->width * 3;
 
-			if (o->width * 3 == o->height * 4 && darwin_mode_fits(o) && pixels > best) {
+			if (diff * 50 <= o->height * 4 && darwin_mode_fits(o) && pixels > best) {
 				best = pixels;
 				mode_n = m;
 			}
@@ -4182,16 +4692,16 @@ serve_darwin(void)
 		say("camera: /dev/darwin-camera: no frames in this run\n");
 		return;
 	}
-	while (!broken) {
+	while (!broken && !darwin_stopping) {
 		lck_mtx_lock(&darwin_lock);
-		while (!broken && !(darwin_open && darwin_wanted) && darwin_switch_to == 0) {
+		while (!broken && !darwin_stopping && !(darwin_open && darwin_wanted) && darwin_switch_to == 0) {
 			(void)msleep(DARWIN_OPEN_CHANNEL, &darwin_lock, PZERO, "darwin-camera-idle", NULL);
 		}
 		unsigned to = darwin_switch_to;
 
 		darwin_switch_to = 0;
 		lck_mtx_unlock(&darwin_lock);
-		if (broken) {
+		if (broken || darwin_stopping) {
 			break;
 		}
 		if (to != 0) {
@@ -4269,14 +4779,18 @@ look(void)
 	if (hw->vana.kind == DARWIN_SUPPLY_GPIO) {
 		show_pin(hw->vana.gpio, "the sensor's VANA switch");
 	}
-	if (!pgpio_found || pgpio_read(PGPIO_TYPE, &type) != NULL || pgpio_read(PGPIO_SUBTYPE, &subtype) != NULL ||
-	    pgpio_read(PGPIO_RT_STS, &sts) != NULL || !pgpio_read_all(regs)) {
-		say("camera: the PM8008i's reset GPIO cannot be read\n");
-		return;
+	if (PGPIO_IS_TLMM) {
+		show_pin(PGPIO_ID, "the PM8008i's reset");
+	} else {
+		if (!pgpio_found || pgpio_read(PGPIO_TYPE, &type) != NULL || pgpio_read(PGPIO_SUBTYPE, &subtype) != NULL ||
+		    pgpio_read(PGPIO_RT_STS, &sts) != NULL || !pgpio_read_all(regs)) {
+			say("camera: the PM8008i's reset GPIO cannot be read\n");
+			return;
+		}
+		say("camera: the PM8008i's reset GPIO: type 0x%02x subtype 0x%02x, at %u; vin 0x%02x pull 0x%02x mode 0x%02x "
+		    "source 0x%02x enable 0x%02x: %s\n", type, subtype, sts & 1, regs[0], regs[1], regs[2], regs[3], regs[4],
+		    pgpio_active(regs) ? "as Android's pm8008i_active (out of reset)" : "not as Android's pm8008i_active");
 	}
-	say("camera: the PM8008i's reset GPIO: type 0x%02x subtype 0x%02x, at %u; vin 0x%02x pull 0x%02x mode 0x%02x "
-	    "source 0x%02x enable 0x%02x: %s\n", type, subtype, sts & 1, regs[0], regs[1], regs[2], regs[3], regs[4],
-	    pgpio_active(regs) ? "as Android's pm8008i_active (out of reset)" : "not as Android's pm8008i_active");
 	if (!pm8008_get(PM8008_CHIP, REVID_BASE, revid, 4)) {
 		say("camera: the PM8008i does not answer (in reset, or its bus is not at rest)\n");
 		return;
@@ -4311,9 +4825,27 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 		    hw->name);
 		serve_darwin();
 		say("camera: done\n");
+		lck_mtx_lock(&darwin_lock);
+		darwin_thread_done = true;
+		wakeup(DARWIN_DONE_CHANNEL);
+		lck_mtx_unlock(&darwin_lock);
 		thread_terminate(current_thread());
 	}
-	wait_ms(secs * 1000);           /* (the system up first: nothing else is on these buses then) */
+	if (secs != 0) {
+		struct timespec ts = { .tv_sec = (time_t)secs, .tv_nsec = 0 };
+
+		lck_mtx_lock(&darwin_lock);
+		if (!darwin_stopping) {
+			(void)msleep((void *)(uintptr_t)&darwin_stopping, &darwin_lock, PZERO, "darwin-camera-wait", &ts);
+		}
+		if (darwin_stopping) {
+			darwin_thread_done = true;
+			wakeup(DARWIN_DONE_CHANNEL);
+			lck_mtx_unlock(&darwin_lock);
+			thread_terminate(current_thread());
+		}
+		lck_mtx_unlock(&darwin_lock);
+	}
 	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	gcc = ml_io_map(GCC_PHYS, 0x30000);
 	camcc = ml_io_map(CAMCC_PHYS, CAMCC_SIZE);
@@ -4348,6 +4880,10 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 		look();
 	}
 	say("camera: done\n");
+	lck_mtx_lock(&darwin_lock);
+	darwin_thread_done = true;
+	wakeup(DARWIN_DONE_CHANNEL);
+	lck_mtx_unlock(&darwin_lock);
 	thread_terminate(current_thread());
 }
 
@@ -4405,9 +4941,42 @@ darwin_camera_init(void)
 			keep_bytes = 0;
 		}
 	}
+	darwin_thread_started = true;
 	if (kernel_thread_start(camera_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	} else {
+		darwin_thread_started = false;
 	}
+}
+
+void
+darwin_camera_stop(void)
+{
+	uint64_t deadline;
+
+	if (level == 0 || !darwin_thread_started) {
+		return;
+	}
+	lck_mtx_lock(&darwin_lock);
+	darwin_stopping = true;
+	darwin_open = false;
+	darwin_wanted = false;
+	wakeup((void *)(uintptr_t)&darwin_stopping);
+	wakeup(DARWIN_OPEN_CHANNEL);
+	wakeup(&darwin_frames_done);
+	if (level == 5) {
+		deadline = darwin_ms() + 3000;
+		while (!darwin_thread_done && darwin_ms() < deadline) {
+			struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
+
+			(void)msleep(DARWIN_DONE_CHANNEL, &darwin_lock, PZERO, "darwin-camera-stop", &ts);
+		}
+		if (!darwin_thread_done) {
+			say("camera: stop timed out (broken=%d streaming=%d readers=%u)\n",
+			    broken ? 1 : 0, darwin_streaming ? 1 : 0, darwin_readers);
+		}
+	}
+	lck_mtx_unlock(&darwin_lock);
 }
 
 /* At the run's end and on a panic's way out: whatever was switched on, off. */

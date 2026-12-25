@@ -64,10 +64,15 @@ extern void loader_log_line(const char *line);     /* osfmk/arm64/loader_return.
 
 #if defined(GENERIC_PSCI_SMP)
 
+#define PSCI_VERSION            0x84000000u
+#define PSCI_CPU_SUSPEND        0xC4000001u
+#define PSCI_CPU_SUSPEND_32     0x84000001u
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
 #define PSCI_SYSTEM_RESET       0x84000009u
+#define PSCI_FEATURES           0x8400000Au
+#define PSCI_SET_SUSPEND_MODE   0x8400000Fu
 #define PSCI_AFFINITY_OFF       1
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
@@ -150,6 +155,181 @@ psci_error(int64_t status)
 	return (status <= 0 && status > -(int64_t)(sizeof(names) / sizeof(names[0]))) ? names[-status] : "?";
 }
 
+static uint32_t psci_idle_mode;
+static bool     psci_idle_ready;
+static uint64_t psci_idle_calls[MAX_CPUS];
+static uint64_t psci_idle_aborts;
+static uint64_t psci_idle_wakes;
+extern uint64_t gic_cpu_resume_count;
+
+#if !defined(DARWIN_HOST_TEST)
+#include <kern/simple_lock.h>
+static decl_simple_lock_data(, bc_lock);
+static uint64_t bc_deadline[MAX_CPUS];
+static uint64_t bc_earliest = UINT64_MAX;
+static uint64_t bc_min_residency;
+
+static void
+psci_bc_init(void)
+{
+	uint64_t freq = __builtin_arm_rsr64("CNTFRQ_EL0");
+
+	for (int c = 0; c < MAX_CPUS; c++) {
+		bc_deadline[c] = UINT64_MAX;
+	}
+	simple_lock_init(&bc_lock, 0);
+	bc_min_residency = freq * 5 / 1000;     /* >= 5 ms matches phone.dts min-residency-us */
+}
+
+uint64_t
+psci_smp_wake_expired(void)
+{
+	if (!psci_idle_ready || psci_idle_mode < 2) {
+		return UINT64_MAX;
+	}
+	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+	int me = cpu_number(), max_cpu = ml_get_max_cpu_number();
+	uint64_t now = ml_get_timebase(), soonest = UINT64_MAX;
+
+	simple_lock(&bc_lock, LCK_GRP_NULL);
+	for (int c = 0; c <= max_cpu && c < MAX_CPUS; c++) {
+		uint64_t dl = bc_deadline[c];
+
+		if (dl == UINT64_MAX) {
+			continue;
+		}
+		if (dl <= now) {
+			bc_deadline[c] = UINT64_MAX;
+			if (c != me && cpu_datap(c) != NULL) {
+				psci_idle_wakes++;
+				gic_v3_irq_signal(cpu_datap(c)->cpu_phys_id);
+			}
+		} else if (dl < soonest) {
+			soonest = dl;
+		}
+	}
+	bc_earliest = soonest;
+	simple_unlock(&bc_lock);
+	ml_set_interrupts_enabled(istate);
+	return soonest;
+}
+#else
+uint64_t psci_smp_wake_expired(void) { return UINT64_MAX; }
+static inline void psci_bc_init(void) {}
+#endif
+
+/*
+ * Boot-arg psci_idle=2: power-collapse idle secondary cores via PSCI_CPU_SUSPEND (0x40000004 rail-pc) with
+ * boot-CPU CNTV broadcast wakeups for cores whose deadline is >= 5 ms out or unbounded (UINT64_MAX).
+ */
+static void
+psci_smp_idle_init(void)
+{
+	uint32_t idle = 0;
+
+	PE_parse_boot_argn("psci_idle", &idle, sizeof(idle));
+	if (idle < 2) {
+		return;
+	}
+	int64_t ver = psci_call(PSCI_VERSION, 0, 0, 0);
+	int64_t f64 = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
+	int64_t f32 = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND_32, 0, 0);
+	int64_t fmode = psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
+	char line[160];
+
+	snprintf(line, sizeof(line),
+	    "darwin: psci: version %d.%d (0x%llx), CPU_SUSPEND64 %lld (%#llx) 32 %lld (%#llx), SET_SUSPEND_MODE %lld\n",
+	    (int)((ver >> 16) & 0xffff), (int)(ver & 0xffff), (unsigned long long)ver,
+	    (long long)f64, (unsigned long long)f64, (long long)f32, (unsigned long long)f32, (long long)fmode);
+	loader_log_line(line);
+	if (f64 >= 0 || f32 >= 0) {
+		psci_bc_init();
+		psci_idle_mode = idle;
+		psci_idle_ready = true;
+	}
+}
+
+void
+psci_smp_cpu_idle(void)
+{
+#if !defined(DARWIN_HOST_TEST)
+	int cpu = cpu_number();
+
+	if (psci_idle_ready && psci_idle_mode >= 2 && !os_atomic_load(&psci_smp_stopping, acquire) &&
+	    cpu >= 0 && cpu < MAX_CPUS) {
+		int boot_cpu = psci_smp_boot_cpu();
+		cpu_data_t *cdp = getCpuDatap();
+
+		if (cpu != boot_cpu) {
+			uint64_t pop = cdp->rtcPop;
+			uint64_t now = ml_get_timebase();
+
+			if (pop == UINT64_MAX || (pop > now && (pop - now) >= bc_min_residency)) {
+				uint64_t entry = psci_smp_loader_entry ? psci_smp_loader_entry :
+				    ml_static_vtop((vm_offset_t)&LowResetVectorBase);
+				bool poke_boot = false;
+
+				simple_lock(&bc_lock, LCK_GRP_NULL);
+				bc_deadline[cpu] = pop;
+				if (pop != UINT64_MAX && pop < bc_earliest) {
+					bc_earliest = pop;
+					poke_boot = true;
+				}
+				simple_unlock(&bc_lock);
+				if (poke_boot && cpu_datap(boot_cpu) != NULL) {
+					gic_v3_irq_signal(cpu_datap(boot_cpu)->cpu_phys_id);
+				}
+
+				CleanPoC_DcacheRegion((vm_offset_t)cdp, sizeof(cpu_data_t));
+				__builtin_arm_dsb(DSB_SY);
+				psci_idle_calls[cpu]++;
+				(void)psci_call(PSCI_CPU_SUSPEND, 0x40000004u, entry, 0);
+				simple_lock(&bc_lock, LCK_GRP_NULL);
+				bc_deadline[cpu] = UINT64_MAX;
+				simple_unlock(&bc_lock);
+				os_atomic_inc(&psci_idle_aborts, relaxed);
+				return;
+			}
+		} else {
+			/* Boot CPU handles WFI + acts as broadcast timer for sleeping secondary cores. */
+			uint64_t soonest = psci_smp_wake_expired();
+			uint64_t orig_cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
+			uint64_t orig_ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
+
+			if (soonest != UINT64_MAX && (cdp->rtcPop == UINT64_MAX || soonest < orig_cval)) {
+				__builtin_arm_wsr64("CNTV_CVAL_EL0", soonest);
+				__builtin_arm_wsr64("CNTV_CTL_EL0", 1);
+				__builtin_arm_isb(ISB_SY);
+				__builtin_arm_wfi();
+				__builtin_arm_wsr64("CNTV_CVAL_EL0", orig_cval);
+				__builtin_arm_wsr64("CNTV_CTL_EL0", orig_ctl);
+				__builtin_arm_isb(ISB_SY);
+			} else {
+				__builtin_arm_wfi();
+			}
+			(void)psci_smp_wake_expired();
+			return;
+		}
+	}
+#endif
+	__builtin_arm_wfi();
+}
+
+void
+psci_smp_cpu_idle_exit(void)
+{
+	gic_v3_irq_cpu_resume();
+#if !defined(DARWIN_HOST_TEST)
+	int cpu = cpu_number();
+
+	if (psci_idle_ready && psci_idle_mode >= 2 && cpu >= 0 && cpu < MAX_CPUS) {
+		simple_lock(&bc_lock, LCK_GRP_NULL);
+		bc_deadline[cpu] = UINT64_MAX;
+		simple_unlock(&bc_lock);
+	}
+#endif
+}
+
 void
 psci_smp_init(void)
 {
@@ -175,6 +355,7 @@ psci_smp_init(void)
 		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
 		loader_log_line(line);
 	}
+	psci_smp_idle_init();
 }
 
 /* A processor other than the boot processor says how far it has come. */
@@ -454,6 +635,18 @@ psci_smp_stop_others(void)
 		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF) {
 			psci_smp_note(" did not stop: it is left running\n", cpu);
 		}
+	}
+	if (psci_idle_mode >= 2) {
+		uint64_t total = 0;
+		for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
+			total += psci_idle_calls[cpu];
+		}
+		char line[160];
+		snprintf(line, sizeof(line), "darwin: psci: idle mode %u total=%llu aborts=%llu wakes=%llu resets=%llu\n",
+		    psci_idle_mode, (unsigned long long)total, (unsigned long long)psci_idle_aborts,
+		    (unsigned long long)psci_idle_wakes,
+		    (unsigned long long)__atomic_load_n(&gic_cpu_resume_count, __ATOMIC_RELAXED));
+		loader_log_line(line);
 	}
 }
 

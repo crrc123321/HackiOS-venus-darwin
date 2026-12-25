@@ -33,6 +33,7 @@ i2c_gpio_line(unsigned pin, bool high)
 {
 	wr(GPIO_IO(pin), 0);
 	wr(GPIO_CFG(pin), CFG_PULL_UP | (high ? 0 : CFG_OUTPUT));
+	(void)rd(GPIO_CFG(pin));
 }
 
 static inline bool
@@ -42,10 +43,24 @@ i2c_gpio_level(unsigned pin)
 }
 
 static inline void
+i2c_gpio_scl_high(const struct i2c_gpio *bus)
+{
+	i2c_gpio_line(bus->scl, true);
+	for (unsigned stretched = 0; !i2c_gpio_level(bus->scl) && stretched < 2000; stretched++) {
+		i2c_gpio_half_bit();    /* (a device may hold the clock low until it is ready) */
+	}
+}
+
+static inline void
 i2c_gpio_start(const struct i2c_gpio *bus)
 {
+	/*
+	 * Ensure SCL low and SDA release/setup hold times (t_LOW, t_SU;STA) before
+	 * raising SCL on a repeated START immediately following an ACK bit.
+	 */
 	i2c_gpio_line(bus->sda, true);
-	i2c_gpio_line(bus->scl, true);
+	i2c_gpio_half_bit();
+	i2c_gpio_scl_high(bus);
 	i2c_gpio_half_bit();
 	i2c_gpio_line(bus->sda, false);
 	i2c_gpio_half_bit();
@@ -58,7 +73,7 @@ i2c_gpio_stop(const struct i2c_gpio *bus)
 {
 	i2c_gpio_line(bus->sda, false);
 	i2c_gpio_half_bit();
-	i2c_gpio_line(bus->scl, true);
+	i2c_gpio_scl_high(bus);
 	i2c_gpio_half_bit();
 	i2c_gpio_line(bus->sda, true);
 	i2c_gpio_half_bit();
@@ -72,13 +87,11 @@ i2c_gpio_bit(const struct i2c_gpio *bus, bool out)
 
 	i2c_gpio_line(bus->sda, out);
 	i2c_gpio_half_bit();
-	i2c_gpio_line(bus->scl, true);
-	for (unsigned stretched = 0; !i2c_gpio_level(bus->scl) && stretched < 100; stretched++) {
-		i2c_gpio_half_bit();    /* (a device may hold the clock low until it is ready) */
-	}
+	i2c_gpio_scl_high(bus);
 	i2c_gpio_half_bit();
 	in = i2c_gpio_level(bus->sda);
 	i2c_gpio_line(bus->scl, false);
+	i2c_gpio_half_bit();
 	return in;
 }
 

@@ -749,11 +749,39 @@ hc_poller(__unused void *arg, __unused wait_result_t wr)
  * request under iOS's load (a 4 KB read 7 ms, against the tenth of that the flash takes) -- they look longer.
  */
 static int
+hc_check_response(struct hc_slot *s, const char *what, bool tur)
+{
+	volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
+	uint32_t ocs = s->utrd[2] & 0xff;
+
+	if (ocs != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[3] != s->number || r[6] != 0 ||
+	    (r[7] != 0 && !(tur && r[7] == 0x02))) {
+		/* sense data follows the 32 bytes of the header: its length (2), then the fixed format */
+		hc_say("ufs: native: slot %u (%s): OCS %x, response %02x tag %02x, response %02x status %02x, "
+		    "sense key %x asc %02x ascq %02x\n", s->number, what, ocs, r[0], r[3], r[6], r[7],
+		    r[34 + 2] & 0x0f, r[34 + 12], r[34 + 13]);
+		if (!tur) {
+			os_atomic_inc(&hc_errors, relaxed);
+		}
+		return EIO;
+	}
+	/* a good status, and the device moved fewer bytes than were asked for (or more): the rest of the buffer is the last
+	 * read's, not this one's -- the response's underflow and overflow flags, and its residual count */
+	if (!tur && ((r[1] & (UPIU_FLAG_UNDERFLOW | UPIU_FLAG_OVERFLOW)) != 0 || (r[12] | r[13] | r[14] | r[15]) != 0)) {
+		hc_say("ufs: native: slot %u (%s): the device moved %s bytes than asked for (flags %02x, residual %u): not taken\n",
+		    s->number, what, (r[1] & UPIU_FLAG_OVERFLOW) ? "more" : "fewer", r[1],
+		    (uint32_t)r[12] << 24 | (uint32_t)r[13] << 16 | (uint32_t)r[14] << 8 | r[15]);
+		os_atomic_inc(&hc_errors, relaxed);
+		return EIO;
+	}
+	return 0;
+}
+
+static int
 hc_complete_spin(struct hc_slot *s, const char *what, bool tur, uint32_t spin_us)
 {
 	uint64_t started = mach_absolute_time(), us;
-	volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
-	uint32_t ocs, bit = 1u << s->number;
+	uint32_t bit = 1u << s->number;
 	uint32_t spin = spin_us != 0 ? spin_us : hc_spin_us;
 
 	uint64_t polls = 1;
@@ -792,28 +820,7 @@ hc_complete_spin(struct hc_slot *s, const char *what, bool tur, uint32_t spin_us
 	if (!tur) {
 		os_atomic_add(&hc_wait_us, hc_us_since(started), relaxed);
 	}
-	ocs = s->utrd[2] & 0xff;
-	if (ocs != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[3] != s->number || r[6] != 0 ||
-	    (r[7] != 0 && !(tur && r[7] == 0x02))) {
-		/* sense data follows the 32 bytes of the header: its length (2), then the fixed format */
-		hc_say("ufs: native: slot %u (%s): OCS %x, response %02x tag %02x, response %02x status %02x, "
-		    "sense key %x asc %02x ascq %02x\n", s->number, what, ocs, r[0], r[3], r[6], r[7],
-		    r[34 + 2] & 0x0f, r[34 + 12], r[34 + 13]);
-		if (!tur) {
-			os_atomic_inc(&hc_errors, relaxed);
-		}
-		return EIO;
-	}
-	/* a good status, and the device moved fewer bytes than were asked for (or more): the rest of the buffer is the last
-	 * read's, not this one's -- the response's underflow and overflow flags, and its residual count */
-	if (!tur && ((r[1] & (UPIU_FLAG_UNDERFLOW | UPIU_FLAG_OVERFLOW)) != 0 || (r[12] | r[13] | r[14] | r[15]) != 0)) {
-		hc_say("ufs: native: slot %u (%s): the device moved %s bytes than asked for (flags %02x, residual %u): not taken\n",
-		    s->number, what, (r[1] & UPIU_FLAG_OVERFLOW) ? "more" : "fewer", r[1],
-		    (uint32_t)r[12] << 24 | (uint32_t)r[13] << 16 | (uint32_t)r[14] << 8 | r[15]);
-		os_atomic_inc(&hc_errors, relaxed);
-		return EIO;
-	}
-	return 0;
+	return hc_check_response(s, what, tur);
 }
 
 static int
@@ -1221,6 +1228,118 @@ ufshc_flush(uint8_t lun)
 	}
 	if (e != ETIMEDOUT) {
 		hc_give(s);
+	}
+	return e;
+}
+
+/*
+ * Lockless, sleep-free polled command runner using SLOT_PROOF (never in hc_free) for panic / return-time
+ * raw log flushing after interrupts are disabled and mutexes/msleep are unavailable.
+ */
+static int
+hc_polled_run(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes, const char *what, uint32_t timeout_us)
+{
+	uint32_t bit = 1u << s->number;
+	boolean_t istate;
+	uint64_t t;
+	bool ok;
+	int e;
+
+	if ((hc_retired & bit) != 0) {
+		return ENXIO;
+	}
+	for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLDBR) & bit) != 0 && hc_us_since(t) < timeout_us;) {
+		__builtin_arm_yield();
+	}
+	if ((hc_read(UFSHC_UTRLDBR) & bit) != 0) {
+		return ETIMEDOUT;
+	}
+	if (bytes != 0) {
+		FlushPoC_DcacheRegion((vm_offset_t)s->data, bytes);
+	}
+	e = hc_place(s, c, bytes);
+	if (e != 0) {
+		return e;
+	}
+	istate = ml_set_interrupts_enabled(FALSE);
+	ok = hc_in && hc_proven && !hc_closed && !hc_dead && *hc_loader.take_back == 0 &&
+	    hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
+	    (hc_read(UFSHC_UTRLRSR) & 1) != 0 && (hc_read(UFSHC_UTRLDBR) & bit) == 0;
+	if (ok) {
+		hc_write(UFSHC_UTRLDBR, bit);
+	}
+	ml_set_interrupts_enabled(istate);
+	if (!ok) {
+		return ENXIO;
+	}
+	for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLDBR) & bit) != 0 && hc_us_since(t) < timeout_us;) {
+		__builtin_arm_yield();
+	}
+	if ((hc_read(UFSHC_UTRLDBR) & bit) != 0) {
+		return ETIMEDOUT;
+	}
+	darwin_barrier();
+	return hc_check_response(s, what, false);
+}
+
+int
+ufshc_write_polled(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
+{
+	struct hc_slot *s = &hc_slots[SLOT_PROOF];
+	uint32_t per = hc_slot_buffer / BLOCK;
+	uint64_t started = mach_absolute_time();
+
+	if (!ufshc_can_write() || s->data == NULL) {
+		return ENXIO;
+	}
+	if (offset % BLOCK != 0 || len % BLOCK != 0) {
+		return EINVAL;
+	}
+	while (len > 0) {
+		uint64_t first = offset / BLOCK, blocks = len / BLOCK;
+		struct hc_cmd c;
+		char what[56];
+		int e;
+
+		if (blocks > per) {
+			blocks = per;
+		}
+		if (first + blocks > 0xffffffffULL) {
+			return EINVAL;
+		}
+		memcpy(s->data, src, (size_t)blocks * BLOCK);
+		hc_make_write(&c, lun, (uint8_t)s->number, (uint32_t)first, (uint32_t)blocks);
+		snprintf(what, sizeof(what), "a polled write of LUN %u, blocks %u..%u", lun,
+		    (uint32_t)first, (uint32_t)(first + blocks - 1));
+		e = hc_polled_run(s, &c, (uint32_t)blocks * BLOCK, what, 2000000U);
+		if (e != 0) {
+			os_atomic_inc(&hc_write_errors, relaxed);
+			return e;
+		}
+		os_atomic_inc(&hc_writes, relaxed);
+		os_atomic_add(&hc_write_bytes, blocks * BLOCK, relaxed);
+		offset += blocks * BLOCK;
+		src += blocks * BLOCK;
+		len -= blocks * BLOCK;
+	}
+	os_atomic_add(&hc_write_wait_us, hc_us_since(started), relaxed);
+	return 0;
+}
+
+int
+ufshc_flush_polled(uint8_t lun)
+{
+	struct hc_slot *s = &hc_slots[SLOT_PROOF];
+	struct hc_cmd c;
+	int e;
+
+	if (!ufshc_can_write()) {
+		return ENXIO;
+	}
+	hc_make_sync(&c, lun, (uint8_t)s->number);
+	e = hc_polled_run(s, &c, 0, "SYNCHRONIZE CACHE (polled)", 5000000U);
+	if (e == 0) {
+		os_atomic_inc(&hc_flushes, relaxed);
 	}
 	return e;
 }
@@ -1685,7 +1804,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		s->utrd = (volatile uint32_t *)(area + 32 * i);
 		s->ucd = (volatile uint32_t *)(area + loader->ucd_offset + i * loader->ucd_size);
 		s->ucd_pa = loader->area_pa + loader->ucd_offset + i * loader->ucd_size;
-		if (i >= 1 && i <= slots) {
+		if (i <= slots) {
 			vm_offset_t data = 0;
 
 			if (kmem_alloc_contig(kernel_map, &data, round_page(hc_slot_buffer), PAGE_MASK, 0, 0,

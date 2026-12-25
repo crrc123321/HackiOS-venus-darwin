@@ -371,10 +371,10 @@ fb_command(char *cmd)
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem log")) {
 			if (busy) {
-				compose_live_log(running_live, running_slide);
-			} else {
-				compose_logs(NULL, 0);
+				fb_reply("FAIL", "no live USB log; use bench fetchlog");
+				return;
 			}
+			compose_logs(NULL, 0);
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "reboot-bootloader") || starts_with(cmd, "oem reboot-bootloader")) {
 			/*

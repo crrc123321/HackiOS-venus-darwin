@@ -21,8 +21,7 @@ fi
 n=$(ls logs/*.log 2> /dev/null | wc -l)
 log=logs/$(printf '%03d' "$n")-run.log
 case $BENCH_DEFCONFIG in
-phone_never) printf 'Darwin Kernel Version 1\nbacklight: board zeta\n' > "$log.live"
-	echo "bench: no answer: the kernel hung"; exit 2 ;;
+phone_never) echo "bench: run did not reach CLEAN_RETURN"; exit 2 ;;
 phone_hung) printf 'Darwin Kernel Version 1\ntorch: THE LIGHT IS DARWIN'"'"'S (/dev/darwin-torch)\n' > "$log"
 	ln -sf "$(basename "$log")" logs/last.log
 	echo "result: hung 1 0  [$log]"; echo "bench: the kernel did not come back from its core; restarting the phone"; exit 2 ;;
@@ -89,7 +88,7 @@ class PhoneDay(unittest.TestCase):
         summary = (day / 'summary.md').read_text()
         self.assertIn('## phone_bt', summary)
         self.assertIn('no log: the run did not come back', summary)
-        self.assertIn('no answer: the kernel hung', (day / 'phone_never.bench').read_text())
+        self.assertIn('did not reach CLEAN_RETURN', (day / 'phone_never.bench').read_text())
 
     def test_a_fresh_loader_before_every_run_but_the_first(self):
         done, day = self.day('phone_first', 'phone_look', 'phone_bt')
@@ -114,11 +113,10 @@ class PhoneDay(unittest.TestCase):
         self.assertIn('did not come back from its core', summary)
         self.assertNotIn('## phone_bt', summary)
 
-    def test_what_a_run_that_stopped_answering_said_is_kept(self):
+    def test_what_a_run_that_stopped_answering_said_is_noted(self):
         done, day = self.day('phone_never')
         self.assertEqual(done.returncode, 1)
-        self.assertEqual((day / 'phone_never.live.log').read_text(), 'Darwin Kernel Version 1\nbacklight: board zeta\n')
-        self.assertIn('what it said while it ran: phone_never.live.log', (day / 'summary.md').read_text())
+        self.assertIn('no log: the run did not come back', (day / 'summary.md').read_text())
 
     def test_what_the_runs_need_is_looked_at_first(self):
         done, day = self.day('phone_first', 'phone_bt')

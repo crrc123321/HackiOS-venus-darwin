@@ -94,6 +94,7 @@ struct bl_profile {
 	uint32_t dsi;                   /* the DSI controller's registers (dt: mdss_dsi0 "dsi_ctrl") */
 	uint32_t raw_min, raw_max;      /* the panel's numbers: qcom,mdss-dsi-bl-min-level, -max-level (without HBM) */
 	uint32_t raw_restore;           /* what the panel is left at for the loader (qcom,mdss-brightness-init-level) */
+	uint32_t als_scale;             /* ambient-lux multiplier before auto-brightness curve (0: 1) */
 	uint8_t bytes;                  /* 0x51 takes 1 or 2 bytes */
 	bool little_endian;             /* (2 bytes) least significant first: no qcom,mdss-dsi-bl-inverted-dbv */
 	bool video_mode;                /* a video-mode panel: commands go between frames */
@@ -134,6 +135,7 @@ bl_choose(void)
 		profile.raw_min = board->backlight.raw_min;
 		profile.raw_max = board->backlight.raw_max;
 		profile.raw_restore = board->backlight.raw_restore;
+		profile.als_scale = board->backlight.als_scale;
 		profile.bytes = board->backlight.bytes;
 		profile.little_endian = board->backlight.lsb_first != 0;
 		profile.video_mode = board->backlight.video_mode != 0;
@@ -158,6 +160,9 @@ bl_choose(void)
 	}
 	if (PE_parse_boot_argn("bl_max", &value, sizeof(value))) {
 		profile.raw_max = value;
+	}
+	if (PE_parse_boot_argn("bl_als_scale", &value, sizeof(value))) {
+		profile.als_scale = value;
 	}
 	if (PE_parse_boot_argn("bl_bytes", &value, sizeof(value))) {
 		profile.bytes = (uint8_t)value;
@@ -379,7 +384,7 @@ static uint32_t found_dma_control;
 static bool
 dcs_send(uint32_t raw)
 {
-	uint32_t words[4], length = 0, control, dma_control;
+	uint32_t words[4], length = 0, control, dma_control, clk_ctrl;
 	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
 	bool sent, error;
 	uint64_t began = now_us();
@@ -394,6 +399,8 @@ dcs_send(uint32_t raw)
 		broken = true;
 		return false;
 	}
+	clk_ctrl = rd(dsi + 0x11c);
+	wr(dsi + 0x11c, clk_ctrl | (0x23fU | (1U << 8) | (1U << 9) | (1U << 11) | (1U << 21)));
 	if (profile.video_mode) {
 		/* between two frames: the end of one, then the command in the blanking after it */
 		int_clear(INT_VIDEO_DONE);
@@ -430,7 +437,7 @@ dcs_send(uint32_t raw)
 		wr(dsi + DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, words[i]);
 	}
 	dma_control = found_dma_control;
-	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) | DMA_CTRL_EMBEDDED);
+	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~DMA_CTRL_BROADCAST) | DMA_CTRL_EMBEDDED);
 	wr(dsi + DSI_DMA_CMD_LENGTH, length);
 	wr(dsi + DSI_CMD_MODE_DMA_SW_TRIGGER, 1);
 	sent = int_wait(INT_CMD_DMA_DONE, 20000);
@@ -440,6 +447,7 @@ dcs_send(uint32_t raw)
 	delay(1);
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
 	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, dma_control);
+	wr(dsi + 0x11c, clk_ctrl);
 	if (!found_cmd_mode) {
 		wr(dsi + DSI_CTRL, rd(dsi + DSI_CTRL) & ~DSI_CTRL_CMD_MODE);
 	}
@@ -537,11 +545,20 @@ apply_dark(void)
 
 #define TICK_MS         50
 
+static uint32_t
+bl_curve_lux(uint32_t millilux)
+{
+	uint32_t scale = profile.als_scale ? profile.als_scale : 1;
+	uint64_t scaled = (uint64_t)millilux * scale;
+
+	return scaled > UINT32_MAX ? UINT32_MAX : (uint32_t)scaled;
+}
+
 static void
 bl_thread(__unused void *argument, __unused wait_result_t result)
 {
 	uint32_t now = user_level << 10;        /* in 1024ths of a level */
-	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
+	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(bl_curve_lux(ambient_mlx), auto_offset) : user_level;
 	bool dark = false;
 	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
 
@@ -552,9 +569,10 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		 * and the next turn sees it).
 		 */
 		uint32_t seen = pokes, on = power, cap = thermal_cap, lux = ambient_mlx, goal, want;
+		uint32_t curve_lux = bl_curve_lux(lux);
 		bool by_hand = automatic == 0;
 
-		want = by_hand ? user_level : bl_auto_target(lux, auto_offset);
+		want = by_hand ? user_level : bl_auto_target(curve_lux, auto_offset);
 		if (on == 0) {
 			/* dark once the panel was told; until then tried again every tick (no use once broken) */
 			if (!dark) {
@@ -677,7 +695,7 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		user_level = value;
 		if (automatic) {
 			/* by hand while automatic: the curve moves by the difference */
-			auto_offset = (int32_t)value - (int32_t)bl_auto_level(ambient_mlx);
+			auto_offset = (int32_t)value - (int32_t)bl_auto_level(bl_curve_lux(ambient_mlx));
 		}
 	} else if (arg1 == &automatic) {
 		value = value != 0;

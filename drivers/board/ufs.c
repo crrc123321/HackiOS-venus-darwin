@@ -55,6 +55,7 @@
 #include <vm/memory_types.h>
 #include "kernel.h"
 #include "ufshc.h"
+#include "rawlog.h"
 
 #include "board.h"             /* storage { }: the one partition a write may reach */
 
@@ -82,12 +83,12 @@
 #define UFS_DARWIN_BLOCKS  (UFS_OWN ? darwin_board()->storage.blocks : 0)
 /*
  * The data volume of iOS (an APFS container, written by fs/apfs): darwin's blocks from UFS_VAR_FIRST to its
- * end, given out as /dev/ufs_darwin_var and /dev/rufs_darwin_var with ufs_write=1 -- past var_store's two slots
- * (blocks 2097152..3145727), from 12 GiB: 8 GiB of a partition of 20. Its writes go through this kernel's own driver
- * into that window and nowhere else (ufshc_set_write_window), or, when that driver is not in, through the loader as
- * /dev/rufs_darwin's do.
+ * end, given out as /dev/ufs_darwin_var and /dev/rufs_darwin_var with ufs_write=1 (starting at 12 GiB).
+ * Immediately preceding it, blocks [UFS_LOG_FIRST .. UFS_VAR_FIRST) (24576 blocks = 96 MiB) hold the
+ * raw circular kernel log written directly by this kernel's UFS driver into [UFS_LOG_FIRST, darwin_end).
  */
 #define UFS_VAR_FIRST      3145728ULL
+#define UFS_LOG_FIRST      (UFS_VAR_FIRST - RAW_LOG_BLOCKS)
 
 /* iokit/Kernel/BoardMedia.cpp: an IOMedia "disk0" of BYTES */
 extern int darwin_media_publish(const char *bsd_name, uint64_t bytes, uint32_t block_size, int major, int minor);
@@ -229,7 +230,7 @@ static LCK_MTX_DECLARE(ufs_write_mtx, &ufs_lck_grp);
 #define VAR_SAVE_IDLE      1
 #define VAR_SAVE_WANTED    2
 #define VAR_SAVE_DONE      3
-#define VAR_SAVE_MS        20000        /* at most this long on the way out (var_save_ms=N) */
+#define VAR_SAVE_MS        25000        /* at most this long on the way out (var_save_ms=N) */
 
 static volatile int ufs_var_save = VAR_SAVE_NONE;
 static int ufs_var_busy_pid;
@@ -682,9 +683,11 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 	if (len == 0 || offset % nbs != 0 || len % nbs != 0) {
 		return EINVAL;          /* whole blocks only: nothing is read before a write */
 	}
-	if (offset / nbs < UFS_WRITE_FIRST || offset > ufs_part_bytes(part) ||
-	    len > ufs_part_bytes(part) - offset) {
-		/* the Darwin volume, the cryptexes, and anything past the partition's end: never */
+	uint64_t blk_first = offset / nbs, blk_end = blk_first + len / nbs;
+	if (blk_first < UFS_WRITE_FIRST || offset > ufs_part_bytes(part) ||
+	    len > ufs_part_bytes(part) - offset ||
+	    (blk_end > UFS_LOG_FIRST && blk_first < UFS_VAR_FIRST)) {
+		/* the Darwin volume, the cryptexes, the 96 MiB raw log ring, and anything past the partition's end: never */
 		ufs_write_refused++;
 		return EROFS;
 	}
@@ -752,7 +755,8 @@ ufs_write_restore(void)
 static uint32_t ufs_var_bsize = 4096;            /* what the device is counted in (spec_open sets 512, then back) */
 static bool ufs_var_native;                     /* this kernel's own driver writes the window */
 static uint8_t ufs_var_lun;
-static uint64_t ufs_var_lba;                    /* the window's first block on its unit */
+static uint64_t ufs_log_lba;                    /* the 96 MiB raw log window's first block on its unit */
+static uint64_t ufs_var_lba;                    /* the data volume window's first block on its unit */
 static uint64_t ufs_var_writes, ufs_var_write_bytes, ufs_var_flushes, ufs_var_reads, ufs_var_read_bytes;
 static uint64_t ufs_var_loader_writes;          /* of the writes, those that went through the loader */
 static LCK_MTX_DECLARE(ufs_var_mtx, &ufs_lck_grp);      /* a block read, patched and written: one at a time */
@@ -816,6 +820,196 @@ ufs_var_flush(void)
 		os_atomic_inc(&ufs_var_flushes, relaxed);
 	}
 	return error == ENXIO ? 0 : error;
+}
+
+/* ---- 96 MiB raw circular kernel log on darwin [UFS_LOG_FIRST .. UFS_VAR_FIRST) ---- */
+
+static uint64_t raw_log_writes, raw_log_bytes, raw_log_seq, raw_log_drops;
+static uint64_t raw_log_cursor, raw_log_written;
+static struct raw_log_header raw_log_hdr;
+static uint8_t raw_log_tail_blk[RAW_LOG_BLOCK_SIZE];
+static uint8_t raw_log_stage_buf[256u << 10];
+static LCK_MTX_DECLARE(raw_log_mtx, &ufs_lck_grp);
+static bool raw_log_started, raw_log_ready;
+static volatile bool raw_log_stopping, raw_log_stopped;
+
+SYSCTL_QUAD(_kern_darwin, OID_AUTO, raw_log_writes, CTLFLAG_RD | CTLFLAG_LOCKED, &raw_log_writes,
+    "writes into the 96 MiB raw kernel log area");
+SYSCTL_QUAD(_kern_darwin, OID_AUTO, raw_log_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &raw_log_bytes,
+    "monotonic kernel log bytes written to the 96 MiB raw log area");
+SYSCTL_QUAD(_kern_darwin, OID_AUTO, raw_log_seq, CTLFLAG_RD | CTLFLAG_LOCKED, &raw_log_seq,
+    "boot sequence number of the current 96 MiB raw log session");
+SYSCTL_QUAD(_kern_darwin, OID_AUTO, raw_log_drops, CTLFLAG_RD | CTLFLAG_LOCKED, &raw_log_drops,
+    "bytes dropped from the 2 MiB RAM staging ring before flushing to flash");
+
+static int
+raw_log_write_area(bool polled, uint64_t off, const uint8_t *src, uint64_t len)
+{
+	if (len == 0) {
+		return 0;
+	}
+	if (off > RAW_LOG_BLOCKS * RAW_LOG_BLOCK_SIZE ||
+	    len > RAW_LOG_BLOCKS * RAW_LOG_BLOCK_SIZE - off) {
+		return EROFS;
+	}
+	if (polled) {
+		return ufshc_write_polled(ufs_var_lun, ufs_log_lba * 4096 + off, src, len);
+	}
+	return ufshc_write(ufs_var_lun, ufs_log_lba * 4096 + off, src, len);
+}
+
+static int
+raw_log_flush_ring(bool polled, bool finalize, bool is_panic)
+{
+	bool wrote_any = false;
+	int err = 0;
+
+	if (!ufs_var_native || !ufshc_can_write()) {
+		return ENXIO;
+	}
+
+	/* Drain up to 4 MiB per call in background mode, or drain completely on finalize/panic. */
+	for (uint32_t iter = 0; finalize || iter < 16; iter++) {
+		uint64_t next_cursor = raw_log_cursor;
+		uint64_t dropped = 0;
+		size_t pos_in_blk = (size_t)(raw_log_written % RAW_LOG_BLOCK_SIZE);
+		size_t avail = sizeof(raw_log_stage_buf) - pos_in_blk;
+		size_t n, span, padded, ring_off, first_part;
+
+		if (pos_in_blk > 0) {
+			memcpy(raw_log_stage_buf, raw_log_tail_blk, pos_in_blk);
+		}
+		n = darwin_raw_log_copy(&next_cursor, raw_log_stage_buf + pos_in_blk, avail, NULL, &dropped);
+		raw_log_drops = dropped;
+		if (n == 0) {
+			break;
+		}
+		span = pos_in_blk + n;
+		padded = ((span + RAW_LOG_BLOCK_SIZE - 1) / RAW_LOG_BLOCK_SIZE) * RAW_LOG_BLOCK_SIZE;
+		if (padded > span) {
+			memset(raw_log_stage_buf + span, 0, padded - span);
+		}
+		ring_off = (size_t)((raw_log_written - pos_in_blk) % RAW_LOG_DATA_BYTES);
+		first_part = RAW_LOG_DATA_BYTES - ring_off;
+		if (first_part >= padded) {
+			err = raw_log_write_area(polled, RAW_LOG_BLOCK_SIZE + ring_off, raw_log_stage_buf, padded);
+		} else {
+			err = raw_log_write_area(polled, RAW_LOG_BLOCK_SIZE + ring_off, raw_log_stage_buf, first_part);
+			if (err == 0) {
+				err = raw_log_write_area(polled, RAW_LOG_BLOCK_SIZE, raw_log_stage_buf + first_part, padded - first_part);
+			}
+		}
+		if (err != 0) {
+			break;
+		}
+		raw_log_cursor = next_cursor;
+		raw_log_written += n;
+		pos_in_blk = (size_t)(raw_log_written % RAW_LOG_BLOCK_SIZE);
+		if (pos_in_blk > 0) {
+			memcpy(raw_log_tail_blk, raw_log_stage_buf + span - pos_in_blk, pos_in_blk);
+		}
+		os_atomic_inc(&raw_log_writes, relaxed);
+		raw_log_bytes = raw_log_written;
+		wrote_any = true;
+		if (n < avail) {
+			break;
+		}
+	}
+
+	if (wrote_any || finalize) {
+		raw_log_hdr.write_bytes = raw_log_written;
+		if (raw_log_written > RAW_LOG_DATA_BYTES) {
+			raw_log_hdr.flags |= RAW_LOG_FLAG_WRAPPED;
+		}
+		if (finalize) {
+			raw_log_hdr.flags &= ~RAW_LOG_FLAG_ACTIVE;
+			raw_log_hdr.flags |= is_panic ? RAW_LOG_FLAG_PANIC : RAW_LOG_FLAG_CLEAN_RETURN;
+		}
+		raw_log_hdr.header_crc32 = raw_log_header_compute_crc(&raw_log_hdr);
+		err = raw_log_write_area(polled, 0, (const uint8_t *)&raw_log_hdr, sizeof(raw_log_hdr));
+		if (err == 0) {
+			os_atomic_inc(&raw_log_writes, relaxed);
+			err = polled ? ufshc_flush_polled(ufs_var_lun) : ufshc_flush(ufs_var_lun);
+		}
+	}
+	return err;
+}
+
+static void
+ufs_raw_log_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	struct raw_log_header prev;
+	struct timespec one_sec = { 1, 0 };
+	uint64_t next_seq = 1;
+
+	memset(&prev, 0, sizeof(prev));
+	if (ufs_read((uint32_t)ufs_write_part, UFS_LOG_FIRST * 4096, (uint8_t *)&prev, sizeof(prev)) == 0 &&
+	    prev.magic == RAW_LOG_MAGIC && prev.header_bytes == sizeof(prev) &&
+	    prev.header_crc32 == raw_log_header_compute_crc(&prev)) {
+		next_seq = prev.boot_seq + 1;
+	}
+
+	memset(&raw_log_hdr, 0, sizeof(raw_log_hdr));
+	raw_log_hdr.magic = RAW_LOG_MAGIC;
+	raw_log_hdr.version = RAW_LOG_VERSION;
+	raw_log_hdr.header_bytes = sizeof(raw_log_hdr);
+	raw_log_hdr.boot_seq = next_seq;
+	raw_log_hdr.epoch = mach_absolute_time();
+	raw_log_hdr.data_bytes = RAW_LOG_DATA_BYTES;
+	raw_log_hdr.write_bytes = 0;
+	raw_log_hdr.flags = RAW_LOG_FLAG_ACTIVE;
+	raw_log_hdr.header_crc32 = raw_log_header_compute_crc(&raw_log_hdr);
+	raw_log_seq = next_seq;
+
+	if (raw_log_write_area(false, 0, (const uint8_t *)&raw_log_hdr, sizeof(raw_log_hdr)) == 0) {
+		(void)ufshc_flush(ufs_var_lun);
+		os_atomic_inc(&raw_log_writes, relaxed);
+		raw_log_ready = true;
+		printf("ufs: rawlog active: seq %llu, darwin blocks %llu..%llu (96 MiB)\n",
+		    next_seq, UFS_LOG_FIRST, UFS_VAR_FIRST - 1);
+	}
+
+	lck_mtx_lock(&raw_log_mtx);
+	while (!raw_log_stopping && raw_log_ready) {
+		lck_mtx_unlock(&raw_log_mtx);
+		(void)raw_log_flush_ring(false, false, false);
+		lck_mtx_lock(&raw_log_mtx);
+		if (raw_log_stopping) {
+			break;
+		}
+		(void)msleep((void *)&raw_log_stopping, &raw_log_mtx, PRIBIO, "rawlog", &one_sec);
+	}
+	raw_log_stopped = true;
+	wakeup((void *)&raw_log_stopped);
+	lck_mtx_unlock(&raw_log_mtx);
+}
+
+void
+darwin_raw_log_stop(void)
+{
+	struct timespec two_sec = { 2, 0 };
+
+	if (!raw_log_started) {
+		return;
+	}
+	lck_mtx_lock(&raw_log_mtx);
+	raw_log_stopping = true;
+	wakeup((void *)&raw_log_stopping);
+	while (!raw_log_stopped) {
+		if (msleep((void *)&raw_log_stopped, &raw_log_mtx, PRIBIO, "rawlog-stop", &two_sec) == EWOULDBLOCK) {
+			break;
+		}
+	}
+	lck_mtx_unlock(&raw_log_mtx);
+}
+
+void
+darwin_raw_log_flush_sync(bool is_panic)
+{
+	if (!raw_log_ready) {
+		return;
+	}
+	(void)raw_log_flush_ring(true, true, is_panic);
 }
 
 /*
@@ -1082,7 +1276,7 @@ ufs_worker(__unused void *arg, __unused wait_result_t wr)
 static void
 ufs_strategy(buf_t bp)
 {
-	if ((buf_flags(bp) & B_ASYNC) && ufs_workers_on) {
+	if ((buf_flags(bp) & B_ASYNC) && ufs_workers_on && !ufs_is_var(buf_device(bp))) {
 		bool queued = false;
 
 		lck_mtx_lock(&ufs_queue_lock);
@@ -2192,12 +2386,15 @@ darwin_ufs_init(void)
 		(void)devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_var");
 		(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_var");
 		PE_parse_boot_argn("ufs_var_native", &native, sizeof(native));
-		if (native != 0 && ufs_native_on && ufs_lun[ufs_write_part] != 0xff && ufs_lun_offset[ufs_write_part] % 4096 == 0) {
+		if (native != 0 && ufs_native_on && ufs_lun[ufs_write_part] != 0xff &&
+		    ufs_lun_offset[ufs_write_part] % 4096 == 0 &&
+		    ufs_page->part[ufs_write_part].blocks >= UFS_VAR_FIRST) {
 			uint64_t first = ufs_lun_offset[ufs_write_part] / 4096;
 
 			ufs_var_lun = ufs_lun[ufs_write_part];
+			ufs_log_lba = first + UFS_LOG_FIRST;
 			ufs_var_lba = first + UFS_VAR_FIRST;
-			ufs_var_native = ufshc_set_write_window(ufs_var_lun, ufs_var_lba,
+			ufs_var_native = ufshc_set_write_window(ufs_var_lun, ufs_log_lba,
 			    first + ufs_page->part[ufs_write_part].blocks) == 0;
 		}
 		printf("ufs: /dev/ufs_darwin_var: the data volume, darwin's blocks %llu..%llu (%llu MB), written %s\n",
@@ -2222,6 +2419,14 @@ darwin_ufs_init(void)
 
 		if (kernel_thread_start(ufs_check, NULL, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
+		}
+	}
+	if (ufs_var_native) {
+		thread_t raw_thread;
+
+		if (kernel_thread_start(ufs_raw_log_thread, NULL, &raw_thread) == KERN_SUCCESS) {
+			raw_log_started = true;
+			thread_deallocate(raw_thread);
 		}
 	}
 }

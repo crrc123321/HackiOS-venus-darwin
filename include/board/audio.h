@@ -49,11 +49,40 @@ _Static_assert(sizeof(struct darwin_audio_volume) == 8, "the volume is 8 bytes (
 typedef uint32_t (*darwin_audio_sink_t)(const int16_t *frames, uint32_t count);
 
 void darwin_audio_set_sink(const char *name, darwin_audio_sink_t sink);
+bool darwin_audio_sink_muted(void);
+uint32_t darwin_audio_sink_attenuation(uint32_t minimum, uint32_t maximum);
 /* The volume Darwin has set last (DARWIN_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
 bool darwin_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
 void darwin_audio_init(void);
 void darwin_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void darwin_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */
+
+struct darwin_cs35_region {
+	const uint8_t *data;
+	uint32_t reg, length;
+};
+struct darwin_cs35_image {
+	unsigned count;
+	struct darwin_cs35_region regions[8];
+};
+struct darwin_cs35_live_pcm {
+	bool (*transfer)(void *context, uint8_t address, uint32_t state_reg);
+	void *context;
+};
+bool darwin_adsp_cs35_images(struct darwin_cs35_image *images);
+bool darwin_speaker_cs35_digital_open(const struct darwin_cs35_image *images);
+bool darwin_speaker_cs35_digital_running(bool run);
+bool darwin_speaker_cs35_digital_safe(void);
+bool darwin_speaker_cs35_digital_close(void);
+void darwin_speaker_cs35_digital_cancel(void);
+bool darwin_speaker_cs35_output_selected(void);
+bool darwin_speaker_cs35_output_start(void);
+void darwin_speaker_cs35_output_request(bool active, uint32_t extra, bool muted);
+bool darwin_speaker_cs35_output_status(bool *alive);
+bool darwin_speaker_cs35_output_audible(void);
+void darwin_speaker_cs35_output_stop(void);
+bool darwin_speaker_cs35_live_safe(uint8_t address, uint32_t state_reg);
+bool darwin_speaker_cs35_clock_probe(const struct darwin_cs35_image *images, const struct darwin_cs35_live_pcm *live);
 void darwin_haptic_init(void);         /* boot-arg haptic=N: the phone's vibration motor (bsd/dev/board/haptic.c) */
 void darwin_haptic_quiesce(void);      /* its chip back into reset: at the run's end and on a panic's way out */
 void darwin_haptic_pretend(uint32_t peak); /* a test's stand-in for Darwin's waveform: as if a write of this loudness came */

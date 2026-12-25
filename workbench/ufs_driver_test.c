@@ -238,6 +238,10 @@ int ufshc_set_write_window(uint8_t lun __unused, uint64_t first __unused, uint64
 bool ufshc_can_write(void) { return false; }
 int ufshc_write(uint8_t lun __unused, uint64_t offset __unused, const uint8_t *src __unused, uint64_t len __unused) { return EROFS; }
 int ufshc_flush(uint8_t lun __unused) { return 0; }
+int ufshc_write_polled(uint8_t lun __unused, uint64_t offset __unused, const uint8_t *src __unused, uint64_t len __unused) { return EROFS; }
+int ufshc_flush_polled(uint8_t lun __unused) { return 0; }
+size_t darwin_raw_log_copy(uint64_t *cursor __unused, uint8_t *dst __unused, size_t max_len __unused,
+    uint64_t *total_out __unused, uint64_t *dropped_out __unused) { return 0; }
 /* Settings' disk0 (BoardMedia.cpp) and the data volume's last commit (fs/apfs/apfs_rw.c): neither is here */
 int darwin_media_publish(const char *bsd_name __unused, uint64_t bytes __unused, uint32_t block_size __unused, int major __unused, int minor __unused) { return 0; }
 void apfs_rw_sync_all(void) {}

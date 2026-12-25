@@ -628,6 +628,9 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
 		memcpy(network->sender, frame + 16, ETH_ALEN);
 		network->signal = -128;
 	}
+	if (network->times == 0) {
+		network->signal = -128;
+	}
 	network->times++;
 	network->last = lx_os_nanoseconds();
 	network->interval = (uint16_t)(frame[32] | frame[33] << 8);
@@ -1164,7 +1167,16 @@ station_up(struct lx_radio *radio)
 	}
 
 	mutex_lock(&hw->wiphy->mtx);
-	ret = radio->ops->start(hw);
+	for (int attempt = 0; attempt < 3; attempt++) {
+		ret = radio->ops->start(hw);
+		if (ret != -EAGAIN || attempt == 2) {
+			break;
+		}
+		printf("lx: radio start returned -EAGAIN, retrying (%d/2)\n", attempt + 1);
+		mutex_unlock(&hw->wiphy->mtx);
+		lx_os_sleep(&radio->applying, 300 * 1000000ull);
+		mutex_lock(&hw->wiphy->mtx);
+	}
 	printf("lx: the radio is started: %d\n", ret);
 	if (ret == 0) {
 		radio->started = true;
@@ -1263,6 +1275,13 @@ band_scan(struct lx_radio *radio, unsigned band, const uint8_t *name, unsigned n
 	if (has == NULL || has->n_channels == 0) {
 		return (-1);
 	}
+	/*
+	 * ath11k probes with default regdomain "US" enabling 59 of 60 6 GHz channels; skip band 3 on
+	 * wildcard scans so scans don't burn ~6-10s sweeps across 6 GHz channels when locale isn't set.
+	 */
+	if ((what == NULL || what->frequency_count == 0) && band == NL80211_BAND_6GHZ) {
+		return (-1);
+	}
 	request = kzalloc(sizeof(*request) + has->n_channels * sizeof(request->req.channels[0]), GFP_KERNEL);
 	if (request == NULL) {
 		return (ENOMEM);
@@ -1295,9 +1314,22 @@ band_scan(struct lx_radio *radio, unsigned band, const uint8_t *name, unsigned n
 	}
 	if (what != NULL && what->dwell_ms != 0) {
 		request->req.duration = what->dwell_ms;
+	} else {
+		/* ath11k's default active dwell is 50 ms, under half a 100 TU (102.4 ms) beacon interval. */
+		request->req.duration = 110;
 	}
 	radio->scan = 1;
 	began = lx_os_nanoseconds();
+	lx_os_lock();
+	for (unsigned i = 0; i < radio->heard_count;) {
+		if (began - radio->heard[i].last > 30000000000ull) {
+			radio->heard[i] = radio->heard[--radio->heard_count];
+		} else {
+			radio->heard[i].times = 0;
+			i++;
+		}
+	}
+	lx_os_unlock();
 	mutex_lock(&hw->wiphy->mtx);
 	ret = radio->ops->hw_scan(hw, radio->vif, request);
 	mutex_unlock(&hw->wiphy->mtx);
