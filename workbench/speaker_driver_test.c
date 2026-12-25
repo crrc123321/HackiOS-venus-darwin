@@ -35,6 +35,8 @@ darwin_test_rd(vm_offset_t address)
 
 void darwin_test_wr(vm_offset_t address, uint32_t value) { tlmm_model_wr(address, value); }
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size __unused, unsigned int flags __unused) { return phys; }
+void ml_io_unmap(vm_offset_t address __unused, vm_size_t size __unused) { }
 /* the command database is memory the boot loader left: the image */
 vm_offset_t ml_io_map_wcomb(vm_offset_t phys __unused, vm_size_t size __unused) { return (vm_offset_t)&image; }
 

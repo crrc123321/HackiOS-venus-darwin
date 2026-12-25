@@ -105,7 +105,6 @@ static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard 
 static char last_write[96] = "nothing written";
 static bool venus_digital_route, venus_physical_route;
 static volatile uint32_t venus_guard_below = DARWIN_GUARD_SILENT;
-static volatile uint32_t venus_tone_frames;
 static uint32_t venus_output_ceiling;
 static uint64_t venus_nonzero_frames, venus_muted_frames;
 static uint32_t venus_darwin_underflows, venus_ring_hold, venus_ring_empty, venus_amp_hold;
@@ -1138,25 +1137,11 @@ period_fill_darwin(unsigned period)
 {
 	int16_t *samples = (int16_t *)(buffer + 4096 * period);
 	uint32_t tail = ring_tail, available = ring_head - tail, n = available < PERIOD_FRAMES ? available : PERIOD_FRAMES;
-	uint32_t tone_rem = venus_tone_frames;
 	uint32_t kept;
 
 	OSMemoryBarrier();
-	if (tone_rem > 0) {
-		uint32_t tone_n = tone_rem < PERIOD_FRAMES ? tone_rem : PERIOD_FRAMES;
-
-		for (uint32_t i = 0; i < tone_n; i++) {
-			int16_t s = (int16_t)(tone[tone_at++ % 48] * 6);
-
-			samples[2 * i] = s;
-			samples[2 * i + 1] = s;
-		}
-		bzero(samples + 2 * tone_n, (PERIOD_FRAMES - tone_n) * 4);
-		venus_tone_frames = tone_rem - tone_n;
-		kept = tone_n;
-		n = 0;
-	} else {
-		if (venus_physical_route && available > 0 && !darwin_audio_sink_muted() &&
+	if (venus_physical_route) {
+		if (available > 0 && !darwin_audio_sink_muted() &&
 		    !darwin_speaker_cs35_output_audible() && available < RING_FRAMES - 4096u && venus_amp_hold < 6u) {
 			venus_amp_hold++;
 			n = 0;
@@ -1183,18 +1168,18 @@ period_fill_darwin(unsigned period)
 				venus_ring_empty = 0;
 			}
 		}
-		kept = cut_off ? 0 : n;
-		for (uint32_t i = 0; i < kept; i++) {
-			samples[2 * i] = ring[2 * ((tail + i) % RING_FRAMES)];
-			samples[2 * i + 1] = ring[2 * ((tail + i) % RING_FRAMES) + 1];
-		}
-		bzero(samples + 2 * kept, (PERIOD_FRAMES - kept) * 4);
-		OSMemoryBarrier();
-		ring_tail = tail + n;
-		if (venus_ring_primed && !cut_off && n < PERIOD_FRAMES &&
-		    (n > 0 || (last_sound_us != 0 && now_us() - last_sound_us < 120000u))) {
-			venus_darwin_underflows++;
-		}
+	}
+	kept = cut_off ? 0 : n;
+	for (uint32_t i = 0; i < kept; i++) {
+		samples[2 * i] = ring[2 * ((tail + i) % RING_FRAMES)];
+		samples[2 * i + 1] = ring[2 * ((tail + i) % RING_FRAMES) + 1];
+	}
+	bzero(samples + 2 * kept, (PERIOD_FRAMES - kept) * 4);
+	OSMemoryBarrier();
+	ring_tail = tail + n;
+	if (venus_ring_primed && !cut_off && n < PERIOD_FRAMES &&
+	    (n > 0 || (last_sound_us != 0 && now_us() - last_sound_us < 120000u))) {
+		venus_darwin_underflows++;
 	}
 	/* the guard, on every period, silence too: its filter and its averages go on (board/guard.c) */
 	if (venus_digital_route) {

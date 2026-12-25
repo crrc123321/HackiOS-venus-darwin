@@ -1,5 +1,5 @@
-#ifndef REDWOOD_VENUS_CS35_POWER_H
-#define REDWOOD_VENUS_CS35_POWER_H
+#ifndef DARWIN_VENUS_CS35_POWER_H
+#define DARWIN_VENUS_CS35_POWER_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -11,7 +11,7 @@
 #define VENUS_CS35_POWER_DOWN 0x00800000u
 #define VENUS_CS35_POWER_FAULTS 0x800281c0u
 #define VENUS_CS35_OUTPUT_BLOCKS 0x31u
-#define VENUS_CS35_BENCH_BLOCKS 0x21u
+#define VENUS_CS35_ACTIVE_BLOCKS 0x21u
 
 struct venus_cs35_power_io {
 	void *context;
@@ -106,35 +106,6 @@ venus_cs35_power_transition(const struct venus_cs35_power_io *io, uint32_t power
 	    (VENUS_CS35_POWER_UP | VENUS_CS35_POWER_DOWN) & ~event);
 }
 
-/* One muted transition, with no retry after a failed write, guard, or event timeout. */
-static inline enum venus_cs35_power_result
-venus_cs35_muted_power_cycle(const struct venus_cs35_power_io *io)
-{
-	uint32_t power, blocks, irq;
-	const uint32_t events = VENUS_CS35_POWER_UP | VENUS_CS35_POWER_DOWN;
-
-	if (!io->guard(io->context) ||
-	    !io->read(io->context, VENUS_CS35_PWR1, &power) || (power & 1u) != 0 ||
-	    !io->read(io->context, VENUS_CS35_PWR2, &blocks) ||
-	    (blocks & VENUS_CS35_OUTPUT_BLOCKS) != 0 ||
-	    !io->read(io->context, VENUS_CS35_POWER_IRQ, &irq) ||
-	    (irq & (VENUS_CS35_POWER_FAULTS | events)) != 0) {
-		return VENUS_CS35_POWER_REFUSED;
-	}
-
-	if (venus_cs35_power_write_checked(io, VENUS_CS35_PWR2, blocks | VENUS_CS35_BENCH_BLOCKS) &&
-	    venus_cs35_power_patch(io, 0x2f1aa0u) && io->guard(io->context) &&
-	    venus_cs35_power_events_clear(io) &&
-	    venus_cs35_power_transition(io, power | 1u, VENUS_CS35_POWER_UP) &&
-	    venus_cs35_power_transition(io, power, VENUS_CS35_POWER_DOWN) &&
-	    venus_cs35_power_patch(io, 0x2f1aa3u) &&
-	    venus_cs35_power_write_checked(io, VENUS_CS35_PWR2, blocks) &&
-	    io->guard(io->context)) {
-		return VENUS_CS35_POWER_OK;
-	}
-	return io->reset(io->context) ? VENUS_CS35_POWER_RESET : VENUS_CS35_POWER_RESET_FAILED;
-}
-
 /* Retain a muted power stage between separate startup and shutdown calls.
  * The owner unmutes only after its protection DSP has acknowledged RESUME,
  * and mutes/pauses it before stop. A failed transition poisons the state;
@@ -174,7 +145,7 @@ venus_cs35_muted_power_start(const struct venus_cs35_power_io *io, struct venus_
 	state->restart_ready = false;
 	state->power = power;
 	state->blocks = blocks;
-	if (!venus_cs35_power_write_checked(io, VENUS_CS35_PWR2, blocks | VENUS_CS35_BENCH_BLOCKS) ||
+	if (!venus_cs35_power_write_checked(io, VENUS_CS35_PWR2, blocks | VENUS_CS35_ACTIVE_BLOCKS) ||
 	    !venus_cs35_power_patch(io, 0x2f1aa0u) || !io->guard(io->context) ||
 	    !venus_cs35_power_events_clear(io) ||
 	    !venus_cs35_power_transition(io, power | 1u, VENUS_CS35_POWER_UP)) {

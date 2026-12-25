@@ -65,24 +65,17 @@ struct darwin_cs35_image {
 	unsigned count;
 	struct darwin_cs35_region regions[8];
 };
-struct darwin_cs35_live_pcm {
-	bool (*transfer)(void *context, uint8_t address, uint32_t state_reg);
-	void *context;
-};
 bool darwin_adsp_cs35_images(struct darwin_cs35_image *images);
 bool darwin_speaker_cs35_digital_open(const struct darwin_cs35_image *images);
 bool darwin_speaker_cs35_digital_running(bool run);
 bool darwin_speaker_cs35_digital_safe(void);
 bool darwin_speaker_cs35_digital_close(void);
 void darwin_speaker_cs35_digital_cancel(void);
-bool darwin_speaker_cs35_output_selected(void);
 bool darwin_speaker_cs35_output_start(void);
 void darwin_speaker_cs35_output_request(bool active, uint32_t extra, bool muted);
 bool darwin_speaker_cs35_output_status(bool *alive);
 bool darwin_speaker_cs35_output_audible(void);
 void darwin_speaker_cs35_output_stop(void);
-bool darwin_speaker_cs35_live_safe(uint8_t address, uint32_t state_reg);
-bool darwin_speaker_cs35_clock_probe(const struct darwin_cs35_image *images, const struct darwin_cs35_live_pcm *live);
 void darwin_haptic_init(void);         /* boot-arg haptic=N: the phone's vibration motor (bsd/dev/board/haptic.c) */
 void darwin_haptic_quiesce(void);      /* its chip back into reset: at the run's end and on a panic's way out */
 void darwin_haptic_pretend(uint32_t peak); /* a test's stand-in for Darwin's waveform: as if a write of this loudness came */

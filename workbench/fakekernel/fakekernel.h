@@ -32,6 +32,7 @@ typedef void *event_t;
 #define THREAD_AWAKENED         0
 #define THREAD_TIMED_OUT        1
 typedef struct fake_thread *thread_t;
+#define THREAD_NULL                     ((thread_t)NULL)
 typedef void (*thread_continue_t)(void *, wait_result_t);
 #define KERN_SUCCESS            0
 #define KERN_FAILURE            5
@@ -128,6 +129,7 @@ void kmem_free(void *map, vm_offset_t address, vm_size_t size);
 void IOSleep(unsigned int milliseconds);
 #define VM_WIMG_DEFAULT                 0       /* how memory is mapped (vm/memory_types.h): the host maps nothing */
 #define VM_WIMG_WCOMB                   1
+#define VM_WIMG_IO                      2
 uint32_t crc32(uint32_t crc, const void *data, size_t size);    /* libkern/crc.h: zlib's */
 
 /* processes (sys/proc.h): the calling one is fake_pid, and the processes alive are it, fake_other_pid (0: none) and the

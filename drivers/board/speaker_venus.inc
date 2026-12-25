@@ -1,20 +1,12 @@
 
 #include "venus_cs35_power.h"
-#ifndef REDWOOD_VENUS_BENCH_POWER_BUILD
-#define REDWOOD_VENUS_BENCH_POWER_BUILD 1
-#endif
+
 static struct {
 	bool owned, reset_asserted;
 	volatile bool cancelled;
 	unsigned prepared, released, running;
 	uint32_t state[2], pll[2];
 } venus_digital;
-
-#define speaker_i2c_bus i2c_gpio
-#define level           i2c_gpio_level
-#define bus_take        i2c_gpio_take
-#define bus_give_back   i2c_gpio_give_back
-#define us              darwin_us
 
 /*
  * CS35L41 accepts Fast Mode (400 kHz); default to 1 us half-bit (~300 kHz) so
@@ -98,16 +90,11 @@ venus_i2c_read(const struct i2c_gpio *bus, bool more)
 	return byte;
 }
 
-#define i2c_start       venus_i2c_start
-#define i2c_write       venus_i2c_write
-#define i2c_read        venus_i2c_read
-#define i2c_stop        venus_i2c_stop
-
 static bool
-venus_cs35_bus_finish(struct speaker_i2c_bus *bus)
+venus_cs35_bus_finish(struct i2c_gpio *bus)
 {
-	i2c_stop(bus);
-	bus_give_back(bus);
+	venus_i2c_stop(bus);
+	i2c_gpio_give_back(bus);
 	if (rd(GPIO_CFG(bus->sda)) != bus->found_cfg[0] || rd(GPIO_CFG(bus->scl)) != bus->found_cfg[1] ||
 	    (rd(GPIO_IO(bus->sda)) & 2) != (bus->found_io[0] & 2) || (rd(GPIO_IO(bus->scl)) & 2) != (bus->found_io[1] & 2)) {
 		say("venus cs35: I2C pins did not restore\n");
@@ -120,26 +107,26 @@ venus_cs35_bus_finish(struct speaker_i2c_bus *bus)
 static bool
 venus_cs35_read_once(uint8_t address, uint32_t reg, uint8_t *data, uint32_t length, bool *bus_busy)
 {
-	struct speaker_i2c_bus bus = { .sda = 36, .scl = 37 };
+	struct i2c_gpio bus = { .sda = 36, .scl = 37 };
 	bool answered;
 
 	*bus_busy = false;
-	if (!bus_take(&bus)) {
+	if (!i2c_gpio_take(&bus)) {
 		*bus_busy = true;
 		return false;
 	}
-	i2c_start(&bus);
-	answered = i2c_write(&bus, (uint8_t)(address << 1));
+	venus_i2c_start(&bus);
+	answered = venus_i2c_write(&bus, (uint8_t)(address << 1));
 	for (int shift = 24; shift >= 0 && answered; shift -= 8) {
-		answered = i2c_write(&bus, (uint8_t)(reg >> shift));
+		answered = venus_i2c_write(&bus, (uint8_t)(reg >> shift));
 	}
 	if (answered) {
-		i2c_start(&bus);
-		answered = i2c_write(&bus, (uint8_t)(address << 1 | 1));
+		venus_i2c_start(&bus);
+		answered = venus_i2c_write(&bus, (uint8_t)(address << 1 | 1));
 	}
 	if (answered) {
 		for (uint32_t i = 0; i < length; i++) {
-			data[i] = i2c_read(&bus, i + 1 != length);
+			data[i] = venus_i2c_read(&bus, i + 1 != length);
 		}
 	}
 	if (!venus_cs35_bus_finish(&bus)) {
@@ -193,18 +180,18 @@ venus_cs35_register_read(uint8_t address, uint32_t reg, uint32_t *value)
 static bool
 venus_cs35_write(uint8_t address, uint32_t reg, const uint8_t *data, uint32_t length)
 {
-	struct speaker_i2c_bus bus = { .sda = 36, .scl = 37 };
+	struct i2c_gpio bus = { .sda = 36, .scl = 37 };
 
-	if (!bus_take(&bus)) {
+	if (!i2c_gpio_take(&bus)) {
 		return false;
 	}
-	i2c_start(&bus);
-	bool answered = i2c_write(&bus, (uint8_t)(address << 1));
+	venus_i2c_start(&bus);
+	bool answered = venus_i2c_write(&bus, (uint8_t)(address << 1));
 	for (int shift = 24; shift >= 0 && answered; shift -= 8) {
-		answered = i2c_write(&bus, (uint8_t)(reg >> shift));
+		answered = venus_i2c_write(&bus, (uint8_t)(reg >> shift));
 	}
 	for (uint32_t i = 0; i < length && answered; i++) {
-		answered = i2c_write(&bus, data[i]);
+		answered = venus_i2c_write(&bus, data[i]);
 	}
 	return venus_cs35_bus_finish(&bus) && answered;
 }
@@ -243,11 +230,13 @@ venus_cs35_check_otp(uint8_t address)
 	return ready;
 }
 
-/* Snapshot boost settings without changing the converter or clearing faults. */
+/* Cap boost inductor peak to the stock Venus 4000 mA limit with GLOBAL_EN clear. */
 static bool
-venus_cs35_check_boost(uint8_t address, bool cap_boost)
+venus_cs35_check_boost(uint8_t address)
 {
 	uint32_t peak, ramp, coeff, slope;
+	uint32_t power, readback;
+	uint32_t expected;
 
 	if (!venus_cs35_register_read(address, VENUS_CS35_BOOST_PEAK_REG, &peak) ||
 	    !venus_cs35_register_read(address, 0x380c, &ramp) ||
@@ -257,12 +246,7 @@ venus_cs35_check_boost(uint8_t address, bool cap_boost)
 	}
 	say("venus cs35: 0x%02x boost peak=%#x ramp=%#x coeff=%#x slope=%#x\n",
 	    address, peak, ramp, coeff, slope);
-	if (!cap_boost) {
-		return true;
-	}
-	uint32_t power, readback;
-	uint32_t expected = peak;
-
+	expected = peak;
 	if (!venus_cs35_register_read(address, 0x2014, &power) || (power & 1) != 0) {
 		return false;
 	}
@@ -564,17 +548,7 @@ venus_cs35_cspl_command(uint8_t address, enum venus_cs35_cspl_command command)
 }
 
 static bool venus_cs35_restore_reset(unsigned reset);
-static bool venus_cs35_bench_reset_attempted;
-
-static bool
-venus_cs35_bench_power_requested(void)
-{
-	uint32_t enable = 0;
-
-	return PE_parse_boot_argn("adsp_venus_afe_bench_power", &enable, sizeof(enable)) && enable == 1;
-}
-
-static bool venus_cs35_tdm_pll(uint8_t address, uint32_t state_reg, const struct darwin_cs35_live_pcm *live);
+static bool venus_cs35_tdm_pll(uint8_t address, uint32_t state_reg);
 
 /* Stock wm_halo_clear_stream_arb (vendor module fbf8..fd18), before core EN.
  * Clear boot-ROM stream descriptors so firmware can construct its 96k multirate graph. */
@@ -642,9 +616,9 @@ venus_cs35_halo_rate_verified(uint8_t address, uint32_t state_reg)
     return ready;
 }
 
-/* Run only the DSP, with both output enables and the boost mode cleared. */
+/* Start HALO DSP in paused state and lock PLL onto TERT TDM BCLK, outputs still inhibited. */
 static bool
-venus_cs35_halo_run_test(uint8_t address, bool check_tdm, const struct darwin_cs35_live_pcm *live)
+venus_cs35_halo_start(uint8_t address)
 {
 	uint32_t blocks, xm_base, state = 0, heartbeat = 0, mailbox = 0, error = 0;
 	bool ready = false;
@@ -657,7 +631,7 @@ venus_cs35_halo_run_test(uint8_t address, bool check_tdm, const struct darwin_cs
 	    xm_base < 0x11 || xm_base >= 0x1000 - 1 ||
 	    !venus_cs35_halo_clear_stream_arb(address) ||
 	    !venus_cs35_halo_mpu(address) ||
-	    (check_tdm && !venus_cs35_tdm_receive(address))) {
+	    !venus_cs35_tdm_receive(address)) {
 		say("venus cs35: 0x%02x HALO execution prerequisites failed\n", address);
 		return false;
 	}
@@ -674,33 +648,29 @@ venus_cs35_halo_run_test(uint8_t address, bool check_tdm, const struct darwin_cs
 				ready = venus_cs35_register_read(address, state_reg + 4, &heartbeat) &&
 				    venus_cs35_register_read(address, 0x00013004u, &mailbox) && mailbox <= 1 &&
 				    venus_cs35_register_read(address, 0x0280025cu, &error) && error == 0 &&
-				    (!check_tdm || venus_cs35_halo_rate_verified(address,state_reg)) &&
+				    venus_cs35_halo_rate_verified(address, state_reg) &&
 				    venus_cs35_cspl_command(address, VENUS_CS35_CSPL_PAUSE);
 				break;
 			}
 			spin_us(2000);
 		}
 	}
-	if (ready && check_tdm) {
-		ready = venus_cs35_tdm_pll(address, state_reg, live);
+	if (ready) {
+		ready = venus_cs35_tdm_pll(address, state_reg);
 	}
-	if (ready && venus_digital.owned && !venus_digital.cancelled) {
+	if (ready && !venus_digital.cancelled) {
 		unsigned index = address == 0x40 ? 0 : 1;
 		venus_digital.state[index] = state_reg;
 		venus_digital.prepared |= 1u << index;
 		say("venus cs35: 0x%02x digital HALO retained paused, state reg=%#x\n", address, state_reg);
 		return true;
 	}
-	if (address == 0x40 && venus_cs35_bench_power_requested() && venus_cs35_bench_reset_attempted) {
-		return false; /* No I2C cleanup after an emergency reset, even if its readback failed. */
-	}
 	bool stopped = venus_cs35_control_write(address, VENUS_CS35_HALO_CORE_CTRL, 0) &&
 	    venus_cs35_halo_stopped(address) && venus_cs35_halo_outputs_off(address);
 
-	say("venus cs35: 0x%02x HALO state=%#x heartbeat=%#x mailbox=%#x error=%#x, execution %s, stop %s\n",
-	    address, state, heartbeat, mailbox, error, ready ? "verified" : "unconfirmed",
-	    stopped ? "verified" : "unconfirmed");
-	return ready && stopped;
+	say("venus cs35: 0x%02x HALO state=%#x heartbeat=%#x mailbox=%#x error=%#x, start failed, stop %s\n",
+	    address, state, heartbeat, mailbox, error, stopped ? "verified" : "unconfirmed");
+	return false;
 }
 
 #define VENUS_CS35_DIG_VOL 0x6000u
@@ -720,26 +690,30 @@ venus_cs35_mute_verified(uint8_t address)
 	       (gain & VENUS_CS35_PCM_GAIN_MASK) == 0;
 }
 
-/* Configure the codec's TDM receive side. Feedback transmitters stay disabled. */
+/* Configure the codec's TDM receive and stock Venus Android signal routes. */
 static bool
 venus_cs35_tdm_receive(uint8_t address)
 {
 	uint32_t slot = address == 0x40 ? 1 : 0;
-    uint32_t stock_routes = 1;
-    PE_parse_boot_argn("venus_output_stock_routes",&stock_routes,sizeof(stock_routes));
 	const struct {
 		uint32_t reg, mask, value;
 	} fields[] = {
 		{ VENUS_CS35_DIG_VOL, VENUS_CS35_DIG_VOL_MASK, VENUS_CS35_DIG_VOL_MUTE },
 		{ VENUS_CS35_GAIN, VENUS_CS35_PCM_GAIN_MASK, 0 },
 		{ 0x2c0c, 0x1f, 4 },                              /* global sample rate: 96 kHz */
-		{ 0x4808, 0xffff0755u, 0x20200000u },              /* 32-bit slots, DSP_A, clock consumer */
+		{ 0x4808, 0xffff0755u, 0x20200000u },             /* 32-bit slots, DSP_A, clock consumer */
 		{ 0x4840, 0x3f, 24 },                             /* receive sample width */
-		{ 0x4820, 0x3f3f, slot | ((slot ^ 1u) << 8) },    /* RX1 = this amp's slot */
-		{ 0x4c00, 0x7f, 0x32 },                          /* protected DSP feeds DAC */
-		{ 0x4c40, 0x7f, 8 },                             /* ASP RX1 feeds DSP */
-		{ 0x4c44, 0x7f, 8 },
-		{ 0x4800, 0x3000f, 0x10000 },                     /* RX1 only */
+		{ 0x480cu, 3u, 3u },                              /* unused slots tri-state */
+		{ 0x4810u, 0x3f3fu, 0x0100u },                    /* TX1/2 on separate slots 0/1 */
+		{ 0x4820u, 0x3f3fu, slot | ((address == 0x40 ? 4u : 2u) << 8) },
+		{ 0x4c00, 0x7f, 0x32 },                           /* protected DSP feeds DAC */
+		{ 0x4c20u, 0x7fu, address == 0x40 ? 0u : 0x32u },
+		{ 0x4c24u, 0x7fu, address == 0x40 ? 0x32u : 0u },
+		{ 0x4c40, 0x7f, 8 },                              /* ASP RX1 feeds DSP */
+		{ 0x4c44u, 0x7fu, address == 0x40 ? 8u : 0u },
+		{ 0x4c50u, 0x7fu, 0x28u },
+		{ 0x6404u, 0xffffffffu, 0x0200530eu },
+		{ 0x4800u, 0x3000fu, address == 0x40 ? 0x10002u : 0x10001u },
 	};
 	if (!venus_cs35_halo_outputs_off(address)) {
 		return false;
@@ -753,42 +727,21 @@ venus_cs35_tdm_receive(uint8_t address)
 			return false;
 		}
 	}
-    if (stock_routes==1) {
-        /* Active Android readback; unused slots tri-state, TX1/2 occupy separate slots0/1. */
-        const struct {uint32_t reg,mask,value;} stock[] = {
-            {0x480cu,3u,3u},
-            {0x4810u,0x3f3fu,0x0100u},
-            {0x4820u,0x3f3fu,slot | ((address==0x40?4u:2u)<<8)},
-            {0x4c20u,0x7fu,address==0x40?0u:0x32u},
-            {0x4c24u,0x7fu,address==0x40?0x32u:0u},
-            {0x4c44u,0x7fu,address==0x40?8u:0u},
-            {0x4c50u,0x7fu,0x28u},
-            {0x6404u,0xffffffffu,0x0200530eu},
-            {0x4800u,0x3000fu,address==0x40?0x10002u:0x10001u},
-        };
-        for(unsigned i=0;i<sizeof(stock)/sizeof(stock[0]);i++) {
-            uint32_t value;
-            if (!venus_cs35_register_read(address,stock[i].reg,&value) ||
-                !venus_cs35_write_word_verified(address,stock[i].reg,
-                    (value&~stock[i].mask)|stock[i].value)) return false;
-        }
-        if (address==0x42 && !venus_cs35_write_word_verified(address,0x028006a8u,1)) return false;
-        say("venus cs35: 0x%02x Android signal routes verified, separate TX slots and VP monitor enabled\n",address);
-    }
+	if (address == 0x42 && !venus_cs35_write_word_verified(address, 0x028006a8u, 1)) {
+		return false;
+	}
 	if (!venus_cs35_mute_verified(address) || !venus_cs35_halo_outputs_off(address)) {
 		return false;
 	}
-	say("venus cs35: 0x%02x TDM RX slot %u, 96 kHz 24-in-32 verified, PCM mute and minimum gain confirmed\n",
+	say("venus cs35: 0x%02x TDM RX slot %u, 96 kHz 24-in-32 and stock routes verified\n",
 	    address, slot);
 	return true;
 }
 
-/* During the paused handoff, any lost prerequisite ends the probe immediately. */
+/* Verify PLL lock and HALO health across 4 polls during the paused handoff. */
 static bool
 venus_cs35_watch_paused(uint8_t address, uint32_t state_reg)
 {
-	uint32_t inject = 0;
-	PE_parse_boot_argn("adsp_venus_afe_test_clock_loss", &inject, sizeof(inject));
 	for (unsigned i = 0; i < 4; i++) {
 		uint32_t state, error, mailbox, irq, peak;
 
@@ -801,10 +754,6 @@ venus_cs35_watch_paused(uint8_t address, uint32_t state_reg)
 		    (peak & VENUS_CS35_BOOST_PEAK_MASK) > VENUS_CS35_BOOST_PEAK_STOCK) {
 			say("venus cs35: 0x%02x paused safety check failed at poll %u\n", address, i + 1);
 			return false;
-		}
-		if (inject == 1 && address == 0x42 && i == 1) {
-			irq &= ~2u;
-			say("venus cs35: 0x42 injected PLL unlock observation\n");
 		}
 		if ((irq & 2u) == 0) {
 			say("venus cs35: 0x%02x paused safety check lost PLL lock at poll %u\n", address, i + 1);
@@ -832,57 +781,6 @@ venus_cs35_runtime_safe(uint8_t address, uint32_t state_reg, uint32_t expected_m
 	       (peak & VENUS_CS35_BOOST_PEAK_MASK) <= VENUS_CS35_BOOST_PEAK_STOCK;
 }
 
-bool
-darwin_speaker_cs35_live_safe(uint8_t address, uint32_t state_reg)
-{
-	return venus_cs35_runtime_safe(address, state_reg, 0);
-}
-
-/* Exercise the digital protection mailbox while the output and boost remain inhibited. */
-static bool
-venus_cs35_test_cspl_cycle(uint8_t address, uint32_t state_reg, const struct darwin_cs35_live_pcm *live)
-{
-	uint32_t enable = 0;
-
-	if (live == NULL && (!PE_parse_boot_argn("adsp_venus_afe_test_cspl_cycle", &enable, sizeof(enable)) || enable != 1)) {
-		return true;
-	}
-	bool resumed = venus_cs35_cspl_command(address, VENUS_CS35_CSPL_RESUME) &&
-	    darwin_speaker_cs35_live_safe(address, state_reg);
-	bool transferred = resumed && (live == NULL || live->transfer(live->context, address, state_reg));
-	if (transferred && live != NULL) {
-		transferred = darwin_speaker_cs35_live_safe(address, state_reg);
-	}
-	/* Send PAUSE even if a RESUME acknowledgement was missed. The caller also stops HALO. */
-	bool paused = venus_cs35_cspl_command(address, VENUS_CS35_CSPL_PAUSE);
-	say("venus cs35: 0x%02x output-inhibited CSPL cycle %s\n", address, transferred && paused ? "passed" : "failed");
-	return transferred && paused;
-}
-
-/* Clear stale power-transition events before handing a muted path to a bench test. */
-static bool
-venus_cs35_bench_preflight(uint8_t address)
-{
-	const uint32_t power_events = 0x01800000u; /* PUP_DONE and PDN_DONE, W1C */
-	const uint8_t clear_events[] = { 0x01, 0x80, 0, 0 };
-	uint32_t requested = 0, before, after;
-
-	if (!PE_parse_boot_argn("adsp_venus_afe_bench_preflight", &requested, sizeof(requested)) || requested != 1) {
-		return true;
-	}
-	if (!venus_cs35_halo_outputs_off(address) ||
-	    !venus_cs35_register_read(address, VENUS_CS35_IRQ_STATUS1, &before) ||
-	    !venus_cs35_write(address, VENUS_CS35_IRQ_STATUS1, clear_events, sizeof(clear_events)) ||
-	    !venus_cs35_register_read(address, VENUS_CS35_IRQ_STATUS1, &after) ||
-	    (after & power_events) != 0 || !venus_cs35_halo_outputs_off(address)) {
-		say("venus cs35: 0x%02x muted bench preflight failed\n", address);
-		return false;
-	}
-	say("venus cs35: 0x%02x muted bench preflight passed, PUP/PDN flags %#x -> %#x\n",
-	    address, before & power_events, after & power_events);
-	return true;
-}
-
 /* The actual Venus DT/module and Android readback: 1 uH, 15 uF,
  * 4000 mA inductor peak, class-H selected. No converter/gain increase. */
 static bool
@@ -904,104 +802,22 @@ venus_cs35_stock_boost_verified(uint8_t address)
 	return true;
 }
 
-struct venus_cs35_bench_context {
-	uint32_t state_reg;
-};
-
+/* Lock each amp's PLL onto TERT TDM BCLK while output and boost remain disabled. */
 static bool
-venus_cs35_bench_read(__unused void *context, uint32_t reg, uint32_t *value)
-{
-	return venus_cs35_register_read(0x40, reg, value);
-}
-
-static bool
-venus_cs35_bench_write(__unused void *context, uint32_t reg, uint32_t value)
-{
-	uint8_t bytes[] = { value >> 24, value >> 16, value >> 8, value };
-
-	return venus_cs35_write(0x40, reg, bytes, sizeof(bytes));
-}
-
-static bool
-venus_cs35_bench_guard(void *context)
-{
-	const struct venus_cs35_bench_context *bench = context;
-	uint32_t irq, state, mailbox, error, peak;
-
-	return level(15) && !level(42) && venus_cs35_mute_verified(0x40) &&
-	       venus_cs35_register_read(0x40, VENUS_CS35_IRQ_STATUS1, &irq) &&
-	       (irq & VENUS_CS35_POWER_FAULTS) == 0 &&
-	       venus_cs35_register_read(0x40, 0x10098u, &irq) && (irq & 2u) != 0 &&
-	       venus_cs35_register_read(0x40, bench->state_reg, &state) && state == 2 &&
-	       venus_cs35_register_read(0x40, 0x13004u, &mailbox) && mailbox == 1 &&
-	       venus_cs35_register_read(0x40, 0x0280025cu, &error) && error == 0 &&
-	       venus_cs35_register_read(0x40, VENUS_CS35_BOOST_PEAK_REG, &peak) &&
-	       (peak & VENUS_CS35_BOOST_PEAK_MASK) <= VENUS_CS35_BOOST_PEAK_STOCK;
-}
-
-static bool
-venus_cs35_bench_reset(__unused void *context)
-{
-	venus_cs35_bench_reset_attempted = true;
-	return venus_cs35_restore_reset(15);
-}
-
-static uint64_t
-venus_cs35_bench_now(__unused void *context)
-{
-	uint64_t ns;
-
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns / 1000;
-}
-
-static void
-venus_cs35_bench_delay(__unused void *context)
-{
-	spin_us(1000);
-}
-
-static enum venus_cs35_power_result
-venus_cs35_bench_cycle(uint32_t state_reg)
-{
-	uint32_t threshold;
-	if (!venus_cs35_stock_boost_verified(0x40) ||
-	    !venus_cs35_register_read(0x40, 0x4220u, &threshold) ||
-	    !venus_cs35_write_word_verified(0x40, 0x4220u, (threshold & ~3u) | 3u)) {
-		say("venus cs35: stock muted power prerequisites refused\n");
-		return VENUS_CS35_POWER_REFUSED;
-	}
-	say("venus cs35: stock boost and temperature threshold verified before muted power cycle\n");
-	struct venus_cs35_bench_context bench = { .state_reg = state_reg };
-	const struct venus_cs35_power_io io = {
-		.context = &bench, .read = venus_cs35_bench_read, .write = venus_cs35_bench_write,
-		.guard = venus_cs35_bench_guard, .reset = venus_cs35_bench_reset,
-		.now_us = venus_cs35_bench_now, .delay_ms = venus_cs35_bench_delay,
-	};
-
-	return venus_cs35_muted_power_cycle(&io);
-}
-
-/* Check the real TERT TDM BCLK at each amp, with output and boost disabled. */
-static bool
-venus_cs35_tdm_pll(uint8_t address, uint32_t state_reg, const struct darwin_cs35_live_pcm *live)
+venus_cs35_tdm_pll(uint8_t address, uint32_t state_reg)
 {
 	const uint32_t pll = 0x2c04u, fields = 0x10fffu;
 	static const uint32_t clock_steps[] = { 0xf70u, 0xf60u, 0x760u, 0x770u, 0x10770u };
 	uint32_t blocks, saved, irq = 0;
 	bool locked = false;
 
-	if (state_reg == 0 &&
-	    (!venus_cs35_control_write(address, VENUS_CS35_HALO_CORE_CTRL, 0) || !venus_cs35_halo_stopped(address))) {
-		return false;
-	}
 	if (!venus_cs35_register_read(address, 0x2018u, &blocks) ||
 	    !venus_cs35_write_word_verified(address, 0x2018u, blocks & ~0x31u) ||
 	    !venus_cs35_halo_outputs_off(address) ||
 	    !venus_cs35_register_read(address, pll, &saved)) {
 		return false;
 	}
-	bool ready = state_reg == 0 || venus_cs35_tdm_receive(address);
+	bool ready = venus_cs35_tdm_receive(address);
 	for (unsigned i = 0; ready && i < sizeof(clock_steps) / sizeof(clock_steps[0]); i++) {
 		ready = venus_cs35_write_word_verified(address, pll, (saved & ~fields) | clock_steps[i]);
 	}
@@ -1017,30 +833,20 @@ venus_cs35_tdm_pll(uint8_t address, uint32_t state_reg, const struct darwin_cs35
 		spin_us(2000);
 	}
 	uint32_t state, error;
-	bool verified = locked && (state_reg == 0 ||
-	    (venus_cs35_register_read(address, state_reg, &state) && state == 2 &&
-	     venus_cs35_register_read(address, 0x0280025cu, &error) && error == 0 &&
-	     venus_cs35_cspl_command(address, VENUS_CS35_CSPL_PAUSE) && venus_cs35_test_cspl_cycle(address, state_reg, live) &&
-	     venus_cs35_watch_paused(address, state_reg) && venus_cs35_bench_preflight(address)));
-	if (state_reg != 0) {
-		say("venus cs35: 0x%02x CSPL external clock handoff %s\n", address, verified ? "verified" : "failed");
-	}
-	if (verified && state_reg != 0 && address == 0x40 && venus_cs35_bench_power_requested()) {
-		enum venus_cs35_power_result result = venus_cs35_bench_cycle(state_reg);
-		say("venus cs35: 0x40 muted bench power result %u\n", result);
-		if (result == VENUS_CS35_POWER_RESET || result == VENUS_CS35_POWER_RESET_FAILED) {
-			return false;
-		}
-		verified = result == VENUS_CS35_POWER_OK;
-	}
-	if (verified && venus_digital.owned && !venus_digital.cancelled) {
+	bool verified = locked &&
+	    venus_cs35_register_read(address, state_reg, &state) && state == 2 &&
+	    venus_cs35_register_read(address, 0x0280025cu, &error) && error == 0 &&
+	    venus_cs35_cspl_command(address, VENUS_CS35_CSPL_PAUSE) &&
+	    venus_cs35_watch_paused(address, state_reg);
+	say("venus cs35: 0x%02x CSPL external clock handoff %s\n", address, verified ? "verified" : "failed");
+	if (verified && !venus_digital.cancelled) {
 		venus_digital.pll[address == 0x40 ? 0 : 1] = saved;
 		return venus_cs35_halo_outputs_off(address);
 	}
 	bool restored = venus_cs35_write_word_verified(address, pll, saved);
 	say("venus cs35: 0x%02x TDM BCLK PLL %s, raw IRQ3=%#x, PLL restore %s\n",
 	    address, locked ? "locked" : "unconfirmed", irq, restored ? "verified" : "failed");
-	return verified && restored && venus_cs35_halo_outputs_off(address);
+	return false;
 }
 
 /* OTP ID 8 uses the stock map 1, starting at word 2 bit 16. */
@@ -1221,9 +1027,7 @@ venus_cs35_apply_b2_errata(uint8_t address)
 			say("venus cs35: 0x%02x B2 errata readback failed at reg=%#x\n", address, patch[i].reg);
 		}
 	}
-	uint32_t apply_otp = 0;
-	PE_parse_boot_argn("adsp_venus_afe_otp_trim", &apply_otp, sizeof(apply_otp));
-	if (ready && (apply_otp == 1 || venus_digital.owned)) {
+	if (ready) {
 		ready = otp_id == 8 && venus_cs35_halo_outputs_off(address) && venus_cs35_apply_otp8(address);
 	}
 	/* Always attempt the complete lock sequence, even when a previous transfer failed. */
@@ -1253,145 +1057,7 @@ venus_cs35_restore_reset(unsigned reset)
 	return true;
 }
 
-/* Called only from the Venus boot diagnostic, before any audio path starts. */
-static bool
-venus_cs35_probe(bool release_reset, bool keep_primary, bool cap_boost, bool halo_preflight,
-    const struct darwin_cs35_image *images, bool run_halo, bool check_tdm,
-    const struct darwin_cs35_live_pcm *live)
-{
-	static const struct {
-		uint8_t address;
-		unsigned reset;
-	} amps[] = { { 0x40, 15 }, { 0x42, 42 } };
-	bool ready = true;
-	bool primary_held_high = false;
-	uint32_t b2_preflight = 0;
-	PE_parse_boot_argn("adsp_venus_afe_b2_preflight", &b2_preflight, sizeof(b2_preflight));
-
-	uint32_t apply_otp = 0;
-	PE_parse_boot_argn("adsp_venus_afe_otp_trim", &apply_otp, sizeof(apply_otp));
-	uint32_t bench_preflight = 0;
-	PE_parse_boot_argn("adsp_venus_afe_bench_preflight", &bench_preflight, sizeof(bench_preflight));
-
-	bool bench_power = venus_cs35_bench_power_requested();
-	if (bench_power && (!REDWOOD_VENUS_BENCH_POWER_BUILD || bench_preflight != 1 || live == NULL)) {
-		say("venus cs35: muted bench power refused before GPIO access\n");
-		return false;
-	}
-	if ((bench_preflight == 1 && (apply_otp != 1 || !check_tdm || !run_halo)) ||
-	    (apply_otp == 1 && b2_preflight != 1) || (b2_preflight == 1 && images == NULL) || tlmm != 0 || (keep_primary && !release_reset) || (cap_boost && !keep_primary) ||
-	    (halo_preflight && !cap_boost) || (images != NULL && !halo_preflight) ||
-	    (run_halo && images == NULL)) {
-		return false;
-	}
-	venus_cs35_bench_reset_attempted = false;
-	tlmm = ml_io_map_unmappable(TLMM_PHYS, TLMM_SIZE, VM_WIMG_IO);
-	if (tlmm == 0) {
-		return false;
-	}
-	say("venus cs35: GPIO36 cfg=%#x io=%#x, GPIO37 cfg=%#x io=%#x\n",
-	    rd(GPIO_CFG(36)), rd(GPIO_IO(36)), rd(GPIO_CFG(37)), rd(GPIO_IO(37)));
-	for (unsigned i = 0; i < sizeof(amps) / sizeof(amps[0]); i++) {
-		uint8_t address = amps[i].address;
-		unsigned reset = amps[i].reset;
-		uint32_t cfg = rd(GPIO_CFG(reset)), io = rd(GPIO_IO(reset));
-		uint32_t id, rev, power, power2;
-		bool held = (io & 1) == 0;
-
-		say("venus cs35: 0x%02x reset GPIO%u cfg=%#x io=%#x\n", address, reset, cfg, io);
-		if (release_reset && (cfg != VENUS_RESET_BOOT_CFG || io != 0 ||
-		    level(amps[1 - i].reset) != primary_held_high)) {
-			say("venus cs35: unexpected reset pin state; stopped\n");
-			ready = false;
-			break;
-		}
-		if (held && !release_reset) {
-			say("venus cs35: 0x%02x reset asserted; transaction skipped\n", address);
-			ready = false;
-			continue;
-		}
-		if (release_reset) {
-			/* Both rails use dummy regulator handles in the Venus Android driver. */
-			wr(GPIO_IO(reset), 0);
-			wr(GPIO_CFG(reset), cfg | CFG_OUTPUT);
-			spin_us(2000);
-			wr(GPIO_IO(reset), 2);
-			spin_us(20000);
-		}
-		bool reset_high = level(reset);
-		if (!reset_high) {
-			say("venus cs35: GPIO%u stayed low\n", reset);
-		}
-		bool valid = reset_high && venus_cs35_register_read(address, 0x2014, &power) &&
-		    venus_cs35_register_read(address, 0x2018, &power2);
-		if (valid) {
-			say("venus cs35: 0x%02x pwr_ctrl1=%#x pwr_ctrl2=%#x\n", address, power, power2);
-			/* PWR_CTRL2 can select blocks while PWR_CTRL1.GLOBAL_EN is clear. */
-			valid = (power & 1) == 0 &&
-			    venus_cs35_register_read(address, 0, &id) && venus_cs35_register_read(address, 4, &rev);
-		}
-		if (valid) {
-			say("venus cs35: 0x%02x id=%#x rev=%#x global_en=%u pwr_ctrl2=%#x\n",
-			    address, id, rev, power & 1, power2);
-			valid = id == 0x35a40 && (rev & 0xff) == 0xb2 && venus_cs35_check_otp(address) &&
-			    venus_cs35_check_boost(address, cap_boost) &&
-			    (!halo_preflight || venus_cs35_halo_preflight(address)) &&
-			    (b2_preflight != 1 || venus_cs35_apply_b2_errata(address)) &&
-			    (images == NULL || (venus_cs35_stage_image(address, &images[i]) &&
-			    venus_cs35_stage_calibration(address) && venus_cs35_stage_rates(address))) &&
-			    (run_halo ? venus_cs35_halo_run_test(address, check_tdm, live) : (!check_tdm || venus_cs35_tdm_pll(address, 0, NULL)));
-		}
-		if (bench_power) {
-			ready = venus_cs35_restore_reset(reset) && valid;
-			break; /* First bench cycle is limited to the main speaker. */
-		}
-		if (release_reset) {
-			if (i == 0 && keep_primary && valid) {
-				primary_held_high = true;
-				say("venus cs35: keeping 0x40 out of reset with GLOBAL_EN clear for 0x42 read\n");
-			} else if (!venus_cs35_restore_reset(reset)) {
-				ready = false;
-				break;
-			}
-		}
-		if (!valid) {
-			say("venus cs35: 0x%02x identification or disabled-power check failed\n", address);
-			ready = false;
-			if (release_reset) {
-				break;
-			}
-		}
-	}
-	if (primary_held_high) {
-		uint32_t power;
-		if (ready) {
-			ready = venus_cs35_register_read(amps[0].address, 0x2014, &power) && (power & 1) == 0;
-			say("venus cs35: 0x40 final GLOBAL_EN check %s\n", ready ? "passed" : "failed");
-		}
-		ready = venus_cs35_restore_reset(amps[0].reset) && ready;
-	}
-	ml_io_unmap(tlmm, TLMM_SIZE);
-	tlmm = 0;
-	return ready;
-}
-
-bool
-darwin_speaker_cs35_identify(bool release_reset, bool keep_primary, bool cap_boost, bool halo_preflight,
-    const struct darwin_cs35_image *images, bool run_halo)
-{
-	return venus_cs35_probe(release_reset, keep_primary, cap_boost, halo_preflight, images, run_halo, false, NULL);
-}
-
-bool
-darwin_speaker_cs35_clock_probe(const struct darwin_cs35_image *images,
-    const struct darwin_cs35_live_pcm *live)
-{
-	bool protected = images != NULL;
-
-	return venus_cs35_probe(true, true, true, protected, images, protected, true, live);
-}
-
-/* Both HALOs stay loaded across stream pauses. Output and boost always remain off. */
+/* Both HALOs stay loaded across stream pauses. */
 static const uint8_t venus_digital_addresses[] = { 0x40, 0x42 };
 static const unsigned venus_digital_resets[] = { 15, 42 };
 
@@ -1424,7 +1090,7 @@ darwin_speaker_cs35_digital_safe(void)
 {
 	if (!venus_digital.owned || venus_digital.reset_asserted) return false;
 	if (venus_digital.cancelled ||
-	    venus_digital.prepared != 3 || !level(15) || !level(42)) {
+	    venus_digital.prepared != 3 || !i2c_gpio_level(15) || !i2c_gpio_level(42)) {
 		venus_digital.cancelled = true;
 		venus_digital_reset_all();
 		return false;
@@ -1444,29 +1110,7 @@ darwin_speaker_cs35_digital_safe(void)
 bool
 darwin_speaker_cs35_digital_running(bool run)
 {
-	if (venus_output.mask) return venus_output_run(run);
-	if (!darwin_speaker_cs35_digital_safe()) {
-		return false;
-	}
-	for (unsigned i = 0; i < 2; i++) {
-		const unsigned bit = 1u << i;
-
-		if (((venus_digital.running & bit) != 0) == run) {
-			continue;
-		}
-		if (!venus_cs35_cspl_command(venus_digital_addresses[i],
-		    run ? VENUS_CS35_CSPL_RESUME : VENUS_CS35_CSPL_PAUSE)) {
-			venus_digital.cancelled = true;
-			venus_digital_reset_all();
-			return false;
-		}
-		if (run) venus_digital.running |= bit;
-		else venus_digital.running &= ~bit;
-	}
-	bool safe = darwin_speaker_cs35_digital_safe();
-	say("venus cs35: dual digital %s %s, power output inhibited\n",
-	    run ? "RESUME" : "PAUSE", safe ? "verified" : "failed");
-	return safe;
+	return venus_output_run(run);
 }
 
 bool
@@ -1505,12 +1149,12 @@ bool
 darwin_speaker_cs35_digital_open(const struct darwin_cs35_image *images)
 {
 	if (tlmm != 0 || images == NULL || images[0].count != 8 || images[1].count != 8 ||
-	    venus_cs35_bench_power_requested() ||
 	    !darwin_board_has(DARWIN_HAS_SPEAKER_CS35L41)) {
 		return false;
 	}
 	/* cancelled may already be set by a simultaneous shutdown request. */
-	if (venus_digital.cancelled || !venus_output_options()) return false;
+	if (venus_digital.cancelled) return false;
+	venus_output_init_options();
 	venus_digital.prepared = venus_digital.released = venus_digital.running = 0;
 	venus_digital.reset_asserted = false;
 	tlmm = ml_io_map_unmappable(TLMM_PHYS, TLMM_SIZE, VM_WIMG_IO);
@@ -1535,23 +1179,23 @@ darwin_speaker_cs35_digital_open(const struct darwin_cs35_image *images)
 		spin_us(2000);
 		wr(GPIO_IO(reset), 2);
 		spin_us(20000);
-		bool ready = level(reset) && venus_cs35_register_read(address, 0x2014u, &power) && (power & 1) == 0 &&
+		bool ready = i2c_gpio_level(reset) && venus_cs35_register_read(address, 0x2014u, &power) && (power & 1) == 0 &&
 		    venus_cs35_register_read(address, 0, &id) && id == 0x35a40 &&
 		    venus_cs35_register_read(address, 4, &revision) && (revision & 0xff) == 0xb2 &&
-		    venus_cs35_check_otp(address) && venus_cs35_check_boost(address, true) &&
+		    venus_cs35_check_otp(address) && venus_cs35_check_boost(address) &&
 		    venus_cs35_halo_preflight(address) && venus_cs35_apply_b2_errata(address) &&
 		    venus_cs35_stage_image(address, &images[i]) && venus_cs35_stage_calibration(address) &&
-		    venus_cs35_stage_rates(address) && venus_cs35_halo_run_test(address, true, NULL);
+		    venus_cs35_stage_rates(address) && venus_cs35_halo_start(address);
 		if (!ready) break;
 	}
 	if (!darwin_speaker_cs35_digital_safe()) {
 		darwin_speaker_cs35_digital_close();
 		return false;
 	}
-	if (venus_output.mask && (!venus_output_prepare() || !darwin_speaker_cs35_digital_safe())) {
+	if (!venus_output_prepare() || !darwin_speaker_cs35_digital_safe()) {
 		darwin_speaker_cs35_digital_close();
 		return false;
 	}
-	say("venus cs35: dual digital session prepared, both HALOs paused, power output inhibited\n");
+	say("venus cs35: stereo session prepared, both HALOs paused and ready\n");
 	return true;
 }

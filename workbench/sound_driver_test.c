@@ -90,6 +90,8 @@ darwin_test_wr(vm_offset_t address, uint32_t value)
 }
 
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size __unused, unsigned int flags __unused) { return phys; }
+void ml_io_unmap(vm_offset_t address __unused, vm_size_t size __unused) { }
 
 /* memory the driver asks for: pages of the host's, at the addresses they have here */
 uint64_t kvtophys(vm_offset_t va) { return va; }
@@ -204,6 +206,19 @@ bool darwin_speaker_healthy(void) { return speakers_play; }
 void darwin_speaker_stop(void) { speaker_stops++; }
 void darwin_speaker_quiesce(void) { }
 uint32_t darwin_speaker_monitor(bool tell __unused) { return 0; }
+bool darwin_adsp_cs35_images(struct darwin_cs35_image *images __unused) { return false; }
+bool darwin_speaker_cs35_digital_open(const struct darwin_cs35_image *images __unused) { return false; }
+bool darwin_speaker_cs35_digital_running(bool run __unused) { return false; }
+bool darwin_speaker_cs35_digital_safe(void) { return false; }
+bool darwin_speaker_cs35_digital_close(void) { return true; }
+void darwin_speaker_cs35_digital_cancel(void) { }
+bool darwin_speaker_cs35_output_start(void) { return false; }
+void darwin_speaker_cs35_output_request(bool active __unused, uint32_t extra __unused, bool muted __unused) { }
+bool darwin_speaker_cs35_output_status(bool *alive) { *alive = false; return true; }
+bool darwin_speaker_cs35_output_audible(void) { return false; }
+void darwin_speaker_cs35_output_stop(void) { }
+bool darwin_audio_sink_muted(void) { return false; }
+uint32_t darwin_audio_sink_attenuation(uint32_t minimum, uint32_t maximum __unused) { return minimum; }
 void darwin_guard_configure(bool hpf __unused, uint32_t gain __unused) { }
 /* the level the guard was last told; a period in the guard can be held there until the guard is told it is silent */
 static volatile uint32_t guard_attenuation;
