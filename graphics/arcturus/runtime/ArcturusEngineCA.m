@@ -649,6 +649,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (arcturus_engine_texture *)darwinTexture;
 - (void)darwinSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (void)darwinShadow:(IOSurfaceRef)surface;
+- (void)darwinShadow:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (BOOL)darwinIsShadow;
 - (BOOL)darwinIsTurned;
 - (void)darwinTurnInto:(arcturus_engine_cb *)cb;
@@ -2234,6 +2235,8 @@ HM_REFUSES_OUT_LOUD
 	NSMutableIndexSet *_visibilityCounted;      /* the result words (offset / 8) a draw of this encoder has counted into */
 	struct ca_paths_map _mask;                  /* CoreAnimation's path mask: each band's columns where it may not be 0 */
 	BOOL _inPathDraw;                           /* -darwinPathDraw: is drawing (its draw is not judged again) */
+	BOOL _canary;                               /* cached hm_canary_on() for this encoder */
+	unsigned _gmemOff;                          /* cached hm_gmem_off() for this encoder */
 	BOOL _vsTexDirty;                           /* vertex textures/samplers need syncing to core before draw */
 }
 - (instancetype)initWithDarwinCommandBuffer:(ArcturusCommandBuffer *)commandBuffer pass:(const struct arcturus_engine_render_pass *)pass
@@ -3071,6 +3074,9 @@ hm_shown(const char *name)
 	}
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		args[0] = 0;
+	}
+	if (strcmp(name, "cameracaptured") == 0 && strstr(args, "cam=0") != NULL) {
+		return false;
 	}
 	if ((at = strstr(args, "metal_not=")) != NULL && hm_listed(at + 10, name)) {
 		return false;
@@ -4926,7 +4932,7 @@ hm_compress_rt_ok(void)
 	static int on = -1;
 
 	if (on < 0) {
-		on = !hm_boot_arg_set("metal_ubwc_rt=0");
+		on = !hm_boot_arg_set("metal_ubwc_rt=0");   /* on by default: the boot line is nearly full */
 	}
 	return on;
 }
@@ -4961,7 +4967,7 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
  * command buffer still drawing into the old one is no hazard: the GPU takes passes one after the other off one ring, as
  * it does two passes into the same texture.
  */
-#define HM_MEMORYLESS_KEEP      (96u << 20)
+#define HM_MEMORYLESS_KEEP      (128u << 20)
 #define HM_MEMORYLESS_SLOTS     32
 
 struct hm_memoryless {
@@ -5243,7 +5249,29 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		}
 	} else {
 		texture = NULL;
-		if (memoryless) {
+		if ((usage & MTLTextureUsageRenderTarget) != 0 && (usage & MTLTextureUsageShaderRead) == 0 &&
+		    [descriptor pixelFormat] != MTLPixelFormatDepth32Float &&
+		    [descriptor pixelFormat] != MTLPixelFormatDepth32Float_Stencil8 &&
+		    [descriptor pixelFormat] != MTLPixelFormatStencil8) {
+			/* CoreAnimation's downsample_4_frag_lph in PosterBoard samples a render-target texture made
+			 * without ShaderRead; linear color textures share the exact same layout for both. */
+			if (memoryless) {
+				texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4],
+							     usage | MTLTextureUsageShaderRead);
+			}
+			if (texture == NULL) {
+				texture = arcturus_engine_texture_new_levels(_gpu, (unsigned)[descriptor textureType],
+									  (unsigned)[descriptor pixelFormat],
+									  (unsigned)[descriptor width],
+									  (unsigned)[descriptor height],
+									  (unsigned)[descriptor mipmapLevelCount],
+									  (unsigned)(usage | MTLTextureUsageShaderRead));
+			}
+			if (texture != NULL) {
+				usage |= MTLTextureUsageShaderRead;
+			}
+		}
+		if (memoryless && texture == NULL) {
 			texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage);
 		}
 		if (texture == NULL) {
@@ -5421,12 +5449,13 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		 * driver does not hold it to the usage. A surface's rows are linear, so a render target costs nothing here;
 		 * one is added wherever the core takes it for the format, and the usage asked for is the fallback. */
 		texture = NULL;
-		if ((usage & MTLTextureUsageRenderTarget) == 0) {
+		const MTLTextureUsage fullUsage = usage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		if (fullUsage != usage) {
 			texture = arcturus_engine_texture_new_iosurface(_gpu, IOSurfaceGetID(surface), (unsigned)plane, (unsigned)[descriptor pixelFormat],
 								     (unsigned)[descriptor width], (unsigned)[descriptor height],
-								     (unsigned)(usage | MTLTextureUsageRenderTarget));
+								     (unsigned)fullUsage);
 			if (texture != NULL) {
-				usage |= MTLTextureUsageRenderTarget;
+				usage = fullUsage;
 			}
 		}
 		if (texture == NULL) {
@@ -5434,11 +5463,12 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 								     (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage);
 		}
 	}
-	if (texture == NULL && IOSurfaceGetPlaneCount(surface) <= 1 && IOSurfaceGetBytesPerRow(surface) % 64 != 0 &&
+	if (texture == NULL &&
+	    ((IOSurfaceGetPlaneCount(surface) <= 1 && IOSurfaceGetBytesPerRow(surface) % 64 != 0 && plane == 0) ||
+	     (IOSurfaceGetPlaneCount(surface) > 1 && plane < IOSurfaceGetPlaneCount(surface))) &&
 	    ([descriptor usage] == MTLTextureUsageUnknown ||
 	     ([descriptor usage] & ~MTLTextureUsagePixelFormatView & ~MTLTextureUsageShaderRead & ~MTLTextureUsageRenderTarget &
-	      ~MTLTextureUsageShaderWrite) == 0) &&
-	    plane == 0) {
+	      ~MTLTextureUsageShaderWrite) == 0)) {
 		/* rows the GPU cannot take where they lie: a copy of them (-darwinShadow:), made again when the surface
 		 * changes. Whatever writes the copy -- a kernel, or a pass drawing into it, which backboardd does with the
 		 * App Library's snapshot (4512-byte rows) whatever usage it asked for -- goes back into the surface when its
@@ -5456,9 +5486,10 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		}
 		if (copy != NULL) {
 			HM_ONCE("a texture over an IOSurface of rows the GPU cannot take (%zu bytes) is a copy of them, made again when the "
-				"surface changes\n", IOSurfaceGetBytesPerRow(surface));
+				"surface changes\n", IOSurfaceGetPlaneCount(surface) > 1 ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) :
+				IOSurfaceGetBytesPerRow(surface));
 			t = [[ArcturusTexture alloc] initWithDarwinDevice:self texture:copy descriptor:descriptor usage:copyUsage];
-			[t darwinShadow:surface];
+			[t darwinShadow:surface plane:plane];
 			return t;
 		}
 	}
@@ -5804,6 +5835,10 @@ HM_REFUSES_OUT_LOUD
 	HM_ONCE("a buffer was asked to become aliasable; every buffer here is its own allocation and none aliases another\n");
 }
 
+- (int)responsibleProcess                        { return 0; }
+- (void)setResponsibleProcess:(int)pid           { (void)pid; }
+- (kern_return_t)setOwnerWithIdentity:(mach_port_t)identity { (void)identity; return KERN_SUCCESS; }
+
 /* the kernel holds the pages from allocation to release, so a buffer here is never volatile, whatever was asked */
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
@@ -5869,7 +5904,6 @@ HM_REFUSES_OUT_LOUD
 /* debug markers name ranges for a GPU debugger; there is none here, and keeping nothing loses nothing */
 - (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
 - (void)removeAllDebugMarkers { }
-- (void)setResponsibleProcess:(int)pid { (void)pid; }
 - (void)setResponsibleTaskIDs:(const unsigned int *)ids count:(NSUInteger)count { (void)ids; (void)count; }
 
 @end
@@ -6005,6 +6039,7 @@ HM_REFUSES_OUT_LOUD
 - (BOOL)doesAliasAllResources:(const id *)resources count:(NSUInteger)count { (void)resources; (void)count; return NO; }
 - (int)responsibleProcess                        { return 0; }   /* no accounting of GPU memory by process in this kernel */
 - (void)setResponsibleProcess:(int)pid           { (void)pid; }
+- (kern_return_t)setOwnerWithIdentity:(mach_port_t)identity { (void)identity; return KERN_SUCCESS; }
 
 /* --- <MTLTexture>: the shape --- */
 
@@ -6060,6 +6095,20 @@ HM_REFUSES_OUT_LOUD
 
 /* A copy a kernel or a pass may have written: its rows back into the surface, the surface's seed moving as for any
  * write, and the copy then current with it (the next refresh does not read back what was just written). */
+static void
+hm_surface_plane_info(IOSurfaceRef s, NSUInteger plane, void **base, size_t *rowBytes, size_t *height)
+{
+	if (IOSurfaceGetPlaneCount(s) > 1 && plane < IOSurfaceGetPlaneCount(s)) {
+		*base = IOSurfaceGetBaseAddressOfPlane(s, plane);
+		*rowBytes = IOSurfaceGetBytesPerRowOfPlane(s, plane);
+		*height = IOSurfaceGetHeightOfPlane(s, plane);
+	} else {
+		*base = IOSurfaceGetBaseAddress(s);
+		*rowBytes = IOSurfaceGetBytesPerRow(s);
+		*height = IOSurfaceGetHeight(s);
+	}
+}
+
 - (void)darwinWriteBackShadow
 {
 	if (_parent != nil) {
@@ -6074,19 +6123,26 @@ HM_REFUSES_OUT_LOUD
 	 * when it is encoded -- before the last one's command buffer has written back when the GPU is busy. Writing a
 	 * whole copy back then put its stale rows over what the other pass drew: black bands that moved from frame to
 	 * frame. Against the base, each copy carries only its own drawing, and passes into different parts merge. */
-	const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
-	const double began = hm_now();
-	uint8_t *now = malloc(bytes);
+	void *surfacePtr = NULL;
+	size_t rowBytes = 0, height = 0;
 
-	if (now == NULL || IOSurfaceLock(_iosurface, 0, NULL) != kIOReturnSuccess) {
-		free(now);
+	if (IOSurfaceLock(_iosurface, 0, NULL) != kIOReturnSuccess) {
 		return;
 	}
-	uint8_t *surface = IOSurfaceGetBaseAddress(_iosurface);
+	hm_surface_plane_info(_iosurface, _iosurfacePlane, &surfacePtr, &rowBytes, &height);
+	const size_t bytes = rowBytes * height;
+	const double began = hm_now();
+	uint8_t *now = surfacePtr != NULL && bytes != 0 ? malloc(bytes) : NULL;
+
+	if (now == NULL) {
+		IOSurfaceUnlock(_iosurface, 0, NULL);
+		return;
+	}
+	uint8_t *surface = surfacePtr;
 
 	memcpy(now, _shadowBase != NULL ? _shadowBase : surface, bytes);
 	(void)arcturus_engine_texture_read(_texture, 0, 0, arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture), now,
-					(uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
+					(uint64_t)rowBytes);
 	if (_shadowBase == NULL) {
 		memcpy(surface, now, bytes);
 	} else {
@@ -6103,12 +6159,17 @@ HM_REFUSES_OUT_LOUD
 	hm_fps_shadow(NO, hm_now() - began);
 }
 
-- (void)darwinShadow:(IOSurfaceRef)surface
+- (void)darwinShadow:(IOSurfaceRef)surface plane:(NSUInteger)plane
 {
-	[self darwinSetIOSurface:surface plane:0];
+	[self darwinSetIOSurface:surface plane:plane];
 	_shadow = YES;
 	_shadowSeed = IOSurfaceGetSeed(surface) + 1;   /* (not the surface's seed: the first refresh copies) */
 	[self darwinRefreshShadow];
+}
+
+- (void)darwinShadow:(IOSurfaceRef)surface
+{
+	[self darwinShadow:surface plane:0];
 }
 
 /* A '420f' or '420v' surface sampled as Metal's private format 500. Apple's texture unit converts YCbCr to RGB as it
@@ -6134,7 +6195,11 @@ HM_REFUSES_OUT_LOUD
 	[self darwinShadow:surface];
 }
 
-static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5f); }
+static inline uint8_t
+hm_clamp8_int(int32_t v)
+{
+	return (uint8_t)(v <= 0 ? 0 : v >= 255 ? 255 : v);
+}
 
 - (void)darwinConvertYCbCr
 {
@@ -6142,44 +6207,75 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	const uint8_t *luma = IOSurfaceGetBaseAddressOfPlane(_iosurface, 0), *chroma = IOSurfaceGetBaseAddressOfPlane(_iosurface, 1);
 	const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 0), chromaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 1);
 	const size_t cw = IOSurfaceGetWidthOfPlane(_iosurface, 1), ch = IOSurfaceGetHeightOfPlane(_iosurface, 1);
-	/* Kr, Kb of the matrix; G from Y = Kr R + Kg G + Kb B */
-	const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
-	const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, yo = _ycbcrFull ? 0.0f : 16.0f, cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
-	uint8_t *rows = malloc(w * h * 4);
 
-	if (rows == NULL || luma == NULL || chroma == NULL || cw == 0 || ch == 0) {
-		free(rows);
+	if (luma == NULL || chroma == NULL || cw == 0 || ch == 0) {
 		return;
 	}
-	for (size_t j = 0; j < h; j++) {
-		const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j / 2, ch - 1) * chromaRow;
-		uint8_t *out = rows + j * w * 4;
+	if (_shadowBase == NULL) {
+		_shadowBase = malloc(w * h * 4);
+		if (_shadowBase == NULL) {
+			return;
+		}
+	}
+	uint8_t *rows = _shadowBase;
+	const size_t pairEnd = MIN(w / 2, cw) * 2;
 
-		for (size_t i = 0; i < w; i++) {
-			const size_t c = MIN(i / 2, cw - 1) * 2;
+	if (_ycbcrFormat == (MTLPixelFormat)540) {
+		for (size_t j = 0; j < h; j++) {
+			const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j >> 1, ch - 1) * chromaRow;
+			uint32_t *out = (uint32_t *)(rows + j * w * 4);
 
-			/* RGB8_420_2P (540) is the planes as they are, the chroma at each pixel: R Cr, G Y, B Cb. VideoToolbox's
-			 * converter samples it, takes (G, B, R) as (Y, Cb, Cr) and applies the matrix itself; converted here
-			 * too, the live wallpaper came out in colours it never had. */
-			if (_ycbcrFormat == (MTLPixelFormat)540) {
-				out[4 * i] = cl[c + 1];
-				out[4 * i + 1] = yl[i];
-				out[4 * i + 2] = cl[c];
-				out[4 * i + 3] = 255;
-				continue;
+			for (size_t i = 0; i < pairEnd; i += 2) {
+				const uint32_t cb = cl[i], cr = cl[i + 1];
+				const uint32_t c_base = 0xff000000u | (cb << 16) | cr;
+				out[i] = c_base | ((uint32_t)yl[i] << 8);
+				out[i + 1] = c_base | ((uint32_t)yl[i + 1] << 8);
 			}
-			const float y = (yl[i] - yo) * ys, cb = (cl[c] - 128.0f) * cs, cr = (cl[c + 1] - 128.0f) * cs;
-			const float r = y + 2.0f * (1.0f - kr) * cr, b = y + 2.0f * (1.0f - kb) * cb;
-			const float g = (y - kr * r - kb * b) / kg;
+			for (size_t i = pairEnd; i < w; i++) {
+				const size_t c = (cw - 1) * 2;
+				out[i] = 0xff000000u | ((uint32_t)cl[c] << 16) | ((uint32_t)yl[i] << 8) | cl[c + 1];
+			}
+		}
+	} else {
+		/* Fixed-point Q10 coefficients: BT.709 vs BT.601, full vs video ('420v') range */
+		const int32_t cy = _ycbcrFull ? 1024 : 1192;
+		const int32_t yo = _ycbcrFull ? 0 : 16;
+		const int32_t cr_r = _ycbcr == 2 ? (_ycbcrFull ? 1613 : 1836) : (_ycbcrFull ? 1436 : 1635);
+		const int32_t cb_g = _ycbcr == 2 ? (_ycbcrFull ? -192 : -218) : (_ycbcrFull ? -352 : -401);
+		const int32_t cr_g = _ycbcr == 2 ? (_ycbcrFull ? -479 : -545) : (_ycbcrFull ? -731 : -833);
+		const int32_t cb_b = _ycbcr == 2 ? (_ycbcrFull ? 1900 : 2163) : (_ycbcrFull ? 1815 : 2066);
 
-			out[4 * i] = hm_clamp8(r);
-			out[4 * i + 1] = hm_clamp8(g);
-			out[4 * i + 2] = hm_clamp8(b);
-			out[4 * i + 3] = 255;
+		for (size_t j = 0; j < h; j++) {
+			const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j >> 1, ch - 1) * chromaRow;
+			uint8_t *out = rows + j * w * 4;
+
+			for (size_t i = 0; i < pairEnd; i += 2) {
+				const int32_t cb = (int32_t)cl[i] - 128, cr = (int32_t)cl[i + 1] - 128;
+				const int32_t dr = cr_r * cr + 512, dg = cb_g * cb + cr_g * cr + 512, db = cb_b * cb + 512;
+				const int32_t y0 = cy * ((int32_t)yl[i] - yo), y1 = cy * ((int32_t)yl[i + 1] - yo);
+
+				out[4 * i] = hm_clamp8_int((y0 + dr) >> 10);
+				out[4 * i + 1] = hm_clamp8_int((y0 + dg) >> 10);
+				out[4 * i + 2] = hm_clamp8_int((y0 + db) >> 10);
+				out[4 * i + 3] = 255;
+				out[4 * i + 4] = hm_clamp8_int((y1 + dr) >> 10);
+				out[4 * i + 5] = hm_clamp8_int((y1 + dg) >> 10);
+				out[4 * i + 6] = hm_clamp8_int((y1 + db) >> 10);
+				out[4 * i + 7] = 255;
+			}
+			for (size_t i = pairEnd; i < w; i++) {
+				const size_t c = (cw - 1) * 2;
+				const int32_t cb = (int32_t)cl[c] - 128, cr = (int32_t)cl[c + 1] - 128;
+				const int32_t y = cy * ((int32_t)yl[i] - yo);
+
+				out[4 * i] = hm_clamp8_int((y + cr_r * cr + 512) >> 10);
+				out[4 * i + 1] = hm_clamp8_int((y + cb_g * cb + cr_g * cr + 512) >> 10);
+				out[4 * i + 2] = hm_clamp8_int((y + cb_b * cb + 512) >> 10);
+				out[4 * i + 3] = 255;
+			}
 		}
 	}
 	(void)arcturus_engine_texture_replace(_texture, 0, 0, (unsigned)w, (unsigned)h, rows, (uint64_t)w * 4);
-	free(rows);
 }
 
 - (void)darwinRefreshShadow
@@ -6200,17 +6296,23 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (_ycbcr != 0) {
 		[self darwinConvertYCbCr];
 	} else {
-		(void)arcturus_engine_texture_replace(_texture, 0, 0, arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture),
-						   IOSurfaceGetBaseAddress(_iosurface), (uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
-		/* a copy something writes keeps what it took, for -darwinWriteBackShadow to tell its own drawing from */
-		if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0) {
-			const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
+		void *surfacePtr = NULL;
+		size_t rowBytes = 0, height = 0;
 
-			if (_shadowBase == NULL) {
-				_shadowBase = malloc(bytes);
-			}
-			if (_shadowBase != NULL) {
-				memcpy(_shadowBase, IOSurfaceGetBaseAddress(_iosurface), bytes);
+		hm_surface_plane_info(_iosurface, _iosurfacePlane, &surfacePtr, &rowBytes, &height);
+		if (surfacePtr != NULL && rowBytes != 0) {
+			(void)arcturus_engine_texture_replace(_texture, 0, 0, arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture),
+							   surfacePtr, (uint64_t)rowBytes);
+			/* a copy something writes keeps what it took, for -darwinWriteBackShadow to tell its own drawing from */
+			if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0) {
+				const size_t bytes = rowBytes * height;
+
+				if (_shadowBase == NULL) {
+					_shadowBase = malloc(bytes);
+				}
+				if (_shadowBase != NULL) {
+					memcpy(_shadowBase, surfacePtr, bytes);
+				}
 			}
 		}
 	}
@@ -8729,7 +8831,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	}
 	const BOOL trackCommitTime = hm_fps_on() || hm_timeline_on() || hm_touch_lat_on() || hm_canary_on();
 	_committedAt = trackCommitTime ? hm_now() : 0.0;
-	if (hm_canary_on()) {
+	if (_canary) {
 		/* (metal_canary: registers a draw's other words wrote that its static group holds -- appendGrouped's invariant, 0) */
 		/* (and kGmemVerifyStatics, on with the canary: draws whose static group held other words than their own) */
 		static double lastSaid;
@@ -10908,6 +11010,8 @@ hm_prewarm_start(void)
 	_colorTexture = [texture retain];
 	_pass = *pass;
 	_frontFacingWinding = MTLWindingClockwise;   /* Metal's default */
+	_canary = hm_canary_on();
+	_gmemOff = hm_gmem_off();
 	_vsTexDirty = YES;
 	hm_mask_begin(&_pass, &_mask);
 	return self;
@@ -11781,7 +11885,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		return NO;
 	}
 	/* (metal_gmem_off's 2048, a measurement: the path renderer's draws left out, to time the pass without them) */
-	if ((hm_gmem_off() & 2048) != 0) {
+	if ((_gmemOff & 2048) != 0) {
 		return YES;
 	}
 	const float *m = hm_vs_bytes(vs, _vsOffsets, _vsHighest, 2, 64);
@@ -11875,7 +11979,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		arcturus_engine_cb_refuse(cb, _refused);
 		return;
 	}
-	if (hm_canary_on()) {
+	if (_canary) {
 		for (unsigned i = 0; i < _vsHighest; i++) {
 			if (_vsBuffers[i] != nil) [_commandBuffer darwinCanaryNote:_vsBuffers[i] offset:_vsOffsets[i] stage:0 index:i];
 		}

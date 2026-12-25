@@ -2598,6 +2598,13 @@ TEST(a_clear_packs_the_colour_as_each_format_holds_it) {
         {PixelFormat::kRGBA32Float, {1.5, -0.0, 0.0, 1.0}, 16, {0, 0, 0xc0, 0x3f, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0x3f}},
         {PixelFormat::kR32Uint, {7.0, 0.0, 0.0, 0.0}, 4, {7, 0, 0, 0}},
         {PixelFormat::kRGBA32Uint, {1.0, 2.0, 4294967295.0, 0.0}, 16, {1, 0, 0, 0, 2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0}},
+        {PixelFormat::kRG16Uint, {1000.0, 65535.0, 0.0, 0.0}, 4, {0xe8, 0x03, 0xff, 0xff}},
+        {PixelFormat::kRG16Sint, {-1.0, 32767.0, 0.0, 0.0}, 4, {0xff, 0xff, 0xff, 0x7f}},
+        {PixelFormat::kRGBA16Uint, {1.0, 2.0, 3.0, 65535.0}, 8, {1, 0, 2, 0, 3, 0, 0xff, 0xff}},
+        {PixelFormat::kR8Uint, {200.0, 0.0, 0.0, 0.0}, 1, {200}},
+        {PixelFormat::kRGBA8Sint, {-1.0, 127.0, -128.0, 0.0}, 4, {0xff, 0x7f, 0x80, 0}},
+        {PixelFormat::kRG32Uint, {1.0, 4294967295.0, 0.0, 0.0}, 8, {1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}},
+        {PixelFormat::kRGBA32Sint, {-1.0, 2147483647.0, -2147483648.0, 0.0}, 16, {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0x80, 0, 0, 0, 0}},
     };
     for (const Case& c : cases) {
         Rig r;

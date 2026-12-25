@@ -63,6 +63,15 @@ static inline void append(std::vector<uint32_t>& words, uint32_t header, const u
     } else if (n == 2) {
         words.push_back(values[0]);
         words.push_back(values[1]);
+    } else if (n == 3) {
+        words.push_back(values[0]);
+        words.push_back(values[1]);
+        words.push_back(values[2]);
+    } else if (n == 4) {
+        words.push_back(values[0]);
+        words.push_back(values[1]);
+        words.push_back(values[2]);
+        words.push_back(values[3]);
     } else if (n != 0) {
         words.insert(words.end(), values, values + n);
     }

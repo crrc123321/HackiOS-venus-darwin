@@ -254,7 +254,7 @@ gpuRefusalSaid(void)
 #define GPU_SUBMIT_BO_TRACK     0x8000u         /* a submission's buffer flag (Turnip's darwin transport): named for the surface's
                                                  * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
-#define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+#define GPU_ASK_AGAIN_US        60              /* while waiting for the core: how long between two looks at how far it is */
 #define GPU_PUSH_AGAIN_MS       16              /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (darwin_gpu_...) */
@@ -2132,7 +2132,7 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 				}
 				b->seed = s->snapshotSeed;
 				b->pushed = began;
-			} else if (seed == b->seed && !b->seen && began - b->pushed < again) {
+			} else if (seed == b->seed && !b->seen && (s->scanoutPhys != 0 || s->isScanout || began - b->pushed < again)) {
 				continue;
 			} else {
 				b->seed = seed;
@@ -2159,8 +2159,9 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 		if (b->kernel == NULL) {
 			continue;               /* (a buffer of no kernel mapping: write-combined for the program, nothing cached) */
 		}
-		darwin_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
-		gGPUStat.flushed += b->flushSize ? b->flushSize : b->size;
+		uint64_t fsz = b->flushSize ? b->flushSize : b->size;
+		darwin_gpu_to_memory(b->kernel, fsz);
+		gGPUStat.flushed += fsz;
 	}
 	darwin_gpu_to_memory(NULL, 0);                 /* (and what was written last is in memory: a barrier) */
 	gGPUStat.flushing += mach_absolute_time() - began;
@@ -2249,6 +2250,15 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 			b->fence = request->fence;
 			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
+				/* Bump seed once per write submission on multi-plane (YCbCr) surfaces so CPU shadow
+				 * converters (DarwinMetalCA darwinRefreshShadow) see GPU-written updates to reused slots. */
+				if ((flags & MSM_SUBMIT_BO_WRITE) != 0 && b->surface->snapshot == NULL &&
+				    b->surface->info.planeCount > 1) {
+					if (b->surface->drawn != request->fence) {
+						b->surface->shared()->seed++;
+					}
+					b->seed = b->surface->shared()->seed;
+				}
 				b->surface->drawn = request->fence;
 			}
 		}
@@ -2591,4 +2601,289 @@ DarwinGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		memcpy(args->structureOutput, &r, args->structureOutputSize);
 	}
 	return ret;
+}
+
+/*
+ * Adreno A660 CP_BLIT (2D bilinear scale) for MiniIOMobileFramebuffer:
+ * scales a single full-screen BGRA8888 MiniIOSurface into the active 1440x3200
+ * CB4 flip buffer, then MiniIOMobileFramebuffer flips DPU VIG0+VIG1 to it.
+ */
+static inline uint32_t
+pm4_odd_parity(uint32_t v)
+{
+	v ^= v >> 16;
+	v ^= v >> 8;
+	v ^= v >> 4;
+	v ^= v >> 2;
+	v ^= v >> 1;
+	return (v & 1) ^ 1;
+}
+
+static inline uint32_t
+pm4_pkt4(uint32_t reg, uint32_t n)
+{
+	return (4u << 28) | n | (pm4_odd_parity(n) << 7) | (reg << 8) | (pm4_odd_parity(reg) << 27);
+}
+
+static inline uint32_t
+pm4_pkt7(uint32_t op, uint32_t n)
+{
+	return (7u << 28) | n | (pm4_odd_parity(n) << 15) | (op << 16) | (pm4_odd_parity(op) << 23);
+}
+
+static struct {
+	bool ready;
+	bool failed;
+	IOBufferMemoryDescriptor * ibDesc;
+	IOBufferMemoryDescriptor * scratchDesc;
+	uint32_t * ibCPU;
+	uint64_t ibVA;
+	uint64_t scratchVA;
+	IOMemoryDescriptor * dstDesc[3];
+	uint64_t dstVA[3];
+	uint64_t dstSize;
+	struct {
+		IOMemoryDescriptor * desc;
+		uint32_t offset;
+		uint32_t bytes;
+		uint64_t va;
+		uint64_t mappedSize;
+		uint64_t lastUse;
+	} src[4];
+	uint64_t tick;
+} gBlit;
+
+static bool
+blitMapDesc(IOMemoryDescriptor * desc, uint32_t offset, uint32_t bytes, uint64_t va, bool readOnly)
+{
+	uint64_t mapped = 0;
+
+	while (mapped < bytes) {
+		addr64_t segLen = 0;
+		addr64_t pa = desc->getPhysicalSegment((IOByteCount) offset + (IOByteCount) mapped, &segLen, kIOMemoryMapperNone);
+		if (pa == 0 || segLen < 4096) {
+			return false;
+		}
+		uint64_t chunk = segLen & ~4095ULL;
+		if (chunk > bytes - mapped) {
+			chunk = round_page_64(bytes - mapped);
+		}
+		for (uint64_t sub = 0; sub < chunk; sub += 4096) {
+			if (!darwin_gpu_map(va + mapped + sub, pa + sub, readOnly)) {
+				return false;
+			}
+		}
+		mapped += chunk;
+	}
+	darwin_gpu_mapped();
+	return true;
+}
+
+extern "C" bool
+darwin_gpu_scale_blit(IOMemoryDescriptor * srcDesc, uint32_t srcOffset, uint32_t srcW, uint32_t srcH, uint32_t srcPitch,
+    IOMemoryDescriptor * const * dsts, unsigned dstCount, unsigned dstIdx, uint32_t dstW, uint32_t dstH, uint32_t dstPitch, bool filter)
+{
+	if (gGPULock == NULL || srcDesc == NULL || dsts == NULL || dstCount == 0 || dstCount > 3 || dstIdx >= dstCount) {
+		return false;
+	}
+	for (unsigned i = 0; i < dstCount; i++) {
+		if (dsts[i] == NULL) {
+			return false;
+		}
+	}
+	if ((srcOffset & 0xfff) != 0 || (srcPitch & 63) != 0 || (dstPitch & 63) != 0) {
+		return false;
+	}
+	uint32_t srcBytes = (uint32_t) round_page_64((uint64_t) srcH * srcPitch);
+	uint64_t dstBytes = round_page_64((uint64_t) dstH * dstPitch);
+	if (srcBytes > (20u << 20)) {
+		return false;
+	}
+
+	IOLockLock(gGPULock);
+	if (gBlit.failed || !darwin_gpu_ready()) {
+		IOLockUnlock(gGPULock);
+		return false;
+	}
+	if (!gBlit.ready) {
+		gBlit.ibDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, PAGE_SIZE, PAGE_SIZE);
+		gBlit.scratchDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, PAGE_SIZE, PAGE_SIZE);
+		if (gBlit.ibDesc == NULL || gBlit.scratchDesc == NULL) {
+			gBlit.failed = true;
+			IOLockUnlock(gGPULock);
+			return false;
+		}
+		gBlit.ibCPU = (uint32_t *) gBlit.ibDesc->getBytesNoCopy();
+		gBlit.ibVA = darwin_gpu_address(PAGE_SIZE);
+		gBlit.scratchVA = darwin_gpu_address(PAGE_SIZE);
+		bool dstMapped = gBlit.ibCPU != NULL && gBlit.ibVA && gBlit.scratchVA &&
+		    blitMapDesc(gBlit.ibDesc, 0, PAGE_SIZE, gBlit.ibVA, true) &&
+		    blitMapDesc(gBlit.scratchDesc, 0, PAGE_SIZE, gBlit.scratchVA, false);
+		for (unsigned i = 0; i < dstCount && dstMapped; i++) {
+			gBlit.dstVA[i] = darwin_gpu_address(dstBytes);
+			dstMapped = gBlit.dstVA[i] && blitMapDesc(dsts[i], 0, (uint32_t) dstBytes, gBlit.dstVA[i], false);
+			gBlit.dstDesc[i] = dsts[i];
+		}
+		if (!dstMapped) {
+			IOLog("DarwinGPU: gBlit init failed (ibVA=%#llx scratchVA=%#llx dst0=%#llx dst1=%#llx dst2=%#llx)\n",
+			    gBlit.ibVA, gBlit.scratchVA, gBlit.dstVA[0], gBlit.dstVA[1], gBlit.dstVA[2]);
+			gBlit.failed = true;
+			IOLockUnlock(gGPULock);
+			return false;
+		}
+		gBlit.dstSize = dstBytes;
+		gBlit.ready = true;
+		IOLog("DarwinGPU: 2D CP_BLIT scaler ready (src=%ux%u pitch=%u off=%u -> dst=%ux%u pitch=%u, dst0=%#llx dst1=%#llx dst2=%#llx)\n",
+		    srcW, srcH, srcPitch, srcOffset, dstW, dstH, dstPitch, gBlit.dstVA[0], gBlit.dstVA[1], gBlit.dstVA[2]);
+	}
+	if (gBlit.dstDesc[dstIdx] != dsts[dstIdx] || gBlit.dstSize != dstBytes) {
+		IOLockUnlock(gGPULock);
+		return false;
+	}
+
+	gBlit.tick++;
+	int slot = -1;
+	int oldest = 0;
+	for (int i = 0; i < 4; i++) {
+		if (gBlit.src[i].desc == srcDesc && gBlit.src[i].offset == srcOffset && gBlit.src[i].bytes == srcBytes) {
+			slot = i;
+			break;
+		}
+		if (gBlit.src[i].desc == NULL) {
+			oldest = i;
+		} else if (gBlit.src[oldest].desc != NULL && gBlit.src[i].lastUse < gBlit.src[oldest].lastUse) {
+			oldest = i;
+		}
+	}
+	if (slot < 0) {
+		slot = oldest;
+		if (gBlit.src[slot].desc != NULL) {
+			darwin_gpu_unmap(gBlit.src[slot].va, gBlit.src[slot].mappedSize);
+			darwin_gpu_address_free(gBlit.src[slot].va, gBlit.src[slot].mappedSize);
+			gBlit.src[slot].desc->release();
+			gBlit.src[slot].desc = NULL;
+		}
+		uint64_t va = darwin_gpu_address(srcBytes);
+		if (!va || !blitMapDesc(srcDesc, srcOffset, srcBytes, va, true)) {
+			if (va) {
+				darwin_gpu_unmap(va, srcBytes);
+				darwin_gpu_address_free(va, srcBytes);
+			}
+			IOLockUnlock(gGPULock);
+			return false;
+		}
+		srcDesc->retain();
+		gBlit.src[slot].desc = srcDesc;
+		gBlit.src[slot].offset = srcOffset;
+		gBlit.src[slot].bytes = srcBytes;
+		gBlit.src[slot].va = va;
+		gBlit.src[slot].mappedSize = srcBytes;
+	}
+	gBlit.src[slot].lastUse = gBlit.tick;
+
+	uint64_t srcVA = gBlit.src[slot].va;
+	uint64_t dstVA = gBlit.dstVA[dstIdx];
+	uint32_t * p = gBlit.ibCPU;
+	uint32_t n = 0;
+
+	/* CP_SET_MARKER(12 = 2D blit) */
+	p[n++] = pm4_pkt7(0x65 /* CP_SET_MARKER */, 1);
+	p[n++] = 12;
+	/* RB_CCU_CNTL = 0x10000004 */
+	p[n++] = pm4_pkt4(0x8e07, 1);
+	p[n++] = 0x10000004;
+	/* RB_2D_UNKNOWN_8C01 = 0, RB_2D_BLIT_CNTL */
+	p[n++] = pm4_pkt4(0x8c00, 2);
+	p[n++] = 0x10f03000u; /* rb2dBlitCntlCopy(FMT6_8_8_8_8_UNORM=48, R2D_UNORM8=16) */
+	p[n++] = 0;
+	/* GRAS_2D_BLIT_CNTL .. GRAS_2D_DST_BR (0x8400 .. 0x8406, 7 regs) */
+	p[n++] = pm4_pkt4(0x8400, 7);
+	p[n++] = 0x10f03000u;
+	p[n++] = 0;
+	p[n++] = (srcW - 1) << 8;
+	p[n++] = 0;
+	p[n++] = (srcH - 1) << 8;
+	p[n++] = 0;
+	p[n++] = (dstW - 1) | ((dstH - 1) << 16);
+	/* SP_2D_DST_FORMAT (0xacc0) */
+	p[n++] = pm4_pkt4(0xacc0, 1);
+	p[n++] = 1u | (48u << 3) | (0xfu << 12);
+	/* SP_PS_2D_SRC_INFO .. PITCH (0xb4c0 .. 0xb4c4, 5 regs) */
+	p[n++] = pm4_pkt4(0xb4c0, 5);
+	p[n++] = 48u | (filter ? 0x00010000u : 0u) | 0x00100000u | 0x00400000u;
+	p[n++] = srcW | (srcH << 15);
+	p[n++] = (uint32_t) srcVA;
+	p[n++] = (uint32_t) (srcVA >> 32);
+	p[n++] = (srcPitch >> 6) << 9;
+	/* SP_PS_2D_SRC_FLAGS (0xb4ca .. 0xb4cc, 3 regs) */
+	p[n++] = pm4_pkt4(0xb4ca, 3);
+	p[n++] = 0;
+	p[n++] = 0;
+	p[n++] = 0;
+	/* RB_2D_DST_INFO .. PITCH (0x8c17 .. 0x8c1a, 4 regs) */
+	p[n++] = pm4_pkt4(0x8c17, 4);
+	p[n++] = 48u;
+	p[n++] = (uint32_t) dstVA;
+	p[n++] = (uint32_t) (dstVA >> 32);
+	p[n++] = dstPitch >> 6;
+	/* RB_2D_DST_FLAGS (0x8c20 .. 0x8c22, 3 regs) */
+	p[n++] = pm4_pkt4(0x8c20, 3);
+	p[n++] = 0;
+	p[n++] = 0;
+	p[n++] = 0;
+	/* CP_WAIT_FOR_IDLE + CP_BLIT(3 = scale) */
+	p[n++] = pm4_pkt7(0x26 /* CP_WAIT_FOR_IDLE */, 0);
+	p[n++] = pm4_pkt7(0x2c /* CP_BLIT */, 1);
+	p[n++] = 3;
+	/* PC_CCU_FLUSH_COLOR_TS (0x1d) + PC_CCU_CACHE_FLUSH_TS (0x04) */
+	p[n++] = pm4_pkt7(0x46 /* CP_EVENT_WRITE */, 4);
+	p[n++] = 0x1d;
+	p[n++] = (uint32_t) (gBlit.scratchVA + 32);
+	p[n++] = (uint32_t) ((gBlit.scratchVA + 32) >> 32);
+	p[n++] = 0x0c0c0c0c;
+	p[n++] = pm4_pkt7(0x46 /* CP_EVENT_WRITE */, 4);
+	p[n++] = 0x04;
+	p[n++] = (uint32_t) (gBlit.scratchVA + 16);
+	p[n++] = (uint32_t) ((gBlit.scratchVA + 16) >> 32);
+	p[n++] = 0x0d0e0d0e;
+	p[n++] = pm4_pkt7(0x26 /* CP_WAIT_FOR_IDLE */, 0);
+
+	darwin_gpu_to_memory(gBlit.ibCPU, n * 4);
+	uint32_t fence = darwin_gpu_submit(&gBlit.ibVA, &n, 1);
+	IOLockUnlock(gGPULock);
+	if (fence == 0) {
+		return false;
+	}
+	for (unsigned w = 0; w < 500; w++) {
+		IOLockLock(gGPULock);
+		bool done = darwin_gpu_done(fence);
+		IOLockUnlock(gGPULock);
+		if (done) {
+			return true;
+		}
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+	return false;
+}
+
+extern "C" void
+darwin_gpu_wait_idle(void)
+{
+	if (gGPULock == NULL) {
+		return;
+	}
+	IOLockLock(gGPULock);
+	if (!darwin_gpu_ready()) {
+		IOLockUnlock(gGPULock);
+		return;
+	}
+	uint32_t fence = darwin_gpu_last();
+	bool done = fence == 0 || darwin_gpu_done(fence);
+	IOLockUnlock(gGPULock);
+	for (unsigned w = 0; !done && w < 500; w++) {
+		delay_for_interval(100, NSEC_PER_USEC);
+		IOLockLock(gGPULock);
+		done = !darwin_gpu_ready() || darwin_gpu_done(fence);
+		IOLockUnlock(gGPULock);
+	}
 }

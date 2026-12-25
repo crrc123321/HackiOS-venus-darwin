@@ -134,18 +134,24 @@ public:
     uint32_t handle() const { return handle_; }
     uint64_t size() const { return size_; }
     uint64_t gpuAddress() const { return iova_; }
-    void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely
+    void* cpu() const {
+        if (mapDone_.load(std::memory_order_acquire)) return cpu_;
+        return mapLazy();
+    }      // write-combined: write it in order, read it rarely
 
 private:
     friend class Gpu;
-    Bo(Gpu& gpu, uint32_t handle, uint64_t size, uint64_t iova, void* cpu, uint32_t flags = 0)
-        : gpu_(gpu), handle_(handle), size_(size), iova_(iova), cpu_(cpu), flags_(flags) {}
+    Bo(Gpu& gpu, uint32_t handle, uint64_t size, uint64_t iova, void* cpu, uint32_t flags = 0, bool mapped = true)
+        : gpu_(gpu), handle_(handle), size_(size), iova_(iova), cpu_(cpu), flags_(flags), mapDone_(mapped) {}
+    void* mapLazy() const;
     Gpu& gpu_;
     uint32_t handle_;
     uint64_t size_;
     uint64_t iova_;
-    void* cpu_;
+    mutable void* cpu_;
     uint32_t flags_ = 0;
+    mutable std::atomic<bool> mapDone_;
+    mutable std::mutex mapLock_;
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown / pooled)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
     bool poolable_ = false;  // true for Bo allocated via newBo (eligible for Gpu pool reuse)

@@ -166,6 +166,7 @@ public:
 	 * from itself (MiniIOSurfaceSetScanout); 0 otherwise */
 	uint64_t                        scanoutPhys;
 	IOOptionBits                    memoryCache;    /* what a mapping of `memory` says of the cache; 0: nothing */
+	bool                            isScanout;      /* PurpleGfxMem / display-scanned surface (zero-copy on venus) */
 	uint32_t                        purgeable;
 	/*
 	 * Of `holders`, those of other parts of the kernel (MiniIOSurfaceCopy(): a swap the display has yet to show, a GPU

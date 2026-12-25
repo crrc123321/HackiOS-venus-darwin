@@ -129,15 +129,28 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
         return nullptr;
     }
     *out = SurfaceInfo{s.size, s.offset, s.rowBytes, s.width, s.height, s.pixelFormat, s.planes};
-    return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
+    // Lazy-map IOSurface buffers: GPU-only surfaces (such as WindowServer scanout frames) never need a CPU mapping,
+    // which in BoardGPU marks the buffer cpu-seen and forces a full cache flush on every GPU submission.
+    return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, nullptr, 0, false));
+}
+
+void* Bo::mapLazy() const {
+    std::lock_guard<std::mutex> g(mapLock_);
+    if (!mapDone_.load(std::memory_order_relaxed)) {
+        if (owned_) cpu_ = gpu_.t_->map(handle_, size_);
+        mapDone_.store(true, std::memory_order_release);
+    }
+    return cpu_;
 }
 
 void Gpu::disown(Bo& bo) {
+    std::lock_guard<std::mutex> g(bo.mapLock_);
     if (bo.cpu_ != nullptr) {
         t_->unmap(bo.handle_, bo.cpu_);
         bo.cpu_ = nullptr;
     }
     bo.owned_ = false;
+    bo.mapDone_.store(true, std::memory_order_release);
     if (bo.counted_) {
         allocated_ -= bo.size_;
         bo.counted_ = false;
@@ -151,6 +164,7 @@ void Gpu::disown(std::unique_ptr<Bo> bo) {
 Bo::~Bo() { gpu_.release(*this); }
 
 void Gpu::release(Bo& bo) {
+    std::lock_guard<std::mutex> g(bo.mapLock_);
     if (!bo.owned_) {
         return;
     }
@@ -185,7 +199,10 @@ void Gpu::release(Bo& bo) {
     }
     if (bo.cpu_ != nullptr) {
         t_->unmap(bo.handle_, bo.cpu_);
+        bo.cpu_ = nullptr;
     }
+    bo.owned_ = false;
+    bo.mapDone_.store(true, std::memory_order_release);
     DrmGemClose c{bo.handle_, 0};
     t_->call(kGemClose, &c, sizeof(c));
 }

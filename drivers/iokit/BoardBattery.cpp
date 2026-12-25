@@ -29,6 +29,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -198,6 +199,13 @@ DarwinBattery::report(const struct darwin_battery_state * b)
 		}
 		OSSafeReleaseNULL(n);
 		OSSafeReleaseNULL(none);
+	}
+	{
+		clock_sec_t sec;
+		clock_usec_t usec;
+
+		clock_get_calendar_microtime(&sec, &usec);
+		number("UpdateTime", (long long) sec);
 	}
 	updateStatus();
 }

@@ -531,11 +531,28 @@ struct ClearWords {
 
 uint32_t channelsOf(const FormatInfo& f) {
     switch (f.fmt6) {
-    case FMT6_8_UNORM: case FMT6_16_FLOAT: case FMT6_32_UINT: case FMT6_32_FLOAT: case FMT6_16_UNORM: case FMT6_16_UINT: case FMT6_16_SINT: return 1;
-    case FMT6_8_8_UNORM: case FMT6_16_16_FLOAT: case FMT6_32_32_FLOAT: return 2;
+    case FMT6_8_UNORM: case FMT6_8_UINT: case FMT6_8_SINT: case FMT6_16_FLOAT: case FMT6_32_UINT: case FMT6_32_SINT:
+    case FMT6_32_FLOAT: case FMT6_16_UNORM: case FMT6_16_UINT: case FMT6_16_SINT: return 1;
+    case FMT6_8_8_UNORM: case FMT6_8_8_UINT: case FMT6_8_8_SINT: case FMT6_16_16_FLOAT: case FMT6_16_16_UINT:
+    case FMT6_16_16_SINT: case FMT6_32_32_FLOAT: case FMT6_32_32_UINT: case FMT6_32_32_SINT: return 2;
     case FMT6_5_6_5_UNORM: case FMT6_11_11_10_FLOAT: return 3;
     default: return 4;
     }
+}
+
+bool packIntClear(const FormatInfo& f, const double colour[4], uint32_t channels, uint32_t ifmt, double lo, double hi, uint32_t mask,
+                  ClearWords* out, std::string* why) {
+    out->ifmt = ifmt;
+    for (uint32_t i = 0; i < channels; i++) {
+        const double c = colour[i];
+        if (c < lo || c > hi || c != std::floor(c)) {
+            return refuse(why, "a clear colour of " + std::to_string(c) + " in channel " + n(i) + " of " + f.name +
+                                   ": an integer target takes whole numbers " + std::to_string(int64_t(lo)) + " to " +
+                                   std::to_string(int64_t(hi)));
+        }
+        out->value[i] = uint32_t(int64_t(c)) & mask;
+    }
+    return true;
 }
 
 bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, std::string* why) {
@@ -570,16 +587,18 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
         out->ifmt = R2D_FLOAT32;
         for (uint32_t i = 0; i < channels; i++) out->value[i] = fui(float(colour[i]));
         return true;
-    case FMT6_32_UINT: case FMT6_32_32_32_32_UINT:
-        out->ifmt = R2D_INT32;
-        for (uint32_t i = 0; i < channels; i++) {
-            const double c = colour[i];
-            if (c < 0.0 || c > 4294967295.0 || c != std::floor(c)) {
-                return refuse(why, "a clear colour of " + std::to_string(c) + " in channel " + n(i) + " of " + f.name + ": an integer target takes whole numbers 0 to 4294967295");
-            }
-            out->value[i] = uint32_t(c);
-        }
-        return true;
+    case FMT6_8_UINT: case FMT6_8_8_UINT: case FMT6_8_8_8_8_UINT:
+        return packIntClear(f, colour, channels, R2D_INT8, 0.0, 255.0, 0xffu, out, why);
+    case FMT6_8_SINT: case FMT6_8_8_SINT: case FMT6_8_8_8_8_SINT:
+        return packIntClear(f, colour, channels, R2D_INT8, -128.0, 127.0, 0xffu, out, why);
+    case FMT6_16_UINT: case FMT6_16_16_UINT: case FMT6_16_16_16_16_UINT:
+        return packIntClear(f, colour, channels, R2D_INT16, 0.0, 65535.0, 0xffffu, out, why);
+    case FMT6_16_SINT: case FMT6_16_16_SINT: case FMT6_16_16_16_16_SINT:
+        return packIntClear(f, colour, channels, R2D_INT16, -32768.0, 32767.0, 0xffffu, out, why);
+    case FMT6_32_UINT: case FMT6_32_32_UINT: case FMT6_32_32_32_32_UINT:
+        return packIntClear(f, colour, channels, R2D_INT32, 0.0, 4294967295.0, 0xffffffffu, out, why);
+    case FMT6_32_SINT: case FMT6_32_32_SINT: case FMT6_32_32_32_32_SINT:
+        return packIntClear(f, colour, channels, R2D_INT32, -2147483648.0, 2147483647.0, 0xffffffffu, out, why);
     default:
         return refuse(why, std::string("a Clear of ") + f.name + ": the 2D engine's intermediate format for it is not worked out here");
     }
@@ -1236,6 +1255,8 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         reg64(stream, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
         reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
         for (const RegWrite& w : kStaticStateTail) reg(stream, w.reg, w.value);
+        reg(stream, REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
+        reg(stream, REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
     } else if (o.batchStart && o.batchQuick) {
         event(stream, PC_CCU_INVALIDATE_COLOR);
         event(stream, PC_CCU_INVALIDATE_DEPTH);
@@ -1391,6 +1412,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     // each stage's pushed constant ranges out of its own [[buffer(n)]] table (Metal's setVertexBuffer / setFragmentBuffer)
     static thread_local std::vector<PushedRange> vsRanges, fsRanges;
+
     if (!pushedRanges(vs, vsBindings, &vsRanges, why) || !pushedRanges(fs, fsBindings, &fsRanges, why)) {
         return false;
     }
@@ -1526,6 +1548,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         return false;
     }
     static thread_local std::vector<uint32_t> vsUbos, fsUbos;
+
     if (!uboDescriptors(vs, vsBindings, vsProgram, &vsUbos, why) || !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why)) {
         return false;
     }
@@ -2328,6 +2351,7 @@ void flushCcu(pm4::Stream& stream, uint64_t table, bool cacheFlush) {
 
 namespace {
 uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
+uint32_t alignDown(uint32_t v, uint32_t a) { return v / a * a; }
 uint32_t divUp(uint32_t v, uint32_t d) { return (v + d - 1) / d; }
 }  // namespace
 
@@ -2409,6 +2433,7 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
     // GMEM below the colour cache in shares by bytes a pixel, each 16 KiB aligned (bins of whole 32 x 16 granules fit
     // their share whatever the bins' shape), among the likely attachments; an unlikely one has none (its base 0, inside
     // the bins: a stray write there would show, not hang the colour cache above them)
+    const uint32_t top = alignDown(kGmemCcuColorOffset, kGmemBaseAlign);
     GmemPlan p;
     p.samples = S;
     uint32_t before = 0;
@@ -2420,21 +2445,21 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
             p.unplanned |= 1u << i;
             continue;
         }
-        p.base[i] = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.base[i] = alignDown(uint32_t(uint64_t(top) * before / bytes), kGmemBaseAlign);
         before += p.bpp[i];
-        p.room[i] = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.base[i];
+        p.room[i] = alignDown(uint32_t(uint64_t(top) * before / bytes), kGmemBaseAlign) - p.base[i];
     }
     if (depthBpp != 0) {
         p.depthBpp = depthBpp;
-        p.depthBase = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.depthBase = alignDown(uint32_t(uint64_t(top) * before / bytes), kGmemBaseAlign);
         before += depthBpp;
-        p.depthRoom = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.depthBase;
+        p.depthRoom = alignDown(uint32_t(uint64_t(top) * before / bytes), kGmemBaseAlign) - p.depthBase;
     }
     if (stencilBpp != 0) {
         p.stencilBpp = stencilBpp;
-        p.stencilBase = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.stencilBase = alignDown(uint32_t(uint64_t(top) * before / bytes), kGmemBaseAlign);
         before += stencilBpp;
-        p.stencilRoom = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.stencilBase;
+        p.stencilRoom = alignDown(uint32_t(uint64_t(top) * before / bytes), kGmemBaseAlign) - p.stencilBase;
     }
     const uint32_t whole[4] = {0, 0, W - 1, H - 1};
     p.square = square;
@@ -2456,14 +2481,14 @@ static uint32_t binRows(const GmemPlan& p, uint32_t binW) {
 
 bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
     GmemPlan p = *plan;
-    p.x0 = area[0] & ~(kTileAlignW - 1);
+    p.x0 = area[0] / kTileAlignW * kTileAlignW;
     p.y0 = area[1] & ~(kTileAlignH - 1);
     const uint32_t w = area[2] + 1 - p.x0, h = area[3] + 1 - p.y0;
     // The bin width is fixed once a plan has one: a framebuffer fetch's descriptor holds it as its pitch (encodeInPass,
     // written before the area was known), and a tile laid out narrower read through it as sheared rows (the screen in
     // stripes over two tile columns). Only the grid's corner, the columns, the rows and the bin height follow the area.
     if (p.binW == 0) {
-        p.cols = divUp(alignUp(w, kTileAlignW), kTileMaxW);
+        p.cols = divUp(w, kTileMaxW / kTileAlignW * kTileAlignW);
         p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
         const uint32_t stripRows = binRows(p, p.binW);
         // (square: of the bins GMEM holds -- each height a multiple of kTileAlignH with the widest bin that fits it, a
@@ -2503,7 +2528,7 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
 }
 
 bool gmemShare(GmemPlan* plan, uint32_t touched) {
-    const uint32_t top = kGmemCcuColorOffset & ~0x3fffu;
+    const uint32_t top = alignDown(kGmemCcuColorOffset, kGmemBaseAlign);
     bool changed = false;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (plan->bpp[i] == 0) continue;
@@ -2558,6 +2583,14 @@ bool gmemClearWords(const FormatInfo& f, const double rgba[4], uint32_t out[4]) 
     if (f.fmt6 == FMT6_16_16_16_16_FLOAT && f.bytesPerPixel == 8) {
         out[0] = halfOf(float(rgba[0])) | halfOf(float(rgba[1])) << 16;
         out[1] = halfOf(float(rgba[2])) | halfOf(float(rgba[3])) << 16;
+        return true;
+    }
+    if ((f.fmt6 == FMT6_16_16_UINT || f.fmt6 == FMT6_16_16_SINT) && f.bytesPerPixel == 4) {
+        const double lo = f.fmt6 == FMT6_16_16_SINT ? -32768.0 : 0.0, hi = f.fmt6 == FMT6_16_16_SINT ? 32767.0 : 65535.0;
+        for (int c = 0; c < 2; c++) {
+            if (rgba[c] < lo || rgba[c] > hi || rgba[c] != std::floor(rgba[c])) return false;
+            out[0] |= (uint32_t(int64_t(rgba[c])) & 0xffffu) << (16 * c);
+        }
         return true;
     }
     return false;
@@ -2665,7 +2698,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vsc,
                 uint32_t resolve) {
     const auto [W, H] = windowOf(pass);
-    // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
+    // the colour cache out of the tiles' way (tu_emit_cache_flush_ccu: invalidate CCU + WFI before switching RB_CCU_CNTL)
+    event(stream, PC_CCU_INVALIDATE_COLOR);
+    event(stream, PC_CCU_INVALIDATE_DEPTH);
     stream.waitForIdle();
     reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem());
     // the event blit's state common to every load and store (event_blit_setup): over the render area in granules
@@ -2928,6 +2963,8 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     // for as the tail waits for its flushes; then the CCU back where every other pass here expects it
     eventTimestamp(stream, PC_CCU_RESOLVE_TS, table + kTableBlitFlushAt, kBlitFlushValue, false);
     waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
+    event(stream, PC_CCU_INVALIDATE_COLOR);
+    event(stream, PC_CCU_INVALIDATE_DEPTH);
     stream.waitForIdle();
     reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
     crumb(0x999);
@@ -4535,7 +4572,8 @@ void CommandBuffer::closePass(bool flushCache) {
             keep(v);
             vsc = v->gpuAddress();
         }
-        pm4::Stream tiles;
+        static thread_local pm4::Stream tiles;
+        tiles.clear();
         render::Options tileOptions = open_->options;
         if (gmemOff_ & kGmemUncondLoadStore) tileOptions.gmemCondLoadStore = false;
         if (gmemOff_ & kGmemUncondDraws) tileOptions.gmemCondDraws = false;
@@ -4543,7 +4581,8 @@ void CommandBuffer::closePass(bool flushCache) {
         if (gmemOff_ & kGmemGroupsNoCtrlReset) tileOptions.gmemGroupedNoCtrlReset = true;
         // (the draws as IB2s of whole packets that IB_SIZE's 20 bits can count: a pass of some thousands of draws is more
         // than 2^20 words, which one IB2 ran modulo 2^20)
-        std::vector<std::pair<uint64_t, uint32_t>> bodies;
+        static thread_local std::vector<std::pair<uint64_t, uint32_t>> bodies;
+        bodies.clear();
         for (const auto& [first, words] : pm4::ibRuns(w)) bodies.emplace_back(ib.gpuAddress() + 4ull * first, words);
         render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, tileOptions, load, store, open_->read != 0,
                            open_->clears, open_->clearWords, vsc, resolving);

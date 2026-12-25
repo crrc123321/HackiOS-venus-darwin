@@ -339,6 +339,16 @@ recStep(void)
 extern "C" bool darwin_display_scan_start(void);
 extern "C" bool darwin_display_scan(uint32_t * frame, uint32_t * line);
 extern "C" bool darwin_display_scan_video(void);
+extern "C" bool darwin_display_flip_init(void);
+extern "C" bool darwin_display_map_slot(unsigned slot, uint64_t phys_addr, uint64_t size);
+extern "C" bool darwin_display_map_pages(unsigned slot, const uint64_t * phys_pages, uint32_t page_count);
+extern "C" bool darwin_display_flip(uint64_t iova_addr);
+extern "C" bool darwin_display_flip_scaled(uint64_t iova_addr, uint32_t src_w, uint32_t src_h, uint32_t stride);
+extern "C" bool darwin_gpu_scale_blit(IOMemoryDescriptor * srcDesc, uint32_t srcOffset, uint32_t srcW, uint32_t srcH,
+    uint32_t srcPitch, IOMemoryDescriptor * const * dsts, unsigned dstCount, unsigned dstIdx, uint32_t dstW,
+    uint32_t dstH, uint32_t dstPitch, bool filter);
+static TUNABLE(uint32_t, gFlipZeroCopy, "fb_zc", 1);   /* 1: DPU QSEED3 zero-copy */
+static TUNABLE(uint32_t, gGPUBlit, "fb_gpu", 1);        /* 1: GPU scales solo fullscreen surface into flip buffer */
 static TUNABLE(uint32_t, gScan, "fb_scan", 1);
 /* fb_scan_lead=US: the first lead from a frame's start to its target, 1000 to 8000 microseconds (default 2000) */
 static TUNABLE(uint32_t, gScanLeadUs, "fb_scan_lead", 2000);
@@ -606,6 +616,15 @@ public:
 	MiniIOSurface * fPendingSurface;
 	uint32_t        fPipeSaved[13];
 	bool            fPipeScaled, fScanoutOK;
+	bool            fVenusFlip, fVenusFlipWait;
+	uint32_t        fVenusFlipFrame;
+	uint8_t *       fBootFB;
+	uint64_t *      fVenusPages;
+	IOMemoryDescriptor * fVenusZcMem[3];
+	uint32_t        fVenusZcSid[3];
+	uint32_t        fVenusZcCount[3];
+	uint64_t        fVenusZcOff[3];
+	unsigned        fVenusZcToggle, fVenusZcFrontSlot, fVenusZcPendingSlot;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
@@ -661,6 +680,10 @@ public:
 	unsigned flipBack(void);
 	bool pollFlipSettle(void);
 	void flipSettle(void);
+	void flipTrySettle(void);
+	void armFlipSettle(void);
+	static void flipSettleTimer(thread_call_param_t self, thread_call_param_t unused);
+	thread_call_t   fFlipSettleCall;
 	void flipShow(unsigned buffer);
 	void flipShowSurface(MiniIOSurface * s, uint64_t address);
 	void pipeWrite(uint32_t offset, uint32_t value, const char * name);
@@ -1065,6 +1088,50 @@ IOMobileFramebuffer::flipStart(void)
 
 	fFront = 0;
 	fPending = FLIP_NONE;
+	if (gFlip && board != NULL && board->display.scanout_pipe == 0 && !darwin_backlight_soft() && vinfo.v_physaddr != 0 &&
+	    darwin_display_flip_init()) {
+		frame = ((size_t) fPanelHeight * fRowBytes + 0xfff) & ~(size_t) 0xfff;
+		fBootFB = fBase;
+		unsigned count = 3;
+
+		for (unsigned i = 0; i < count; i++) {
+			IOBufferMemoryDescriptor * bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+			    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, frame, ~0ULL);
+			fFlipMemory[i] = bmd;
+			uint64_t phys = bmd != NULL ? bmd->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+			fFlipVirt[i] = bmd != NULL ? (uint8_t *) bmd->getBytesNoCopy() : NULL;
+			if (fFlipVirt[i] == NULL || phys == 0 || !darwin_display_map_slot(i, phys, frame)) {
+				OSSafeReleaseNULL(fFlipMemory[i]);
+				fFlipVirt[i] = NULL;
+				count = i;
+				break;
+			}
+			fFlipPhys[i] = 0x40000000ULL + (uint64_t) i * 0x01400000ULL;
+			for (uint32_t y = 0; y < fPanelHeight; y++) {
+				const volatile uint64_t * from = (const volatile uint64_t *) (fBootFB + (size_t) y * fRowBytes);
+				volatile uint64_t * to = (volatile uint64_t *) (fFlipVirt[i] + (size_t) y * fRowBytes);
+
+				for (uint32_t x = 0; x < fPanelWidth / 2; x++) {
+					to[x] = from[x];
+				}
+			}
+		}
+		if (count == 0) {
+			return;
+		}
+		fVenusPages = gFlipZeroCopy != 0 ? IONewZero(uint64_t, 4096) : NULL;
+		fVenusZcFrontSlot = ~0u;
+		fVenusZcPendingSlot = ~0u;
+		fFlipBytes = frame;
+		fFlipCount = count;
+		fScanoutOK = gFlipZeroCopy != 0 && gScanout != 0 && fVenusPages != NULL;
+		fVenusFlip = true;
+		fFlipSettleCall = thread_call_allocate(&IOMobileFramebuffer::flipSettleTimer, this);
+		gFlipping = this;
+		IOLog("MiniIOMobileFramebuffer: venus flipping: %u buffers (fb_gpu=%u, fb_zc=%u)\n",
+		    fFlipCount, gGPUBlit, gFlipZeroCopy);
+		return;
+	}
 	if (!gFlip || board == NULL || board->display.scanout_pipe == 0 || board->display.ctl0 == 0 || board->display.flip_region == 0 ||
 	    vinfo.v_physaddr == 0) {
 		return;
@@ -1303,8 +1370,78 @@ IOMobileFramebuffer::pollFlipSettle(void)
 }
 
 void
+IOMobileFramebuffer::flipTrySettle(void)
+{
+	if (!fVenusFlip || (fPending == FLIP_NONE && fPendingSurface == NULL)) {
+		return;
+	}
+	if (fVenusFlipWait) {
+		uint32_t frame = 0, line = 0;
+
+		if (darwin_display_scan(&frame, &line) && frame == fVenusFlipFrame) {
+			return;
+		}
+		fVenusFlipWait = false;
+	}
+	if (fFrontSurface != NULL) {
+		OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
+		MiniIOSurfaceDrop(fFrontSurface);
+	}
+	fFront = fPending;
+	fFrontSurface = fPendingSurface;
+	fVenusZcFrontSlot = fVenusZcPendingSlot;
+	fPending = FLIP_NONE;
+	fPendingSurface = NULL;
+	fVenusZcPendingSlot = ~0u;
+}
+
+void
+IOMobileFramebuffer::armFlipSettle(void)
+{
+	if (fFlipSettleCall != NULL && fVenusFlipWait) {
+		uint64_t deadline;
+
+		clock_interval_to_deadline(2, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(fFlipSettleCall, deadline);
+	}
+}
+
+void
+IOMobileFramebuffer::flipSettleTimer(thread_call_param_t self, thread_call_param_t unused __unused)
+{
+	IOMobileFramebuffer * fb = (IOMobileFramebuffer *) self;
+
+	if (fb == NULL || fb->fLock == NULL) {
+		return;
+	}
+	IOLockLock(fb->fLock);
+	if (fb->fFlipCount != 0 && (fb->fPending != FLIP_NONE || fb->fPendingSurface != NULL)) {
+		fb->flipTrySettle();
+		if (fb->fPending != FLIP_NONE || fb->fPendingSurface != NULL) {
+			uint64_t deadline;
+
+			clock_interval_to_deadline(2, kMillisecondScale, &deadline);
+			thread_call_enter_delayed(fb->fFlipSettleCall, deadline);
+		}
+	}
+	IOLockUnlock(fb->fLock);
+}
+
+void
 IOMobileFramebuffer::flipSettle(void)
 {
+	if (fVenusFlip) {
+		if (fVenusFlipWait) {
+			uint32_t frame = 0, line = 0;
+
+			for (unsigned i = 0; i < 120 && darwin_display_scan(&frame, &line) && frame == fVenusFlipFrame; i++) {
+				delay_for_interval(150, NSEC_PER_USEC);
+			}
+			fVenusFlipWait = false;
+		}
+		flipTrySettle();
+		return;
+	}
 	bool pending = false;
 
 	if (!fFlipQuiescing && fFlipLock != NULL) {
@@ -1406,6 +1543,20 @@ flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhy
 void
 IOMobileFramebuffer::flipShow(unsigned buffer)
 {
+	if (fVenusFlip) {
+		if (darwin_display_flip(fFlipPhys[buffer])) {
+			uint32_t line = 0;
+
+			fVenusFlipWait = darwin_display_scan(&fVenusFlipFrame, &line);
+		}
+		fPending = buffer;
+		fPendingSurface = NULL;
+		fVenusZcPendingSlot = ~0u;
+		armFlipSettle();
+		fStatFlips++;
+		loader_screen_shown(buffer == 0 ? 0 : fFlipPhys[buffer]);
+		return;
+	}
 	pipeUnscaled();
 	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
 	if (!fFlipQuiescing && fFlipLock != NULL) {
@@ -1431,6 +1582,25 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 		return;
 	}
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
+	if (fVenusFlip) {
+		if (darwin_display_flip_scaled(address, s->info.width, s->info.height, s->info.bytesPerRow)) {
+			uint32_t line = 0;
+
+			fVenusFlipWait = darwin_display_scan(&fVenusFlipFrame, &line);
+		}
+		fPending = FLIP_NONE;
+		fPendingSurface = held;
+		if (address >= 0x43c00000ULL && address < 0x46c00000ULL) {
+			fVenusZcPendingSlot = (unsigned) ((address - 0x43c00000ULL) >> 24);
+		} else {
+			fVenusZcPendingSlot = ~0u;
+		}
+		armFlipSettle();
+		fStatFlips++;
+		fStatScanned++;
+		loader_screen_shown_frame(address, s->info.width, s->info.height, s->info.bytesPerRow);
+		return;
+	}
 	pipeScaled(held);
 	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
 	if (!fFlipQuiescing && fFlipLock != NULL) {
@@ -1475,6 +1645,58 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	    !((dst[2] <= 0 || dst[3] <= 0) || (dst[0] == 0 && dst[1] == 0 && dst[2] == (int32_t) fWidth && dst[3] == (int32_t) fHeight))) {
 		return NULL;
 	}
+	if (fVenusFlip) {
+		uint64_t totalBytes = (uint64_t) s->info.height * s->info.bytesPerRow;
+		uint64_t baseOff = PAGE_SIZE + (uint64_t) s->info.offset;
+		uint32_t pageOff = (uint32_t) (baseOff & ~(uint64_t) 0xfff);
+		uint32_t pageInOff = (uint32_t) (baseOff & 0xfff);
+		uint32_t pageCount = (uint32_t) ((pageInOff + totalBytes + 4095) >> 12);
+
+		if (s->memory == NULL || s->kbase == NULL || s->kpixels != s->kbase + PAGE_SIZE ||
+		    (s->info.offset & 63) != 0 || pageCount == 0 || pageCount > 4096 ||
+		    baseOff + totalBytes > s->memory->getLength()) {
+			return NULL;
+		}
+		unsigned slotIdx = ~0u;
+		for (unsigned i = 0; i < 3; i++) {
+			if (fVenusZcMem[i] == s->memory && fVenusZcSid[i] == s->sid &&
+			    fVenusZcCount[i] == pageCount && fVenusZcOff[i] == baseOff) {
+				slotIdx = i;
+				break;
+			}
+		}
+		if (slotIdx == ~0u) {
+			slotIdx = fVenusZcToggle % 3u;
+			if (slotIdx == fVenusZcFrontSlot) {
+				slotIdx = (slotIdx + 1u) % 3u;
+			}
+			for (uint32_t p = 0; p < pageCount; p++) {
+				IOByteCount segLen = 0;
+				uint64_t seg = s->memory->getPhysicalSegment((IOByteCount) pageOff + ((IOByteCount) p << 12),
+				    &segLen, kIOMemoryMapperNone);
+
+				if (seg == 0 || segLen < 4096) {
+					return NULL;
+				}
+				fVenusPages[p] = seg;
+			}
+			if (!darwin_display_map_pages(3 + slotIdx, fVenusPages, pageCount)) {
+				return NULL;
+			}
+			s->memory->retain();
+			if (fVenusZcMem[slotIdx] != NULL) {
+				fVenusZcMem[slotIdx]->release();
+			}
+			fVenusZcMem[slotIdx] = s->memory;
+			fVenusZcSid[slotIdx] = s->sid;
+			fVenusZcCount[slotIdx] = pageCount;
+			fVenusZcOff[slotIdx] = baseOff;
+			fVenusZcToggle = (slotIdx + 1u) % 3u;
+		}
+		s->isScanout = true;
+		*address = (0x43c00000ULL + (uint64_t) slotIdx * 0x01000000ULL) + pageInOff;
+		return s;
+	}
 	*address = MiniIOSurfaceScanoutAddress(s);
 	return *address != 0 && (*address & 63) == 0 ? s : NULL;
 }
@@ -1491,6 +1713,25 @@ IOMobileFramebuffer::flipQuiesce(void)
 		return;
 	}
 	fFlipQuiescing = true;
+	if (fVenusFlip) {
+		unsigned shown = fPending != FLIP_NONE ? fPending : fFront;
+
+		if (shown < fFlipCount && fFlipVirt[shown] != NULL && fBootFB != NULL) {
+			for (uint32_t y = 0; y < fPanelHeight; y++) {
+				const volatile uint64_t * from = (const volatile uint64_t *) (fFlipVirt[shown] + (size_t) y * fRowBytes);
+				volatile uint64_t * to = (volatile uint64_t *) (fBootFB + (size_t) y * fRowBytes);
+
+				for (uint32_t x = 0; x < fPanelWidth / 2; x++) {
+					to[x] = from[x];
+				}
+			}
+		}
+		darwin_display_flip(vinfo.v_physaddr);
+		fBase = fBootFB;
+		fFlipCount = 0;
+		loader_screen_shown(0);
+		return;
+	}
 	surface = fPendingSurface != NULL ? fPendingSurface : fPending == FLIP_NONE ? fFrontSurface : NULL;
 	shown = fPending != FLIP_NONE ? fPending : fFront;
 	if (surface != NULL) {
@@ -2387,6 +2628,11 @@ void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	darwin_cpufreq_frame();                 /* (a frame shown -- board/cpufreq.c GOV_FRAME_MS) */
+	if (fFlipCount != 0 && fGraphics) {
+		IOLockLock(fLock);
+		flipTrySettle();
+		IOLockUnlock(fLock);
+	}
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
 	uint32_t layers = 0;
@@ -2587,7 +2833,44 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	/* more than one layer of pixels: the frame is put together in RAM first (fComposeBuffer) */
 	fComposing = false;
-	if (scanned != NULL) {
+	bool gpuBlitted = false;
+	if (fVenusFlip && gGPUBlit != 0 && scanned == NULL && flipTo != FLIP_NONE && fRecBase == NULL && !fDiff &&
+	    surfaces[0] != NULL && swapWord(swap, SWAP_SURFACE(0)) != 0 &&
+	    swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 && swapWord(swap, SWAP_SURFACE(3)) == 0) {
+		MiniIOSurface * s = surfaces[0];
+		int32_t src0[4], dst0[4];
+
+		memcpy(src0, swap + SWAP_SOURCE(0), sizeof(src0));
+		memcpy(dst0, swap + SWAP_DEST(0), sizeof(dst0));
+		bool soloFull = s->info.bytesPerElement == 4 && s->info.planeCount == 0 &&
+		    s->info.width == fWidth && s->info.height == fHeight &&
+		    (src0[2] <= 0 || src0[3] <= 0 || (src0[0] == 0 && src0[1] == 0 && src0[2] == (int32_t) fWidth && src0[3] == (int32_t) fHeight)) &&
+		    (dst0[2] <= 0 || dst0[3] <= 0 || (dst0[0] == 0 && dst0[1] == 0 && dst0[2] == (int32_t) fWidth && dst0[3] == (int32_t) fHeight)) &&
+		    s->memory != NULL && s->kbase != NULL && s->kpixels == s->kbase + PAGE_SIZE && (s->info.offset & 0xfff) == 0 &&
+		    s->holds((uint64_t) (s->info.height - 1) * s->info.bytesPerRow, (uint64_t) s->info.width * 4);
+		if (soloFull) {
+			const uint8_t * px = s->pixels();
+			vm_size_t surfBytes = (vm_size_t) s->info.height * s->info.bytesPerRow;
+
+			for (uintptr_t line = (uintptr_t) px & ~(uintptr_t) 63; line < (uintptr_t) px + surfBytes; line += 64) {
+				__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
+			}
+			__asm__ volatile ("dsb sy" ::: "memory");
+			IOMemoryDescriptor * dsts[3] = { fFlipMemory[0], fFlipMemory[1], fFlipMemory[2] };
+
+			if (darwin_gpu_scale_blit(s->memory, (uint32_t) PAGE_SIZE + s->info.offset, s->info.width, s->info.height,
+			    s->info.bytesPerRow, dsts, fFlipCount, flipTo, fPanelWidth, fPanelHeight, fRowBytes, gFilter != 0)) {
+				if (!fGraphics) {
+					fGraphics = true;
+					PE_initialize_console(NULL, kPEGraphicsMode);
+					PE_initialize_console(NULL, kPEReleaseScreen);
+				}
+				gpuBlitted = true;
+				layers = 1;
+			}
+		}
+	}
+	if (scanned != NULL || gpuBlitted) {
 		layers = 1;
 	} else {
 	if (fBackBuffer == NULL) {
@@ -2740,7 +3023,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	}       /* (scanned == NULL) */
 	composed = mach_absolute_time();
-	if (scanned == NULL) {
+	if (scanned == NULL && !gpuBlitted) {
 		copyBackBuffer();
 	}
 	if (fComposing) {

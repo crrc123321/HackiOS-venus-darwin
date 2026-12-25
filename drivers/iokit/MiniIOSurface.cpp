@@ -913,44 +913,44 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		}
 	}
 
-	/* the window server's frames, the display's size: one piece below 4 GB, for the display controller (MiniIOSurfaceSetScanout) */
-	if (wrapped == NULL && planeCount == 0 && bpe == 4 && gScanoutWidth != 0 && width == gScanoutWidth && height == gScanoutHeight) {
+	/* the window server's frames, the display's size: one piece below 4 GB, for the display controller (MiniIOSurfaceSetScanout),
+	 * or zero-copy mapped directly by the display controller (venus fVenusFlip) */
+	if (wrapped == NULL && planeCount == 0 && bpe == 4) {
 		char who[32] = "";
-
-		/* (QuartzCore's own frames for the display ask for the memory region "PurpleGfxMem", the display's on Apple's phones;
-		 * the window server's other surfaces of the display's size -- one more at start, made without -- took a piece each
-		 * otherwise, and the third frame CoreAnimation shows found none: a third of the frames copied, scan5's run) */
 		OSString * region = OSDynamicCast(OSString, props->getObject("IOSurfaceMemoryRegion"));
 
 		proc_selfname(who, sizeof(who));
 		if (strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem")) {
-			IOLockLock(gScanoutLock);
-			for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
-				/* (a piece whose last holder has let go since its surface did) */
-				if (gScanoutSlot[i].busy && gScanoutSlot[i].lingering && gScanoutSlot[i].memory->getRetainCount() == gScanoutSlot[i].holds) {
-					gScanoutSlot[i].busy = gScanoutSlot[i].lingering = false;
-					IOLog("MiniIOSurface: scanout: piece %u let go at last: given again\n", i);
+			s->isScanout = true;
+			if (gScanoutWidth != 0 && width == gScanoutWidth && height == gScanoutHeight) {
+				IOLockLock(gScanoutLock);
+				for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
+					/* (a piece whose last holder has let go since its surface did) */
+					if (gScanoutSlot[i].busy && gScanoutSlot[i].lingering && gScanoutSlot[i].memory->getRetainCount() == gScanoutSlot[i].holds) {
+						gScanoutSlot[i].busy = gScanoutSlot[i].lingering = false;
+						IOLog("MiniIOSurface: scanout: piece %u let go at last: given again\n", i);
+					}
 				}
-			}
-			for (unsigned i = 0; i < SCANOUT_SLOTS && s->memory == NULL; i++) {
-				if (gScanoutSlot[i].memory != NULL && !gScanoutSlot[i].busy &&
-				    gScanoutSlot[i].bytes >= (vm_size_t) PAGE_SIZE + alloc) {
-					gScanoutSlot[i].busy = true;
-					s->memory = gScanoutSlot[i].memory;
-					s->memory->retain();
-					s->scanoutPhys = gScanoutSlot[i].phys;
-					s->kbase = gScanoutSlot[i].kernel;
-					s->memoryCache = gScanoutSlot[i].low ? kIOMapCopybackCache : 0;
+				for (unsigned i = 0; i < SCANOUT_SLOTS && s->memory == NULL; i++) {
+					if (gScanoutSlot[i].memory != NULL && !gScanoutSlot[i].busy &&
+					    gScanoutSlot[i].bytes >= (vm_size_t) PAGE_SIZE + alloc) {
+						gScanoutSlot[i].busy = true;
+						s->memory = gScanoutSlot[i].memory;
+						s->memory->retain();
+						s->scanoutPhys = gScanoutSlot[i].phys;
+						s->kbase = gScanoutSlot[i].kernel;
+						s->memoryCache = gScanoutSlot[i].low ? kIOMapCopybackCache : 0;
+					}
 				}
+				IOLockUnlock(gScanoutLock);
+				if (s->memory != NULL) {
+					bzero(s->kbase, (size_t) PAGE_SIZE + alloc);
+					surfaceMemoryWriteBack(s->kbase, (vm_size_t) PAGE_SIZE + alloc);
+				}
+				IOLog("MiniIOSurface: a %ux%u frame of the window server's (%u bytes): %s (%#llx)\n", width, height, alloc,
+				    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
+				    (unsigned long long) s->scanoutPhys);
 			}
-			IOLockUnlock(gScanoutLock);
-			if (s->memory != NULL) {
-				bzero(s->kbase, (size_t) PAGE_SIZE + alloc);
-				surfaceMemoryWriteBack(s->kbase, (vm_size_t) PAGE_SIZE + alloc);
-			}
-			IOLog("MiniIOSurface: a %ux%u frame of the window server's (%u bytes): %s (%#llx)\n", width, height, alloc,
-			    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
-			    (unsigned long long) s->scanoutPhys);
 		}
 	}
 	if (s->memory == NULL) {

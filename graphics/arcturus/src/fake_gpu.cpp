@@ -993,8 +993,18 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
         want = R2D_FLOAT16;
         break;
     case FMT6_32_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_32_32_FLOAT: want = R2D_FLOAT32; break;
-    case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: want = R2D_INT32; break;
-    case FMT6_8_UINT: want = R2D_INT8; break;
+    case FMT6_32_UINT: case FMT6_32_SINT: case FMT6_32_32_UINT: case FMT6_32_32_SINT:
+    case FMT6_32_32_32_32_UINT: case FMT6_32_32_32_32_SINT:
+        want = R2D_INT32;
+        break;
+    case FMT6_16_UINT: case FMT6_16_SINT: case FMT6_16_16_UINT: case FMT6_16_16_SINT:
+    case FMT6_16_16_16_16_UINT: case FMT6_16_16_16_16_SINT:
+        want = R2D_INT16;
+        break;
+    case FMT6_8_UINT: case FMT6_8_SINT: case FMT6_8_8_UINT: case FMT6_8_8_SINT:
+    case FMT6_8_8_8_8_UINT: case FMT6_8_8_8_8_SINT:
+        want = R2D_INT8;
+        break;
     default: break;
     }
     if (ifmt != want) {
@@ -1079,8 +1089,10 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
             pixel[0] = uint8_t(v);
             pixel[1] = uint8_t(v >> 8);
         }
-    } else if (ifmt == R2D_FLOAT16) {
+    } else if (ifmt == R2D_FLOAT16 || ifmt == R2D_INT16) {
         for (uint32_t i = 0; i < bpp / 2; i++) { uint16_t v = uint16_t(c[i]); memcpy(pixel + 2 * i, &v, 2); }
+    } else if (ifmt == R2D_INT8) {
+        for (uint32_t i = 0; i < bpp; i++) { uint8_t v = uint8_t(c[i]); pixel[i] = v; }
     } else {
         for (uint32_t i = 0; i < bpp / 4; i++) memcpy(pixel + 4 * i, &c[i], 4);
     }

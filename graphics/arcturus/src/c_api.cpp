@@ -1749,11 +1749,13 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
     whyMembers.clear();
     if (!bindArgumentBuffers(p->program->vs->resources, &vsb, &members, &whyMembers) ||
         !bindArgumentBuffers(p->program->fs->resources, &fsb, &members, &whyMembers)) {
+        members.clear();
         failed(whyMembers);
         cb->cb->refuse(whyMembers);
         return -1;
     }
-    for (auto& m : members) cb->cb->keepAlive(std::move(m));
+    for (const auto& m : members) cb->cb->keepAlive(m);
+    members.clear();
     const RenderPass rp = passOf(pass);
     // what MTLRenderCommandEncoder's default viewport covers: the first attachment the pass has, colour before depth
     // (a depth-only pass's is the depth texture)
