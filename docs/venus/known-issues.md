@@ -30,12 +30,12 @@
   - `components/brightness/inject_backlight.c`
   - `drivers/iokit/BoardSPU.cpp` / `drivers/iokit/BoardBattery.cpp`
 
-## 3. 持续高负载发热与帧率波动
+## 3. 极限重负载下的功耗墙与视频软解
 
-- **现象**：已完成一轮代码重构、轮询清理（UFS Auto-Hibern8、Wi-Fi 自适应轮询、关屏暂停 DPU 自动刷新、减少空闲唤醒）与温控接入（不再冲到 100℃ 过热关机），但持续使用 3～5 分钟后骁龙 888 机身仍偏热，高负载下桌面与应用帧率会出现波动。
-- **后续方向**：
-  - 进一步分析系统态/用户态高唤醒进程与 CPU 调频策略（`drivers/board/thermal.c`、`drivers/board/cpufreq.c`、`drivers/board/ddr_rpmh.c`）；
-  - 持续跟进上游及社区 `nativeMetal` 方案以降低软件转译开销。
+- **现状**：经过 6 轮全栈性能与功耗治理（激活 SM8350 3 MB LLCC、Adreno 660 硬件 Fence IRQ 与 5 档按需 DVFS、GPU 写面跳过冗余缓存刷出、SMMU `dma-coherent` 批映射、EL0 时间基汇编快速陷阱、`work_interval` Op 6/7/8 帧周期预升频、触摸 TLMM 硬件中断、零 DRAM 延迟分配 `MTLStorageModeMemoryless`、NEON YCbCr 转换及 `75°C / 71°C` 温控回滞），常规桌面与高频交互已可达稳态 70～110 fps（峰值 115.1 fps、中位帧耗时 `<9 ms`、95% 帧 `<18 ms`），SoC 稳态温度回落至 68～71℃。
+- **剩余优化空间**：
+  - 长时间运行大型 3D 渲染或高清视频软解时，骁龙 888 在 `2688×1242` 渲染下仍会触及温控回落；
+  - 后续可继续探索更精细的用户态后台功耗管理，以及跟进社区 `NativeMetal` 路线对比评估。
 
 ## 4. 图形双启动菜单暂不支持触屏
 

@@ -53,7 +53,8 @@ Arcturus Engine translates high-level graphics and compute workloads directly in
 ### 3. Memory, Surface & UBWC Management (`texture.cpp`, `gpu.cpp`, `ArcturusEngineCA.m`)
 - **UBWC Compression (`fdl6_layout`)**: Compresses 2D render targets and sampled `RGBA8`/`BGRA8`/`RGBA16Float` textures via flag buffers and hardware 2D engine blits (`compress` / `freshen`).
 - **BO & Surface Pooling**: Reuses freed write-combined GPU buffers (`kMaxPoolBytes = 128 MiB`, `kMaxPoolCount = 256`), caches recently bound `IOSurface` mappings (`kRecentSurfaces = 16`), and deduplicates submission BO lists in `Gpu::submit`.
-- **Memoryless Target Recycling**: Keeps transient GMEM depth/stencil/color attachments pooled across frames without backing DRAM allocation unless spilled.
+- **True Zero-DRAM Memoryless Targets (`command.hpp`, `texture.cpp`, `render.cpp`)**: Allocates zero kernel DRAM for `MTLStorageModeMemoryless` 1D/2D/2DMultisample/depth/stencil attachments in pure GMEM passes, lazily materializing backing BOs only on sysmem fallback, GMEM load/store, blit, compute, or CPU access while recycling materialized shapes across frames.
+- **ARM64 NEON YCbCr Conversion (`ArcturusEngineCA.m`)**: Vectorizes 2-plane `'420f'`/`'420v'` (`500`/`540`) YCbCr-to-RGBA8 shadow conversion 16 pixels at a time (Q10 BT.601/BT.709, full/video range) while preserving UBWC compression on sampled copies.
 
 ### 4. Hardware Validation & Fake GPU Harness (`fake_gpu.hpp`, `tools/`)
 - Includes a strict cycle-independent PM4 packet/state interpreter (`fake_gpu.cpp`) verifying every register write, `LOAD_STATE6` preload, texture/sampler descriptor, `RB_MRT`/`SP_FS` linkage, and GPU hang/reset fence semantics on host builds (`x86_64` / `arm64` macOS & Linux).

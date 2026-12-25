@@ -27,10 +27,10 @@
 
 - **iPhone 11 Pro Max 点对点级画质**：移植目标规格切换为 iPhone 11 Pro Max，渲染分辨率从 `1792×828` 提升至 `2688×1242`（像素数提升 2.25 倍），在小米 11 2K OLED 屏上接近点对点显示。
 - **APFS 原生数据持久化 & UFS 直启**：采用上游原生 APFS 数据卷方案，直接从 UFS 闪存启动系统，支持正确读取分区容量与跨重启写盘保存应用与设置。
-- **Arcturus Engine 全局 Metal（`metal_all=1`）**：跟随上游切换至最新 Arcturus Engine 渲染引擎并实现全局 Metal；桌面理想帧率可达 70～100 fps。
+- **Arcturus Engine 全局 Metal（`metal_all=1`）与 6 轮深度性能优化**：支持 `Adreno 660` 硬件 Fence IRQ（100% 零轮询）与 5 档按需 DVFS（315–840 MHz）、激活 SM8350 3 MB LLCC 系统缓存（CPUSS 3 MB + GPUHTW 1 MB + GPU SCID 12 1 MB）、实现真正的零 DRAM 延迟分配 `MTLStorageModeMemoryless` 与 ARM64 NEON 16 像素并行 `YCbCr -> RGBA8` 转换；真机实测峰值帧率达 **115.1 fps**，稳态活跃段 **70～110 fps**（中位帧耗时 `<9 ms`，95% 帧 `<18 ms`）。
 - **应用生态与基础 Apple 服务**：修复 App Store、天气等部分 Apple 服务加载；集成 Jailbroken 环境与 TrollStore Lite，可直接安装第三方解密 `.ipa`。
-- **完整日常外设与真实断电关机**：触屏、双扬声器、听筒、麦克风、18W 有线充 + 无线充电、线性马达全局触感、自动亮度、手电筒、前后多摄、Wi-Fi、蓝牙音频及 iOS 内真实 PSCI 断电关机均已打通。
-- **温控与全面重构**：加入温控保护（不再冲到 100℃ 过热关机），并彻底清理历史调试残留与无效轮询，配合用户态精简显著降低待机发热。
+- **完整日常外设与真实断电关机**：触屏（接入 TLMM 硬件中断）、双扬声器、听筒、麦克风、18W 有线充 + 无线充电、线性马达全局触感、自动亮度、手电筒、前后多摄、Wi-Fi、蓝牙音频及 iOS 内真实 PSCI 断电关机均已打通。
+- **温控与底层开销深度治理**：补全 XNU `work_interval` Op 6/7/8 帧周期联动预升频、EL0 时间基 `SVC` 汇编快速陷阱（定时器陷阱归零）、GPU 写面跳过冗余缓存刷出（刷出流量降低 99.8%）、SMMU `dma-coherent` 批映射与 `75°C / 71°C` 平滑温控回滞，不再冲到 100℃ 过热关机，稳态 SoC 温度回落至 ~68–71℃。
 - **脱机双系统切换**：内置图形化 UEFI 双启动菜单（`boot_b`，当前支持音量键选择 + 电源键确认，暂不支持触屏），配合 Android 侧 [SwitchToiOS](https://github.com/crrc123321/SwitchToiOS) 实现脱离电脑在 HyperOS 与 iOS 27 之间双向切换。
 
 ## 2. 硬件与功能支持状态
@@ -39,7 +39,7 @@
 
 | 状态 | 模块 | 当前实测表现 |
 | :---: | --- | --- |
-| ✅ | 触控与按键 | STMicroelectronics FTS 多点触控、电源键、音量键正常 |
+| ✅ | 触控与按键 | STMicroelectronics FTS 多点触控（已接入 TLMM 硬件中断 `INTID 240`，空闲 SPI 轮询降低 99.9%）、电源键与音量键（自适应 `64 ms / 16 ms` 轮询）正常 |
 | ✅ | 存储与持久化 | UFS 闪存原生启动，APFS 原生数据卷支持读取容量与跨重启持久化 |
 | ✅ | 充电与电量 | 电量百分比显示、18W 有线充电、**无线充电状态显示**可用 |
 | ✅ | 音频基础通路 | CS35L41 双扬声器、听筒、WCD938x 内置麦克风可用 |
@@ -50,7 +50,7 @@
 | ✅ | 越狱与三方应用 | Jailbroken 环境 + TrollStore Lite，可正常安装第三方应用 |
 | 🟡 | Wi-Fi | 支持普通家用 WPA2/WPA3 搜索、连接与上网，实测峰值约 ~300 Mbps；优化初始化后可在进入锁屏 **18 秒内自动连上已保存 Wi-Fi**。企业级加密（WPA-Enterprise）未实测；设置页中 Wi-Fi 6 仍显示为 Wi-Fi 5 |
 | 🟡 | 蓝牙 | 支持搜索、配对与蓝牙音频播放，已修复“扬声器发声后再切回蓝牙音频导致蓝牙挂死/反复重启”的 Bug；**蓝牙麦克风不可用** |
-| 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine），桌面理想状态可达 70～100 fps，但受限于骁龙 888 功耗墙与发热仍会掉帧，持续高负载下机身发热较明显；视频播放目前仅靠 CPU 软解 |
+| 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine 2.0 / Adreno 660），完成 6 轮全栈优化（3 MB LLCC、GPU 硬件 Fence IRQ + 5 档 DVFS、零 DRAM `Memoryless`、NEON YCbCr 转换、`work_interval` 联动预升频等）；实测峰值 **115.1 fps**、稳态 **70～110 fps**（中位 `<9 ms`、95% `<18 ms`），发热较早期明显改善；视频播放仍仅靠 CPU 软解 |
 | 🟡 | 摄像头 | 前摄与后置多摄（主摄/超广角/微距）硬件均已打通，对焦与调色正常，新增 `3.2x` 作为长焦微距镜头入口，预览理想状态约 30 fps；多摄切换方案偏临时，视觉过渡不够平滑 |
 | 🟡 | 灵动岛 | 充电、手电筒、铃声调节三个场景可正常上岛；因基于 iPhone 11 Pro Max（无灵动岛硬件机型）移植，固件内缺少完整灵动岛逻辑 |
 | 🟡 | 双启动引导器 | 脱机图形菜单（HyperOS / iOS 27、10 秒无闪烁倒计时）已可用，仅支持音量键/电源键交互，暂不支持触屏 |
@@ -77,9 +77,10 @@
 ```bash
 # 1. 在 HackiOS-UEFI-venus 中编译小米 11 底层 UEFI 三件套，复制到 firmware/venus/uefi/
 # 2. 核对并修改 arch/arm64/boot/dts/venus/board.dts 中的 storage { } 为本机 darwin 分区 GUID/LBA
-# 3. 编译内核、独立 loader.efi 与用户态镜像（每条命令均需带 IOS=...）
-IOS=/path/to/ios27 kernel/build.sh
+# 3. 编译内核、独立 loader.efi、ArcturusEngine 与用户态镜像（每条命令均需带 IOS=...，需 LLVM 20）
+XNU_CLANG_DIR=/usr/lib/llvm-20/bin IOS=/path/to/ios27 kernel/build.sh
 IOS=/path/to/ios27 arch/arm64/boot/build.sh
+PATH="/usr/lib/llvm-20/bin:$PATH" IOS=/path/to/ios27 darwin/userland/arcturus.sh
 IOS=/path/to/ios27 darwin/userland/inj26.sh
 IOS=/path/to/ios27 darwin/userland/root26-darwin.sh
 
