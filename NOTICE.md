@@ -69,3 +69,17 @@ Firmware and binaries of others are not repository content; `tools/check-publish
 Apple's Darwin files and shaders, Qualcomm/Xiaomi firmware (ADSP, GPU, Wi-Fi, Bluetooth, touch), device trees,
 prebuilt UEFI drivers, and the touch firmware header `focaltech_fw.h`
 (make it from your own phone with `tools/mk-focaltech-fw.py`).
+
+## Xiaomi Mi 11 (`venus`) Port Additions (`HackiOS-venus-darwin`)
+
+This fork preserves all upstream licences and copyright notices listed above (`APSL-2.0` for XNU kernel,
+loader core, and HackiOS userland derivatives; `MIT` for upstream tools and documentation).
+
+Standalone original files authored by `crrc123321` for the Xiaomi Mi 11 (`venus`) port — including the
+top-level `README.md`, `AGENTS.md`, `docs/venus/*`, `arch/arm64/boot/dts/venus/*`, `arch/arm64/boot/mkdualboot.sh`,
+`tools/fetchlog.py`, and standalone userland helper files carrying `SPDX-License-Identifier: LicenseRef-MITNC-1.1` —
+are licensed under the **MIT + No Capture License (MITNC-1.1)** (`LICENSES/other/MITNC-1.1`, Copyright (c) 2026 crrc123321).
+
+Additional port credits (ideas and reference directions, no third-party proprietary blobs):
+- **iDroid** (`tiann/iDroid`): userland daemon trimming and optimization ideas.
+- **K90-iOS26** (`iola1999/hackios-redmi-k90-annibale`): PSCI real poweroff reference, dual-boot UX, and AI-Agent repository organization.

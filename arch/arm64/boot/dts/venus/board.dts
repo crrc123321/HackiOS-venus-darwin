@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSES/other/MITNC-1.1
+/dts-v1/;
+
+// Xiaomi Mi 11 (venus, SM8350 / Snapdragon 888) board description.
+// Verified on Xiaomi Mi 11 12GB + 256GB (iOS 27.2 / iPhone 11 Pro Max profile).
+/ {
+	name = "venus";                         // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi Mi 11";
+	soc = "sm8350";
+
+	// Nothing yet: a feature is listed once its driver has been seen to work on this board
+	// (Documentation/porting.md goes through them in the order to try).
+	features = "cpufreq-epss", "ddr-rpmh", "battery-uefi", "buttons-pmic", "touch-st-fts", "gpu-a660", "display-scan", "adsp", "speaker-cs35l41", "bluetooth-wcn-uart", "mic-wcd938x", "haptic-aw8697", "camera-sm7325", "torch-pm8350c";
+
+	// The panel: qcom,mdss_dsi_k2b_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel")
+	backlight {
+		type = "dcs";
+		panel-mode = "command";
+		min = <4>;
+		max = <2047>;
+		bytes = <2>;
+		byte-order = "msb-first";
+		als-scale = <3>;
+	};
+
+	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the
+	// peripheral's registers.
+	buttons {
+		pon = <0x013>;
+		pon-name = "the PMK8350's power-on block";
+		volume-up = <0x18d>;
+		volume-up-name = "GPIO6 of the PM8350";
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x061>;
+		name = "the PMK8350's RTC";
+	};
+
+	// The flashlight's part on the PMIC, for the feature "torch-pm8350c": the flash LED module and that
+	// PMIC's temperature alarm, each as SPMI slave << 8 | the high byte of its registers.
+	torch {
+		flash = <0x2ee>;
+		alarm = <0x20a>;
+	};
+
+	// The audio DSP, for the feature "adsp" (battery manager over PMIC GLINK).
+	adsp {
+		firmware = "fw";
+		memory = <0x86100000>;
+		memory-size = <0x03900000>;
+		charge-counter-divisor = <100>;
+		slpi-memory = <0x89a00000>;
+		slpi-memory-size = <0x02f00000>;
+		fastrpc-stream = <0x541>;
+	};
+
+	// Adreno 660 GPU (SM8350 / venus)
+	gpu {
+		model = "Adreno 660";
+		chip-id = <0x06060001>;
+		firmware = "fw";
+		gmem-kb = <1024>;
+		primitive-fifo = <0x00300000>;
+		hang-cycles = <0x3ffff>;
+		uche-cmdq-config = <0x66906>;
+		speed-fuse = <0x17b>;
+		gaming-fuse = <0x17b>;
+		highest-bank-bit = <16>;
+		gcc-debug-gpucc = <0x146>;
+		zap-memory = <0x8e71a000>;
+		speeds-khz = <315000 443000 540000 676000 840000>;
+		speed-levels = <64 128 192 256 416>;
+		default-speed = <4>;
+	};
+
+	thermal {
+		floor-mhz = <1100 1350 1600>;
+		trip = <740>;
+		clear = <680>;
+		critical = <950>;
+	};
+
+	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	mic {
+		codec-reset = <88>;
+	};
+
+	// Cameras on PM8008i (qupv3_se13_i2c: gpio0/1, reset TLMM gpio33) and SM8350 CCI/CSIPHY.
+	camera {
+		pmic-pins = <0 1>;
+		pmic-reset = <33>;
+		test-sensor = "wide";
+		darwin-sensor = "wide";
+		darwin-front = "front";
+
+		sensor@0 {
+			name = "wide";
+			chip = "S5KHMX";
+			cci = <0 1>;
+			pins = <109 110>;
+			reset = <16>;
+			mclk = <2>;
+			mclk-pin = <102>;
+			csiphy = <2>;
+			vana = "gpio12 2800mV 1000us";
+			vdig = "ldo1 1056mV";
+			vio = "ldo5 1800mV";
+			focus-motor = "ak7377";
+			focus-supply = "ldo7 3104mV";
+			ois = "bu63169";
+			ois-supply = "ldo6 2800mV";
+		};
+
+		sensor@1 {
+			name = "front";
+			chip = "S5K3T2";
+			cci = <0 0>;
+			pins = <107 108>;
+			reset = <17>;
+			mclk = <5>;
+			mclk-pin = <105>;
+			csiphy = <5>;
+			vana = "gpio66 2800mV 1000us";
+			vdig = "gpio93 1050mV 1000us";
+			vio = "ldo5 1800mV";
+			upside-down;
+		};
+
+		sensor@2 {
+			name = "ultra";
+			chip = "OV13B10";
+			cci = <1 1>;
+			pins = <113 114>;
+			reset = <117>;
+			mclk = <3>;
+			mclk-pin = <103>;
+			csiphy = <3>;
+			vana = "ldo3 2800mV";
+			vdig = "ldo2 1200mV";
+			vio = "ldo5 1800mV";
+		};
+
+		sensor@3 {
+			name = "macro";
+			chip = "S5K5E9YX04";
+			cci = <1 0>;
+			pins = <111 112>;
+			reset = <106>;
+			mclk = <4>;
+			mclk-pin = <104>;
+			csiphy = <4>;
+			vana = "gpio34 2800mV 1000us";
+			vdig = "ldo2 1200mV";
+			vio = "ldo5 1800mV";
+			focus-motor = "dw9800";
+			focus-supply = "ldo4 2800mV";
+		};
+	};
+
+	// The vibration motor's chip, for the feature "haptic-aw8697": Awinic AW8697 on i2c@998000 (qupv3_se6_i2c).
+	haptic {
+		sda = <28>;
+		scl = <29>;
+		reset = <155>;
+		interrupt = <119>;
+		f0-calibration = <0x3b>;
+	};
+
+	// STMicroelectronics FTS (FTM5) touch controller on QUPv3 SE11 (spi@a8c000)
+	touch {
+		serial-engine = <0x00a8c000>;
+		clocks = <0x18004 0x18008 0x1839c>;
+		vote-register = <0x52008>;
+		votes = <18 19 20 21 25>;
+		bus-pins = <48 49 50 51>;
+		interrupt = <23>;
+		reset = <22>;
+		io-supply = "ldoc2";
+		analog-enable = <132>;
+		coordinates = <1440 3200>;
+	};
+
+	screen {
+		statusbar-leading-shift = <24>;
+	};
+
+	wifi {
+		radio-model = <1>;
+		board-data = "bdwlan.elf";
+		regdb = "regdb.bin";
+	};
+
+	bluetooth {
+		serial-engine = <0x00890000>;
+		wrapper = <0x008c0000>;
+		clocks = <0x1e004 0x1e008 0x1e4cc>;
+		clock-source = <0x1e4d0>;
+		vote-register = <0x52010>;
+		votes = <3 0 2 1 8>;
+		uart-pins = <68 69 70 71>;
+		uart-function = <1>;
+		enable-gpio = <65>;
+		sw-ctrl = <153>;
+		supplies = "smpb11", "ldoe7", "smpc1", "smpb12";
+		supply-mv = <1012 2800 1900 1350>;
+		firmware = "fw";
+		rampatch = "hpbtfw21.tlv";
+		nvm = "hpnv21.bin";
+	};
+
+	loader {
+		fb-base = <0xE2A00000>;
+		log-other-cpu;
+		uefi-charger;
+	};
+
+	// WARNING (device-specific!): own_partition.c checks EVERY field below against the phone's
+	// real GPT entry before allowing UFS writes to the `darwin` partition.
+	// Before building loader.efi for ANOTHER Xiaomi Mi 11 (especially 128GB vs 256GB or any
+	// custom partition layout), replace `unique-guid`, `first-lba`, and `last-lba` with your
+	// own device's `darwin` GPT partition values (e.g. via `sgdisk -i <num> /dev/block/sda`).
+	storage {
+		type-guid = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+		unique-guid = "D87DE02D-ABB6-4838-ABB8-15D193025F7A";
+		first-lba = <36339712>;
+		last-lba = <61659130>;
+		write-first = <2042368>;
+	};
+
+	uefi {
+		fd-base = <0x9FD00000>;
+		fd-size = <0x00200000>;
+		header-version = <1>;
+	};
+
+	boot {
+		fastboot-product = "venus";
+		cpus = <8>;
+		bootargs = "metal=1", "metal_all=1", "sensors=1", "battery=1", "launchd_unsecure_cache=1", "bootcpu=7", "root_apfs=ufs_darwin", "ufs=2", "ufs_native=1", "ufs_write=1", "torch=3", "cam=5";
+	};
+};

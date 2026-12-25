@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSES/other/MITNC-1.1
+#
 # Build standalone offline dual-boot images for Xiaomi Mi 11 (venus):
 #   $IOS/ios-boot.img    -> graphical UEFI menu (for boot_b or `fastboot boot`)
 #   $IOS/ios-payload.bin -> XNUP payload (written to UFS darwin LBA 2800000)

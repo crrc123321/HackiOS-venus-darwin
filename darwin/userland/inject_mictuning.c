@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSES/other/MITNC-1.1
 /*
  * libdarwin-mictuning.dylib: redirect Apple's iPhone 11 (N104) microphone .austrip tunings in
  * audiomxd/mediaserverd to /darwin/tunings/ where every DSP strip effect (AULoudnessNormalizer,

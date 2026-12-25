@@ -1,103 +1,130 @@
-# HackiOS-XNU kernel
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.1 -->
+<!-- Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSES/other/MITNC-1.1 -->
+<div align="center">
 
-Apple's XNU kernel (`xnu-12377.121.6`, Darwin 26 and 27) made to boot on Qualcomm phones and in QEMU.
-On top of Apple's release there is a loader, drivers, and replacements for Apple's closed parts.
+# 小米 11 运行原生 iOS 27
 
-No Apple files are in this repository: no firmware, no IPSW, no system images, no screenshots. You make them on
-your own machine from files you have.
+**`HackiOS-venus-darwin` · XNU 12377 + 原版 iOS 27.2（iPhone 11 Pro Max 规格）**
 
-Documentation in Simplified Chinese: [中文](Documentation/README.md#中文).
+基于 [HackiOS](https://github.com/oosexgang/hakios-xnu-kernel) 将 Apple 开源 XNU 内核与未修改的 iOS 27 用户态移植到 **小米 11（Xiaomi Mi 11，骁龙 888 / SM8350，代号 `venus`）**，支持保留原厂 Android / HyperOS 的脱机双系统切换。
 
-## Status
+[![Docs & Tools: MITNC-1.1](https://img.shields.io/badge/Venus%20Additions-MITNC--1.1-red.svg)](LICENSES/other/MITNC-1.1)
+[![Upstream XNU: APSL-2.0](https://img.shields.io/badge/Upstream%20XNU-APSL--2.0-blue.svg)](LICENSES/other/APSL-2.0)
+![Device](https://img.shields.io/badge/Device-Xiaomi%20Mi%2011%20(venus)-lightgrey)
 
-| What | State |
-| --- | --- |
-| Darwin 27.2 (24B119) | Home screen on a Snapdragon 780G phone, booted from RAM, drawn in software (`gpu=0`). Lock screen in QEMU. |
-| Darwin 26.6.2 (23G90) | Home screen on the same phone, first on 31 October 2026. |
-| Written, not yet seen on a phone | Bluetooth (`bt=2`), the kernel's own UFS driver (`phone_perf`), one image for a phone. Covered by the host tests and, where possible, by QEMU. |
-| Not working | What Darwin draws with the GPU (app icons, Liquid Glass) while the GPU is off. |
+[核心亮点](#1-核心亮点) · [硬件与功能支持状态](#2-硬件与功能支持状态) · [已知限制与不修复项](#3-已知限制与不修复项) · [快速构建与双启动](#4-快速构建与双启动) · [三仓架构与工作原理](#5-三仓架构与工作原理) · [AI-Agent-协作入口](#6-ai-agent-协作入口) · [致谢与许可](#7-致谢与许可)
 
-"Seen on a phone", "runs in QEMU" and "passes the host tests" are three different things here.
+</div>
 
-More: [booting Darwin](Documentation/darwin26-boot.md), [drivers](Documentation/drivers.md),
-[images](Documentation/images.md), [Metal and glass](Documentation/metal-glass.md).
+> [!WARNING]
+> **实验性项目 · 编译与刷机前必读**
+>
+> - 本项目仅在 **小米 11（`venus`）12GB + 256GB** 机型上完成完整真机验证。**本仓库与配套仓库均不分发预编译镜像、Apple IPSW 或高通/小米闭源固件**，建议直接克隆源码（或交给你的 AI Agent 按 [`AGENTS.md`](AGENTS.md) 读取本仓库）在本地编译。
+> - **8GB 内存版本**：底层 UEFI 内存保留区需按 [`HackiOS-UEFI-venus`](https://github.com/crrc123321/HackiOS-UEFI-venus) 指引核对修改。
+> - **128GB / 其他分区布局**：编译 `loader.efi` 前必须先将 [`arch/arm64/boot/dts/venus/board.dts`](arch/arm64/boot/dts/venus/board.dts) 中 `storage { }` 的 `unique-guid`、`first-lba`、`last-lba` 替换为你本机 UFS `darwin` 分区的真实 GPT 表项，否则安全校验会拒绝写盘。
 
-## Build
+## 1. 核心亮点
 
-Unified product workflow (`envsetup.sh` / `out/target/product/<codename>/`):
+- **iPhone 11 Pro Max 点对点级画质**：移植目标规格切换为 iPhone 11 Pro Max，渲染分辨率从 `1792×828` 提升至 `2688×1242`（像素数提升 2.25 倍），在小米 11 2K OLED 屏上接近点对点显示。
+- **APFS 原生数据持久化 & UFS 直启**：采用上游原生 APFS 数据卷方案，直接从 UFS 闪存启动系统，支持正确读取分区容量与跨重启写盘保存应用与设置。
+- **Arcturus Engine 全局 Metal（`metal_all=1`）**：跟随上游切换至最新 Arcturus Engine 渲染引擎并实现全局 Metal；桌面理想帧率可达 70～100 fps。
+- **应用生态与基础 Apple 服务**：修复 App Store、天气等部分 Apple 服务加载；集成 Jailbroken 环境与 TrollStore Lite，可直接安装第三方解密 `.ipa`。
+- **完整日常外设与真实断电关机**：触屏、双扬声器、听筒、麦克风、18W 有线充 + 无线充电、线性马达全局触感、自动亮度、手电筒、前后多摄、Wi-Fi、蓝牙音频及 iOS 内真实 PSCI 断电关机均已打通。
+- **温控与全面重构**：加入温控保护（不再冲到 100℃ 过热关机），并彻底清理历史调试残留与无效轮询，配合用户态精简显著降低待机发热。
+- **脱机双系统切换**：内置图形化 UEFI 双启动菜单（`boot_b`，当前支持音量键选择 + 电源键确认，暂不支持触屏），配合 Android 侧 [SwitchToiOS](https://github.com/crrc123321/SwitchToiOS) 实现脱离电脑在 HyperOS 与 iOS 27 之间双向切换。
 
-    source ./envsetup.sh
-    lunch darwin_redwood-userdebug
-    mka bootimage        # OpenCore EFI + OpenDuet boot.img
-    mka package          # out/target/product/redwood/ bundle (manifest, SHA256SUMS, zip)
+## 2. 硬件与功能支持状态
 
-Or directly step by step:
+✅ 可用　🟡 部分可用 / 仍有优化空间　❌ 不支持 / 确定不修复
 
-1. Kernel: `kernel/build.sh` (or `make kernel-check`, with LLVM's tools).
-2. Loader & OpenCore/OpenDuet: `arch/arm64/boot/build.sh`, then `tools/opencore.sh` (or `make package DEVICE=redwood`).
-3. Darwin's images: `darwin/userland/inj26.sh`, then `darwin/userland/root26-darwin.sh`.
+| 状态 | 模块 | 当前实测表现 |
+| :---: | --- | --- |
+| ✅ | 触控与按键 | STMicroelectronics FTS 多点触控、电源键、音量键正常 |
+| ✅ | 存储与持久化 | UFS 闪存原生启动，APFS 原生数据卷支持读取容量与跨重启持久化 |
+| ✅ | 充电与电量 | 电量百分比显示、18W 有线充电、**无线充电状态显示**可用 |
+| ✅ | 音频基础通路 | CS35L41 双扬声器、听筒、WCD938x 内置麦克风可用 |
+| ✅ | 显示与亮度 | 2688×1242 渲染、手动亮度滑块、OLED 平滑亮灭屏渐变、**自动亮度调节**、手电筒可用 |
+| ✅ | 震动与触感 | AW8697 线性马达与 iOS 系统全局触感反馈可用 |
+| ✅ | 运动与姿态 | 陀螺仪、加速度计、自动旋转、抬手亮屏可用 |
+| ✅ | 电源管理与温控 | 温控保护生效；iOS 系统内关机可实现**真实断电**（支持关机充电） |
+| ✅ | 越狱与三方应用 | Jailbroken 环境 + TrollStore Lite，可正常安装第三方应用 |
+| 🟡 | Wi-Fi | 支持普通家用 WPA2/WPA3 搜索、连接与上网，实测峰值约 ~300 Mbps；优化初始化后可在进入锁屏 **18 秒内自动连上已保存 Wi-Fi**。企业级加密（WPA-Enterprise）未实测；设置页中 Wi-Fi 6 仍显示为 Wi-Fi 5 |
+| 🟡 | 蓝牙 | 支持搜索、配对与蓝牙音频播放，已修复“扬声器发声后再切回蓝牙音频导致蓝牙挂死/反复重启”的 Bug；**蓝牙麦克风不可用** |
+| 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine），桌面理想状态可达 70～100 fps，但受限于骁龙 888 功耗墙与发热仍会掉帧，持续高负载下机身发热较明显；视频播放目前仅靠 CPU 软解 |
+| 🟡 | 摄像头 | 前摄与后置多摄（主摄/超广角/微距）硬件均已打通，对焦与调色正常，新增 `3.2x` 作为长焦微距镜头入口，预览理想状态约 30 fps；多摄切换方案偏临时，视觉过渡不够平滑 |
+| 🟡 | 灵动岛 | 充电、手电筒、铃声调节三个场景可正常上岛；因基于 iPhone 11 Pro Max（无灵动岛硬件机型）移植，固件内缺少完整灵动岛逻辑 |
+| 🟡 | 双启动引导器 | 脱机图形菜单（HyperOS / iOS 27、10 秒无闪烁倒计时）已可用，仅支持音量键/电源键交互，暂不支持触屏 |
+| 🟡 | 指南针与自动锁屏 | 静态方向基本稳定，但转动机身时指南针方位角仍存在跳变；1 分钟自动熄屏/锁屏计时器暂未完全生效（待后续排查） |
+| ❌ | NFC / 接近传感器 / 基带 / LDAC / 蓝牙麦 / 视频硬解 | 架构或硬件层面限制，详见下方[已知限制与不修复项](#3-已知限制与不修复项) |
 
-What each step needs: [Documentation/building.md](Documentation/building.md).
+## 3. 已知限制与不修复项
 
-## Run
+以下功能已评估确认在现有框架下**无法修复或性价比极低**，暂不列入当前目标：
 
-In QEMU:
+- **NFC**：与 `AppleSEPStorage`、Apple Pay 及 Apple 服务端校验深度绑定，iOS 系统层存在多重安全检查，即便强行绕过也几乎无可用功能。
+- **接近传感器（通话黑屏）**：小米 11 采用**听筒超声波方案**测距，而 iOS 内部仅适配红外接近传感器，无超声波调用链路；即便底层读出数值，系统也无法直接调用。
+- **蜂窝基带**：高通通信协议与 iOS 原生 `CommCenter` 不兼容，完整原生支持需逆向重写整套通信框架；若走上游现有简化路径仅能数据联网而无短信/通话/VoLTE，实用意义有限。
+- **LDAC**：iOS 原生不支持 LDAC 蓝牙音频编码。
+- **蓝牙麦克风**：高通芯片与 Apple 博通芯片私有指令及 SCO/HFP 专有扩展不互通，修复成本极高且成功率低。
+- **视频硬解**：当前渲染引擎框架尚未适配硬件视频解码管线，暂不重复造轮子，等待上游推进（同时也在观望社区 `nativeMetal` 方向）。
 
-    make qemu
+更多当前可继续排查优化的待办项（如指南针转动跳变、自动锁屏、持续发热优化）见 [`docs/venus/known-issues.md`](docs/venus/known-issues.md)。
 
-On a phone:
+## 4. 快速构建与双启动
 
-    ./bench enter
-    ./bench ramdisk IMAGE
-    BENCH_DEFCONFIG=NAME ./bench run
+> 本项目不提供预编译镜像；所有构建命令均在 Linux 主机上执行，且需要你自行准备官方 iPhone 11 Pro Max iOS 27 IPSW 与本机提取的固件目录（通过环境变量 `IOS=/path/to/ios27` 传入）。
 
-On a phone's first day NAME goes `phone_first`, `phone_look`, `phone_metal`, `phone_ufs_check`, `phone_perf`.
-`tools/defconfig.py --list` names all the defconfigs. The runs in order and what each must say:
-[Documentation/phone-test.ru.md](Documentation/phone-test.ru.md).
+```bash
+# 1. 在 HackiOS-UEFI-venus 中编译小米 11 底层 UEFI 三件套，复制到 firmware/venus/uefi/
+# 2. 核对并修改 arch/arm64/boot/dts/venus/board.dts 中的 storage { } 为本机 darwin 分区 GUID/LBA
+# 3. 编译内核、独立 loader.efi 与用户态镜像（每条命令均需带 IOS=...）
+IOS=/path/to/ios27 kernel/build.sh
+IOS=/path/to/ios27 arch/arm64/boot/build.sh
+IOS=/path/to/ios27 darwin/userland/inj26.sh
+IOS=/path/to/ios27 darwin/userland/root26-darwin.sh
 
-A new phone: [Documentation/porting.md](Documentation/porting.md), and on one page
-[Documentation/porting-checklist.md](Documentation/porting-checklist.md). The Redwood (POCO X5 Pro) files are kept in the
-separate `poco-x5-pro-device` and `poco-x5-pro-uefi` repositories; this kernel is not tied to one phone.
+# 4. 打包脱机双启动镜像（$IOS/ios-boot.img 刷入 boot_b，$IOS/ios-payload.bin 写入 UFS darwin）
+IOS=/path/to/ios27 arch/arm64/boot/mkdualboot.sh
+```
 
-## Layout
+详细操作手册：
+- **从零构建指南**：[`docs/venus/building.md`](docs/venus/building.md)
+- **脱机双启动与分区安装**：[`docs/venus/dualboot.md`](docs/venus/dualboot.md)
+- **已知问题与待优化清单**：[`docs/venus/known-issues.md`](docs/venus/known-issues.md)
+- **上游原始文档索引**：[`Documentation/README.md`](Documentation/README.md)
 
-| Directory | What |
-| --- | --- |
-| `boot/opencore/` | **Darwin OpenCore** & **OpenDuet** UEFI boot kit (portable Snapdragon ADB dumper, `EFI/` builder, `boot.img` packager) |
-| `device/` | Declarative device and SoC product manifests (`device/common/`, `device/qcom/`, `device/xiaomi/redwood/`) |
-| `arch/arm64/` | The loader, the UEFI port, the boards (`boot/dts/`), the defconfigs (`configs/`) |
-| `drivers/` | The drivers (`board/`) and the IOKit replacements (`iokit/`) |
-| `fs/` | APFS, read and written, and the file system in memory |
-| `crypto/`, `security/` | The kernel's cryptography provider and the AMFI replacement |
-| `init/`, `lib/` | The first programs Darwin runs and their small C library |
-| `graphics/arcturus/` | **Arcturus Engine** GPU driver, PM4/GMEM scheduler, AIR→NIR→IR3 compiler, runtime plug-in & Rust helper |
-| `components/` | Parts of Darwin: Apple ID, the keystore, camera, sound, brightness, wallpaper, status bar, tweaks |
-| `kernel/` | Apple's release, the patches to it, and the tools that build the kernel |
-| `darwin/` | Darwin 26/27 user space: the image and library builders |
-| `tools/`, `workbench/`, `scripts/` | The tools, the tests that need no phone, and what you run by hand |
-| `samples/` | Starting points to copy: a phone's own repository, a defconfig |
+## 5. 三仓架构与工作原理
 
-The whole map: [Documentation/layout.md](Documentation/layout.md). Who keeps what: `MAINTAINERS`.
+本项目由三个职责清晰的仓库协同构成（均面向 **Xiaomi Mi 11 / `venus`**）：
 
-## Contributing
+| 仓库 | 职责 | 协议 |
+| --- | --- | --- |
+| **[`HackiOS-venus-darwin`](https://github.com/crrc123321/HackiOS-venus-darwin)**（本仓库） | XNU 12377 内核、SM8350 / `venus` 板级驱动、Arcturus Engine GPU、用户态 shim、独立 `loader.efi` 及图形双启动菜单 | 上游 APSL-2.0 / MIT + 小米 11 原创文件 MITNC-1.1 |
+| **[`HackiOS-UEFI-venus`](https://github.com/crrc123321/HackiOS-UEFI-venus)** | 轻量化 `Mu-Silicium` UEFI 补丁与一键构建仓库（输出 `SILICIUM_UEFI.fd`、`BootShim.bin`、`device-tree.dtb`） | 原创脚本/文档 MITNC-1.1 + 上游补丁 BSD-2-Clause-Patent |
+| **[`SwitchToiOS`](https://github.com/crrc123321/SwitchToiOS)** | Android 侧 Root 一键切 B 槽重启应用（Slot A HyperOS → Slot B 双启动菜单） | MITNC-1.1 |
 
-* Change the file where it is kept (`drivers/board/thermal.c`), not a copy in an assembled tree.
-* `make check` must pass; for a kernel change also `kernel/verify.sh` and `kernel/syntax-check.sh`.
-* One topic a commit. The subject starts with what it touches (`drivers/board/thermal:`), the body says why.
-* Nothing of Apple's, of a phone maker's or of a vendor's is committed: `tools/check-publishable.sh` looks.
+启动链路概览：
+1. Android 下点击 `SwitchToiOS` 切换活动槽位至 Slot B 并重启；
+2. 高通 ABL 从 `boot_b` 启动 `ios-boot.img`（`BootShim` + `Mu-Silicium UEFI` + `loader.efi`）；
+3. `loader.efi` 渲染图形双启动菜单（默认 10 秒倒计时进 HyperOS，音量键切换、电源键确认）：
+   - 选 **HyperOS**：安全改写 LUN 4 GPT 切回 Slot A 并重启回 Android；
+   - 选 **iOS 27**：从 UFS `darwin` 分区 LBA `2800000` 脱机读取 `ios-payload.bin`（XNU 内核 + 小镜像 + 常驻 `flashboot.apfs` + 启动参数），拉起满血 8 核 XNU 并挂载原生 APFS 系统/数据卷进入 iOS 27。
 
-More: [CONTRIBUTING.md](CONTRIBUTING.md).
+## 6. AI Agent 协作入口
 
-## Developers
+如果你打算让自己的 AI Agent 接手编译、适配 **8GB / 128GB 版本小米 11** 或继续排查剩余 Bug，请先让它阅读根目录的 **[`AGENTS.md`](AGENTS.md)**：其中汇总了本机 `cmdline` 608 字节上限、`sound_gain=0` 扬声器保护、bench 复位规则、板级文件位置、脱敏检查命令与当前待办清单。
 
-* @oodze
-* @netusd
-* @chainarb
-* @wryzzew
-* @hxfuxyyXD
-* 🇨🇳 @hualuo520, Rhaenja Hun｜杭润嘉, Developer / Sponsor
+## 7. 致谢与许可
 
-## Licence
+### 鸣谢
+- **[HackiOS (`oosexgang/hakios-xnu-kernel`)](https://github.com/oosexgang/hakios-xnu-kernel)**：本项目直接基于上游 `darwin` 分支构建，感谢原作者开源 XNU 移植、loader、Arcturus Engine 与用户态基础框架。
+- **[iDroid (`tiann/iDroid`)](https://github.com/tiann/iDroid)**：为用户态守护进程精简与系统优化提供了重要参考方向。
+- **[K90-iOS26 (`iola1999/hackios-redmi-k90-annibale`)](https://github.com/iola1999/hackios-redmi-k90-annibale)**：为 iOS 内真实 PSCI 断电关机、双启动体验以及 AI-Agent 友好型仓库组织提供了宝贵思路。
+- **[Project-Silicium (`Mu-Silicium`)](https://github.com/Project-Silicium/Mu-Silicium)**：提供底层骁龙 888 / `venus` EDK2 UEFI 基础平台。
 
-Our work is MIT (`LICENSES/preferred/MIT`). What extends Apple's kernel and what came from Darwin is APSL 2.0
-(`LICENSES/other/APSL-2.0`). The list: [NOTICE.md](NOTICE.md).
+### 许可协议与免责声明
+
+- **混合许可边界**（详见 [`NOTICE.md`](NOTICE.md)）：
+  - 上游原有及衍生自 Apple XNU、HackiOS `xnuloader` 与用户态的代码严格保留原有的 **[APSL-2.0](LICENSES/other/APSL-2.0)** 与 **[MIT](LICENSES/preferred/MIT)** 许可；
+  - 由 `crrc123321` 针对小米 11 独立原创的新增文档、Agent 指南、板级配置及标有 `SPDX-License-Identifier: LicenseRef-MITNC-1.1` 的独立工具脚本，采用 **[MIT + No Capture License (MITNC-1.1)](LICENSES/other/MITNC-1.1)**。
+- **免责声明**：本项目与 Apple Inc.、Xiaomi 及 Qualcomm 无任何关联，仓库不包含任何 Apple 系统文件、IPSW、厂商固件或预编译二进制。解锁 Bootloader、调整 UFS 分区与刷写 `boot` 分区存在数据丢失或变砖风险，操作前请务必自行完整备份并承担全部风险。

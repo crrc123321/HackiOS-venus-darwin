@@ -1,0 +1,95 @@
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.1 -->
+<!-- Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSES/other/MITNC-1.1 -->
+# AGENTS.md — `HackiOS-venus-darwin` AI Agent 协作手册
+
+本文件面向接手本仓库进行编译、真机调试、8GB/128GB 适配或继续修 Bug 的 AI Agent 与开发者。开始修改代码或执行刷机命令前，请先完整通读以下红线与目录地图。
+
+---
+
+## 1. 必须严格遵守的硬性红线
+
+1. **环境变量 `IOS` 必填**：运行 `make`、`./bench`、`kernel/build.sh`、`arch/arm64/boot/build.sh`、`arch/arm64/boot/mkdualboot.sh` 或 `darwin/userland/*.sh` 前，必须传入 `IOS=/path/to/your/ios27-dir`（指向已解包官方 IPSW、固件与 `root26-darwin.apfs` / `flashboot.apfs` 的本地目录）。
+2. **`cmdline` 长度绝对不能超过 608 字节（`BOOT_LINE_LENGTH`）**：小米 11 默认启动参数已接近上限；新增任何启动/调试参数前必须核对字节数，超限会触发 `arch/arm64/boot/src/run.c` 拒绝启动并导致看门狗直接将手机复位回 Android。
+3. **临时精简参数时绝对不要删除 `sound_gain=0`**：配合 `BENCH_PLAIN=1` 精简非关键调试参数时，必须保留 `sound_gain=0`，否则启动前 1 分钟 CS35L41 扬声器会出现严重破音/过载。
+4. **每次 `./bench` 跑完后必须复位 Bootloader**：在连续调试轮次之间执行 `fastboot reboot bootloader` 回到干净的 ABL 环境再引导下一轮；否则残留内存状态或双内核叠加会导致第二个内核直接崩溃复位。手机若掉回 Android，可用 `./bench enter` 自动进 Fastboot 并拉起常驻 Loader。
+5. **严禁遗留临时调试 trace**：确认某项测试或功能验证完毕后，立刻清理临时日志打印、诊断钩子与测试文件，不要把噪声带入正式提交。
+6. **严禁提交任何敏感/闭源资产**：绝不提交 Apple IPSW、`DeviceTree.bin`、`identity.h`、`firmware/` 下的闭源固件与 UEFI 二进制、Wi-Fi 密码、SSH 私钥、个人设备序列号/哈希或本地绝对路径。每次提交前**必须**运行：
+   ```bash
+   ./tools/check-publishable.sh
+   ```
+7. **切勿直接把作者的 `storage { }` 刷到另一台手机**：`arch/arm64/boot/dts/venus/board.dts` 中的 `storage { unique-guid / first-lba / last-lba }` 是作者 256GB 设备的 UFS `darwin` 分区表项。在另一台小米 11 上启用 `ufs_write=1` 前，必须先替换为该机自身的 GPT 分区信息（`own_partition.c` 会逐字段校验，不匹配会拒绝写盘）。
+
+---
+
+## 2. 三仓库联动关系
+
+| 仓库 | 位置 / 关系 | 交互接口 |
+| --- | --- | --- |
+| **`HackiOS-venus-darwin`**（本仓） | 内核、驱动、用户态、`loader.efi` 与图形双启动菜单 | 从 `firmware/venus/uefi/` 读取底层 UEFI 三件套 |
+| **`HackiOS-UEFI-venus`** | 底层 `Mu-Silicium` UEFI 补丁与构建脚本 | 编译输出 `SILICIUM_UEFI.fd`、`BootShim.bin`、`device-tree.dtb` 放入本仓 `firmware/venus/uefi/` |
+| **`SwitchToiOS`** | Android 侧 Root 一键切 B 槽 APK | 执行 `bootctl set-active-boot-slot 1 && sync && reboot` 唤醒 `boot_b` 双启动菜单 |
+
+---
+
+## 3. 仓库核心代码地图（小米 11 重点修改位置）
+
+| 路径 | 职责 |
+| --- | --- |
+| `arch/arm64/boot/dts/venus/` | 小米 11 板级描述（`board.dts`）与 SM8350 SoC 寄存器/时钟基址（`soc.dtsi`） |
+| `arch/arm64/boot/src/bootmenu.c` & `bootmenu_icons.h` | 脱机图形双启动菜单（HyperOS / iOS 27、PMIC SPMI 按键轮询、离屏局部重绘倒计时、LUN4 GPT 切回 A 槽、读取 UFS LBA 2800000 脱机载荷） |
+| `arch/arm64/boot/mkdualboot.sh` | 一键打包 `ios-boot.img`（`boot_b`）与 `ios-payload.bin`（UFS `darwin` LBA 2800000） |
+| `arch/arm64/kernel/psci_smp.c` & `gic_v3_irq.c` | 满血 8 核拉起与真实 PSCI 断电关机 |
+| `drivers/board/` | SM8350/小米 11 板级驱动（`adsp.c`、`ssc.c`、`cs35l41`、`wcd938x`、`touch`、`gpu`、`wifi_pcie`、`bt_*`、`thermal.c`、`ufs_*` 等） |
+| `drivers/iokit/BoardSPU.cpp` & `userland/userland/src/spu_fusion.h` | 原生 `AppleSPUHID` 栈与 SLPI 硬件融合传感器（`rotv`/`game_rv`/`mag_cal`） |
+| `graphics/arcturus/` | Arcturus Engine（Adreno 660 渲染管线与 AIR→NIR→IR3 编译器） |
+| `darwin/userland/` | 用户态构建脚本（`inj26.sh`、`root26-darwin.sh`）与小米 11 独立 shim（`inject_wifid.c`、`inject_lsreg.m`、`inject_mictuning.c`、`apple_spu_shim.c`、`iohidlib_shim.c`） |
+| `kernel/patches/` | 面向 Apple XNU 12377 的内核补丁（含 `pexpert/gen/bootargs.c` 内核默认 boot-arg 表） |
+| `tools/fetchlog.py` | 从 UFS `darwin` 分区拉取 96 MiB 环形原始内核日志 |
+
+---
+
+## 4. 适配其他小米 11（8GB RAM / 128GB 存储）检查清单
+
+1. **8GB 内存版本**：先到 `HackiOS-UEFI-venus` 按其 `AGENTS.md` / `README.md` 核对 `MemoryMapLib.c` 与 `PAYLOAD_BASE`；若修改了 `PAYLOAD_BASE`（默认 `0xF0000000`），构建本仓 `loader.efi` 时必须同步传入 `LOADER_CFLAGS="-DPAYLOAD_BASE=0x...ULL -DPAYLOAD_MAX_SIZE=0x...ULL"`。
+2. **128GB 或自定义 UFS 分区布局**：
+   - 更新 `arch/arm64/boot/dts/venus/board.dts` 中 `storage { unique-guid, first-lba, last-lba, write-first }`；
+   - 核对 `bootmenu.c` 的 `DARWIN_UFS_BOOT_LBA`（默认 `2800000`，位于 `system27-full.apfs` 与 `rawlog` 之间的空闲段）以及 `tools/fetchlog.py` 的 `DEFAULT_BASE_LBA`（默认 `3121152`）未与自身系统/数据卷重叠。
+3. **本机固件与身份**：
+   - `firmware/venus/identity.bin`（或 `IDENTITY=<16位hex>`）由 `tools/identity.py venus` 生成，供 `mkdualboot.sh` 注入设备唯一标识，切勿复用他人 ID。
+   - `firmware/venus/uefi/` 下的三件套由 `HackiOS-UEFI-venus` 本地编译生成。
+
+---
+
+## 5. 常用验证命令（无需连接手机）
+
+```bash
+# 校验仓库是否误混入闭源固件、Apple 数据或隐私文件
+./tools/check-publishable.sh
+
+# 校验 venus 板级 DTS 语法与功能依赖声明
+python3 tools/boards.py check
+python3 tools/boards.py status venus
+
+# 运行宿主机单元测试
+make check
+
+# 检查修改过的 Shell / Python 脚本语法
+bash -n arch/arm64/boot/build.sh arch/arm64/boot/mkdualboot.sh darwin/userland/inj26.sh darwin/userland/root26-darwin.sh
+python3 -m py_compile tools/fetchlog.py arch/arm64/boot/mkboot.py arch/arm64/boot/mkpayload.py
+```
+
+---
+
+## 6. 当前已知待解问题（欢迎接力）
+
+详见 [`docs/venus/known-issues.md`](docs/venus/known-issues.md)，优先级较高的方向包括：
+1. **指南针转动方位角跳变**：静置已稳，但转动时受 SLPI `mag_cal` 在线偏置收敛阶跃影响仍存在单帧跳变（入口：`drivers/board/ssc.c`、`userland/userland/src/spu_fusion.h`）。
+2. **1 分钟自动锁屏/熄屏未生效**：已移除 `inject.c` 中每 1 秒重发方向与环境光的定时器，但 `SBBacklightIdleTimer` 仍未稳定触发自动熄屏。
+3. **高负载发热与帧率抖动**：骁龙 888 在 `metal_all=1` + `2688×1242` 渲染下功耗偏高，可结合温控策略与社区 `nativeMetal` 进展继续优化。
+4. **图形双启动菜单触屏支持**：目前 `bootmenu.c` 仅支持 PMIC 音量键/电源键交互，可扩展 FTS SPI 触控轮询。
+
+---
+
+## 7. 许可合规提示
+
+修改上游 XNU / `arch/arm64/boot/` 原有文件或 `userland/` 时，**必须保留原文件的 `APSL-2.0` 或 `MIT` 许可头**；仅限全新独立编写的文档、工具脚本与板级描述可标注 `MITNC-1.1`（详见 `NOTICE.md`）。
