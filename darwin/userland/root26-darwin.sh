@@ -25,7 +25,7 @@ JOBS=${JOBS-"
 	com.apple.syslogd com.apple.distnoted.xpc.daemon com.apple.diagnosticd com.apple.fseventsd
 	com.apple.containermanagerd com.apple.containermanagerd.system com.apple.runningboardd
 	com.apple.backboardd com.apple.mobile.usermanagerd com.apple.mobilegestalt.xpc com.apple.lsd
-	com.apple.powerd com.apple.analyticsd com.apple.logd_helper
+	com.apple.powerd com.apple.logd_helper
 	com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd
 	com.apple.SpringBoard
 	com.apple.wifid
@@ -61,6 +61,9 @@ pac_strip "$OBJ/apfsrw_test"
 # XTRA, Qualcomm's predicted orbits, fetched for the modem's GNSS receiver and given to the kernel (darwin/userland/xtra_fetch.m)
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/xtra_fetch" "$RN/userland/xtra_fetch.m"
 pac_strip "$OBJ/xtra_fetch"
+# thermald: relay kern.darwin.thermal_pressure to com.apple.system.thermalpressurelevel so iOS sheds background work when hot
+$DYN -o "$OBJ/thermald" "$US/src/thermald.c"
+pac_strip "$OBJ/thermald"
 # the system's sleep from a shell (darwin/userland/pm_test.c: what keeps it awake, sleep now, a wake asked for)
 $DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -o "$OBJ/pm_test" "$RN/userland/pm_test.c"
 pac_strip "$OBJ/pm_test"
@@ -129,6 +132,8 @@ cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
+cp "$OBJ/thermald" "$T/bin/thermald"
+"$LDID" -S "$T/bin/thermald"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
 "$LDID" -S "$T/bin/pm_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
@@ -434,9 +439,76 @@ for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices \
 	com.apple.telephonyutilities.callservicesd com.apple.callverificationd \
 	com.apple.voicemail.vmd com.apple.safetyalertsd com.apple.sosd \
 	com.apple.imagent com.apple.communicationtrustd com.apple.transparencyd \
-	com.apple.StatusKitAgent; do
+	com.apple.StatusKitAgent \
+	com.apple.nanoprefsyncd.2 com.apple.wcd com.apple.pairedsyncd \
+	com.apple.bulletindistributord com.apple.brook.brookcompaniond \
+	com.apple.nanophone com.apple.magicswitchd.companion \
+	com.apple.companioninferenceserviced com.apple.replicatord \
+	com.apple.nanotimekitcompaniond com.apple.watchpresenced \
+	com.apple.visioncompaniond com.apple.companionappd \
+	com.apple.iomfb_bics_daemon com.apple.iomfb_fdr_loader com.apple.mtmergeprops \
+	com.apple.batterytrapd com.apple.peakpowermanagerd com.apple.accessoryupdaterd \
+	com.apple.driverkitd com.apple.appleh13camerad com.apple.dietappleh13camerad \
+	com.apple.uarpassetmanagerd com.apple.uarpd com.apple.uarphidd \
+	com.apple.uarppersonalizationd com.apple.usbsmartcardreaderd com.apple.retimerd \
+	com.apple.ioupsd com.apple.wifiFirmwareLoader com.apple.corerepaird \
+	com.apple.sensorkitd com.apple.SensorKitALSHelper com.apple.facemetricsd \
+	com.apple.nearbyd com.apple.wirelessinsightsd com.apple.caraccessoryd \
+	com.apple.dockaccessoryd com.apple.carkitd com.apple.ThreadCommissionerService \
+	com.apple.MobileInternetSharing com.apple.wifip2pd \
+	com.apple.OTACrashCopier com.apple.OTATaskingAgent com.apple.DumpBasebandCrash \
+	com.apple.DumpPanic com.apple.terminusd com.apple.dt.remotepairingdeviced \
+	com.apple.analyticsd com.apple.wifianalyticsd com.apple.nand.aspcarry \
+	com.apple.Maps.geocorrectiond com.apple.privacyaccountingd \
+	com.apple.batteryintelligenced com.apple.powerexperienced com.apple.remoted \
+	com.apple.centaurid com.apple.networkserviceproxy com.apple.symptomsd \
+	com.apple.symptomsd-diag com.apple.symptomsd-darwin com.apple.symptomsd.distributed \
+	com.apple.symptomsd.helper com.apple.pfd \
+	com.apple.fitcore com.apple.fitcore.session com.apple.activityawardsd \
+	com.apple.activitysharingd com.apple.sociallayerd com.apple.cmfsyncagent \
+	com.apple.ind com.apple.ndoagent com.apple.devicecheckd \
+	com.apple.amsengagementd com.apple.watchlistd com.apple.sportsd \
+	com.apple.itunescloudd com.apple.icloudmailagent com.apple.atc \
+	com.apple.biomesyncd com.apple.videosubscriptionsd com.apple.gamed \
+	com.apple.seserviced com.apple.frauddefensed com.apple.routined \
+	com.apple.Maps.mapspushd com.apple.findmy.findmybeaconingd \
+	com.apple.icloud.fmflocatord com.apple.pipelined \
+	com.apple.ScreenTimeSettingsAgent com.apple.UsageTrackingAgent \
+	com.apple.FamilyControlsAgent com.apple.ManagedSettingsAgent \
+	com.apple.familycircled com.apple.askpermissiond com.apple.appmanagedfeaturesd \
+	com.apple.coreservices.useractivityd com.apple.AccessibilityUIServer \
+	com.apple.accessibility.axassetsd com.apple.corespotlightservice \
+	com.apple.fileindexerd com.apple.siriappintentsd com.apple.remoteappintentsd \
+	com.apple.contacts.postersyncd com.apple.contacts.donation-agent \
+	com.apple.assetsd.nebulad; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
+# Build an up-to-date launchd job cache in /darwin/xpc so init can bindfs-mount it over
+# /System/Library/xpc on UFS flash boots without rebuilding/reflashing the 8 GB system image.
+if [ -f "$IOS/rootfs/System/Library/xpc/launchd.plist" ]; then
+	mkdir -p "$T/xpc"
+	for xf in extensions.plist extensions.plist.sig foreground_user_endpoints.plist launchd.plist.sig; do
+		[ -f "$IOS/rootfs/System/Library/xpc/$xf" ] && cp "$IOS/rootfs/System/Library/xpc/$xf" "$T/xpc/$xf"
+	done
+	python3 - "$IOS/rootfs" "$J" "$T/xpc/launchd.plist" <<'PY'
+import os, plistlib, sys
+root, jobs, out = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(os.path.join(root, 'System/Library/xpc/launchd.plist'), 'rb') as f:
+    cache = plistlib.load(f)
+angels_dir = os.path.join(root, 'System/Library/LaunchAngels')
+angels = {n for n in os.listdir(angels_dir) if n.endswith('.plist')} if os.path.isdir(angels_dir) else set()
+daemons = {}
+for name in sorted(os.listdir(jobs)):
+    if name.endswith('.plist'):
+        where = 'LaunchAngels' if name in angels else 'LaunchDaemons'
+        with open(os.path.join(jobs, name), 'rb') as f:
+            daemons[f'/System/Library/{where}/' + name] = plistlib.load(f)
+cache['LaunchDaemons'] = daemons
+with open(out, 'wb') as f:
+    plistlib.dump(cache, f, fmt=plistlib.FMT_BINARY)
+print(f'root26-darwin.sh: /darwin/xpc/launchd.plist with {len(daemons)} jobs')
+PY
+fi
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
 # and ran DataMigrator, a progress bar on the screen in place of the lock screen. It is this build's own.
 #
@@ -793,8 +865,61 @@ if [ -x /var/jb/usr/bin/ldid ]; then
 		fi
 	done
 fi
+# One-time jailbreak dpkg/firmware/passwd setup (gated on .darwin-jb-prepped-v1 so slow /var/jb/prep.sh
+# no longer runs every boot), followed by per-boot uicache registration for /var/jb/Applications/*.app
+# and TrollStore Lite sideloaded apps (keeps icons visible across iOS 27 LaunchServices rebuilds;
+# paired with libdarwin-lsreg.dylib's Rebuild Icon Cache hook in darwin/userland/inject_lsreg.m).
+if [ ! -f /private/var/.darwin-jb-prepped-v1 ] || ! grep -q "^Package: firmware$" /var/jb/Library/dpkg/status 2>/dev/null; then
+	(
+		[ -x /var/jb/usr/libexec/firmware ] && /var/jb/usr/libexec/firmware
+		/var/jb/usr/sbin/pwd_mkdb -p /var/jb/etc/master.passwd 2>/dev/null
+		for package in debianutils apt dash bash zsh vi; do
+			[ -x "/var/jb/Library/dpkg/info/$package.postinst" ] &&
+				"/var/jb/Library/dpkg/info/$package.postinst" configure 99999 >/dev/null 2>&1
+		done
+		touch /private/var/.darwin-jb-prepped-v1
+	) &
+fi
+if [ -x /var/jb/usr/bin/uicache ]; then
+	reg_app() {
+		app="$1"
+		[ -d "$app" ] || return 0
+		[ -d "/Applications/${app##*/}" ] && return 0
+		real=$(/var/jb/usr/bin/readlink "$app/Info.plist" 2>/dev/null)
+		real=${real%/Info.plist}
+		(
+			sleep 8
+			for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+				for path in "$app" ${real:+"$real"}; do
+					out=$(/var/jb/usr/bin/uicache -p "$path" 2>&1)
+					rc=$?
+					case "$out" in
+					*Error*|*failed*|*Unable*) ;;
+					*)
+						if [ "$rc" -eq 0 ]; then
+							echo "fix-var: ${app##*/} registered from $path (try $try)"
+							exit 0
+						fi
+						;;
+					esac
+				done
+				sleep 5
+			done
+			echo "fix-var: ${app##*/} could not be registered"
+		) &
+	}
+	for app in /var/jb/Applications/*.app; do
+		reg_app "$app"
+	done
+	for mark in /var/containers/Bundle/Application/*/_TrollStoreLite; do
+		[ -e "$mark" ] || continue
+		for app in "${mark%/_TrollStoreLite}"/*.app; do
+			reg_app "$app"
+		done
+	done
+fi
 EOF
-{ echo "/var/jb/bin/sh /darwin/etc/fix-var.sh"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/var/jb/bin/sh /darwin/etc/fix-var.sh"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; echo "/darwin/bin/thermald >> /var/thermald.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

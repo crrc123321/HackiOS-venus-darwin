@@ -271,8 +271,63 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
             'com.apple.imagent', 'com.apple.communicationtrustd', 'com.apple.transparencyd',
             'com.apple.StatusKitAgent')
 
+# Exact-label denies for Darwin 26/27 (iDroid p1-2-v41 verified safe: no retry-looping clients,
+# while preserving real Venus hardware services like bluetoothuserd/cloudpaird and keeping
+# searchd/biomed/homed/mobileassetd/rapportd/dasd/cloudd/searchpartyd/eligibilityd on-demand).
+DENY_EXACT = set()
+if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
+    DENY_EXACT = {
+        # Apple Watch / Vision companion services
+        'com.apple.nanoprefsyncd.2', 'com.apple.wcd', 'com.apple.pairedsyncd',
+        'com.apple.bulletindistributord', 'com.apple.brook.brookcompaniond',
+        'com.apple.nanophone', 'com.apple.magicswitchd.companion',
+        'com.apple.companioninferenceserviced', 'com.apple.replicatord',
+        'com.apple.nanotimekitcompaniond', 'com.apple.watchpresenced',
+        'com.apple.visioncompaniond', 'com.apple.companionappd',
+        # Absent Apple hardware / firmware / accessory / UWB / CarPlay / ISP updaters
+        'com.apple.iomfb_bics_daemon', 'com.apple.iomfb_fdr_loader', 'com.apple.mtmergeprops',
+        'com.apple.batterytrapd', 'com.apple.peakpowermanagerd', 'com.apple.accessoryupdaterd',
+        'com.apple.driverkitd', 'com.apple.appleh13camerad', 'com.apple.dietappleh13camerad',
+        'com.apple.uarpassetmanagerd', 'com.apple.uarpd', 'com.apple.uarphidd',
+        'com.apple.uarppersonalizationd', 'com.apple.usbsmartcardreaderd', 'com.apple.retimerd',
+        'com.apple.ioupsd', 'com.apple.wifiFirmwareLoader', 'com.apple.corerepaird',
+        'com.apple.sensorkitd', 'com.apple.SensorKitALSHelper', 'com.apple.facemetricsd',
+        'com.apple.nearbyd', 'com.apple.wirelessinsightsd', 'com.apple.caraccessoryd',
+        'com.apple.dockaccessoryd', 'com.apple.carkitd', 'com.apple.ThreadCommissionerService',
+        'com.apple.MobileInternetSharing', 'com.apple.wifip2pd',
+        # OTA / crash reporters / diagnostics / telemetry
+        'com.apple.OTACrashCopier', 'com.apple.OTATaskingAgent', 'com.apple.DumpBasebandCrash',
+        'com.apple.DumpPanic', 'com.apple.terminusd', 'com.apple.dt.remotepairingdeviced',
+        'com.apple.analyticsd', 'com.apple.wifianalyticsd', 'com.apple.nand.aspcarry',
+        'com.apple.Maps.geocorrectiond', 'com.apple.privacyaccountingd',
+        'com.apple.batteryintelligenced', 'com.apple.powerexperienced', 'com.apple.remoted',
+        'com.apple.centaurid', 'com.apple.networkserviceproxy', 'com.apple.symptomsd',
+        'com.apple.symptomsd-diag', 'com.apple.symptomsd-darwin', 'com.apple.symptomsd.distributed',
+        'com.apple.symptomsd.helper', 'com.apple.pfd',
+        # Background Fitness / iCloud / Store engagement / Screen Time / MDM / Indexers
+        'com.apple.fitcore', 'com.apple.fitcore.session', 'com.apple.activityawardsd',
+        'com.apple.activitysharingd', 'com.apple.sociallayerd', 'com.apple.cmfsyncagent',
+        'com.apple.ind', 'com.apple.ndoagent', 'com.apple.devicecheckd',
+        'com.apple.amsengagementd', 'com.apple.watchlistd', 'com.apple.sportsd',
+        'com.apple.itunescloudd', 'com.apple.icloudmailagent', 'com.apple.atc',
+        'com.apple.biomesyncd', 'com.apple.videosubscriptionsd', 'com.apple.gamed',
+        'com.apple.seserviced', 'com.apple.frauddefensed', 'com.apple.routined',
+        'com.apple.Maps.mapspushd', 'com.apple.findmy.findmybeaconingd',
+        'com.apple.icloud.fmflocatord', 'com.apple.pipelined',
+        'com.apple.ScreenTimeSettingsAgent', 'com.apple.UsageTrackingAgent',
+        'com.apple.FamilyControlsAgent', 'com.apple.ManagedSettingsAgent',
+        'com.apple.familycircled', 'com.apple.askpermissiond', 'com.apple.appmanagedfeaturesd',
+        'com.apple.coreservices.useractivityd', 'com.apple.AccessibilityUIServer',
+        'com.apple.accessibility.axassetsd', 'com.apple.corespotlightservice',
+        'com.apple.fileindexerd', 'com.apple.siriappintentsd', 'com.apple.remoteappintentsd',
+        'com.apple.contacts.postersyncd', 'com.apple.contacts.donation-agent',
+        'com.apple.assetsd.nebulad',
+    }
+
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
-DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
+_allow = set(os.environ.get('ALLOW', '').split())
+DENY = tuple(word for word in DENY if word not in _allow)
+DENY_EXACT = {label for label in DENY_EXACT if label not in _allow}
 
 args = sys.argv[1:]
 rest = '--rest' in args
@@ -390,7 +445,7 @@ if rest:
         rest_jobs += [(angels, name) for name in sorted(os.listdir(angels))]
     for directory, name in rest_jobs:
         label = name[:-len('.plist')]
-        if not name.endswith('.plist') or label in labels or any(word in label for word in DENY):
+        if not name.endswith('.plist') or label in labels or label in DENY_EXACT or any(word in label for word in DENY):
             continue
         with open(f'{directory}/{name}', 'rb') as f:
             job = plistlib.load(f)

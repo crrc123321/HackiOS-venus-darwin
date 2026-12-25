@@ -498,7 +498,11 @@ battery_post_notifications(void)
 	id center = notification_center ? ((id (*)(Class, SEL))objc_msgSend)(notification_center,
 	    sel_registerName("defaultCenter")) : nil;
 
-	if (center != nil && !battery_power_source()) {
+	if (battery_power_source()) {
+		/* Real IOPMPowerSource (DarwinBattery) is live; no fallback polling timer needed. */
+		return;
+	}
+	if (center != nil) {
 		SEL post = sel_registerName("postNotificationName:object:");
 		((void (*)(id, SEL, id, id))objc_msgSend)(center, post,
 		    (id)CFSTR("UIDeviceBatteryLevelDidChangeNotification"), device);

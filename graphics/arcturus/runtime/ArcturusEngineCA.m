@@ -3147,6 +3147,8 @@ hm_boot_arg_set(const char *what)
 static _Atomic uint64_t hmd_calls, hmd_got, hmd_nil, hmd_presented, hmd_waits, hmd_longest_us, hmd_unstuck;
 static _Atomic uint64_t hmd_inflight_since;
 static _Atomic int hmd_inflight_main;
+static _Atomic int hmd_timer_idle;
+static dispatch_source_t hmd_timer;
 static os_unfair_lock hmd_lock = OS_UNFAIR_LOCK_INIT;
 static void *hmd_layer;
 static IMP hmd_orig_next, hmd_orig_present, hmd_orig_present_at, hmd_orig_present_after;
@@ -3172,6 +3174,11 @@ hmd_next(id self, SEL cmd)
 
 	if (mine) {
 		atomic_store(&hmd_inflight_main, pthread_main_np());
+		if (atomic_load_explicit(&hmd_timer_idle, memory_order_relaxed) != 0 &&
+		    atomic_exchange(&hmd_timer_idle, 0) != 0 && hmd_timer != NULL) {
+			dispatch_source_set_timer(hmd_timer, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+			    500 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+		}
 	}
 	os_unfair_lock_lock(&hmd_lock);
 	if (hmd_layer != (void *)self) {
@@ -3233,9 +3240,19 @@ hmd_unstick(void *layer, uint64_t blocked_ms)
 static void
 hmd_tick(void)
 {
-	static uint64_t last_unstick;
+	static uint64_t last_unstick, last_calls;
 	uint64_t since = atomic_load(&hmd_inflight_since), now = mach_absolute_time(), blocked_ms = 0;
+	uint64_t calls = atomic_load(&hmd_calls);
 	void *layer;
+
+	if (since == 0 && calls == last_calls) {
+		/* No Metal drawables active or in flight: disarm timer (0 Hz idle) until nextDrawable runs again. */
+		if (hmd_timer != NULL && atomic_exchange(&hmd_timer_idle, 1) == 0) {
+			dispatch_source_set_timer(hmd_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+		}
+		return;
+	}
+	last_calls = calls;
 
 	os_unfair_lock_lock(&hmd_lock);
 	layer = hmd_layer != NULL ? (void *)CFRetain((CFTypeRef)hmd_layer) : NULL;
@@ -3279,13 +3296,13 @@ hmd_install(void)
 		hmd_orig_present_after = method_setImplementation(m, (IMP)hmd_present_after);
 	}
 	{
-		dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+		hmd_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
 		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
 
-		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
-		    250 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
-		dispatch_source_set_event_handler(timer, ^{ hmd_tick(); });
-		dispatch_resume(timer);
+		atomic_store(&hmd_timer_idle, 1);
+		dispatch_source_set_timer(hmd_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+		dispatch_source_set_event_handler(hmd_timer, ^{ hmd_tick(); });
+		dispatch_resume(hmd_timer);
 	}
 }
 
@@ -10699,13 +10716,13 @@ hm_prewarm_start(void)
 	}
 	hm_warmup_write_status(0, total, 0, 0, "waiting_for_start");
 	if (!hm_boot_arg_set("arcturus_hud=0")) {
-		for (unsigned waitMs = 0; waitMs < 300000; waitMs += 40) {
+		for (unsigned waitMs = 0; waitMs < 300000; waitMs += 250) {
 			if (access("/private/var/tmp/arcturus_warmup.go", F_OK) == 0) break;
 			if (access("/private/var/tmp/arcturus_warmup.done", F_OK) == 0) {
 				[paths release];
 				return;
 			}
-			usleep(40000);
+			usleep(250000);
 		}
 		if (access("/private/var/tmp/arcturus_warmup.go", F_OK) != 0) {
 			[paths release];

@@ -24,7 +24,7 @@
 #include <unistd.h>
 
 #define PRESSURE_NAME   "com.apple.system.thermalpressurelevel"
-#define POLL_US         1000000                 /* the kernel decides every 250 ms; apps need not hear faster */
+#define POLL_SECS       2                       /* every 2 s (0.5 Hz); usleep() rejects >= 1000000 with EINVAL on Darwin */
 
 static const char *const level_names[] = { "nominal", "moderate", "heavy", "trapping", "sleeping" };
 
@@ -97,7 +97,7 @@ serve(void)
 			fflush(stdout);
 			last = level;
 		}
-		usleep(POLL_US);
+		sleep(POLL_SECS);
 	}
 }
 

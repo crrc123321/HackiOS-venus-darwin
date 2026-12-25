@@ -204,7 +204,9 @@ is_ui_display_window_class(const char *cls)
 		         object_getClassName(targetWin), (double)targetWin.windowLevel);
 		hud_log(msg);
 	}
-	[targetWin bringSubviewToFront:_hostView];
+	if (targetWin.subviews.lastObject != _hostView) {
+		[targetWin bringSubviewToFront:_hostView];
+	}
 }
 
 - (void)buildHudOnWindow:(UIWindow *)topWin
@@ -352,7 +354,8 @@ is_ui_display_window_class(const char *cls)
 	                 }
 	                 completion:nil];
 
-	_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60.0
+	/* Poll slowly (1 Hz) while waiting for Start/Hide so an untouched screen stays at 0 fps. */
+	_timer = [NSTimer scheduledTimerWithTimeInterval:1.0
 	                                          target:self
 	                                        selector:@selector(tick)
 	                                        userInfo:nil
@@ -367,6 +370,14 @@ is_ui_display_window_class(const char *cls)
 	_started = YES;
 	_startedAt = CACurrentMediaTime();
 	touch_marker_file(kWarmupGoPath);
+
+	[_timer invalidate];
+	_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 15.0
+	                                          target:self
+	                                        selector:@selector(tick)
+	                                        userInfo:nil
+	                                         repeats:YES];
+	[[NSRunLoop mainRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
 
 	_startButton.enabled = NO;
 	_startButton.backgroundColor = [UIColor colorWithRed:0.47 green:0.47 blue:0.50 alpha:0.16];

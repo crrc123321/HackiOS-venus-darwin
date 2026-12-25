@@ -235,6 +235,10 @@ flash_root(const char *dev)
 				}
 				check(ok, "extra audio HAL plug-ins in /System/Library/Audio/Plug-Ins/HAL, over the volume's own");
 			}
+			if (stat("/darwin/xpc/launchd.plist", &fw_st) == 0) {
+				check(bind_dir("/darwin/xpc", "/System/Library/xpc"),
+				    "updated launchd job cache in /System/Library/xpc");
+			}
 		}
 		return;
 	}

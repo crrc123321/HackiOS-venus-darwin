@@ -1570,13 +1570,17 @@ dispatch_spu_channel(int ch, uint32_t usage, uint64_t sample_time, const uint8_t
 	}
 }
 
-/* 50 times a second: every sample the kernel has had since, to whoever asked for it; the orientation when it changes. */
+static dispatch_source_t motion_timer;
+
+/* 50 times a second while lit (4 Hz while dark for raise-to-wake): every sample the kernel has had since. */
 static void
 motion_tick(void)
 {
 	static const char *const names[] = { "portrait", "upside down", "landscape left", "landscape right", "face up", "face down" };
 	static const char *const spu_names[SPU_CHANNELS] = { "spu-6axis", "spu-gyro", "spu-9axis", "spu-compass-alt" };
 	static struct darwin_motion_ring r;
+	static bool display_off;
+	static unsigned bl_check;
 	size_t size = sizeof(r);
 	double a[3] = { 0, 0, 0 };
 	bool have_accel = false;
@@ -1585,7 +1589,41 @@ motion_tick(void)
 	uint64_t fused_time = 0, hw6_time = 0, hw9_time = 0;
 	int now;
 
+	/* Back off motion polling from 50 Hz (screen-on) to 4 Hz (screen-off), keeping Raise-to-Wake active. */
+	if (display_off || (++bl_check >= 25)) {
+		uint32_t bl_power = 1;
+		size_t bl_len = sizeof(bl_power);
+
+		bl_check = 0;
+		if (sysctlbyname("hw.backlight.power", &bl_power, &bl_len, NULL, 0) == 0) {
+			bool off = (bl_power == 0);
+			if (off != display_off) {
+				display_off = off;
+				if (motion_timer != NULL) {
+					if (off) {
+						dispatch_source_set_timer(motion_timer,
+						    dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+						    250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+					} else {
+						dispatch_source_set_timer(motion_timer,
+						    dispatch_time(DISPATCH_TIME_NOW, 0),
+						    NSEC_PER_SEC / 50, NSEC_PER_MSEC);
+					}
+				}
+			}
+		}
+	}
+
 	if (sysctlbyname("kern.darwin.motion_ring", &r, &size, NULL, 0) != 0 || size != sizeof(r) || r.version != 3) {
+		return;
+	}
+	if (display_off) {
+		int want = (1 << 5) | (1 << 6);
+		if (want != motion.wanted && sysctlbyname("kern.darwin.sensors_wanted", NULL, NULL, &want, sizeof(want)) == 0) {
+			motion.wanted = want;
+		}
+		motion.ticks++;
+		motion_wake(&r);
 		return;
 	}
 	for (int i = 0; i < 4 + SPU_CHANNELS; i++) {
@@ -1857,6 +1895,7 @@ ssc_motion_start(IOHIDEventSystemClientRef client)
 		return;
 	}
 	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_queue_create("darwin.motion", NULL));
+	motion_timer = timer;
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC / 50, NSEC_PER_MSEC);
 	dispatch_source_set_event_handler_f(timer, motion_tick_f);
 	dispatch_resume(timer);

@@ -13,8 +13,12 @@
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <crt_externs.h>
 #include <dlfcn.h>
+#include <spawn.h>
 #include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 @interface LSApplicationWorkspace : NSObject
 - (id)registerContainerizedApplicationWithInfoDictionaries:(id)info
@@ -66,12 +70,95 @@ darwin_register_dict_notif(id self, SEL _cmd, NSDictionary *dict, int notif)
 	return darwin_lsreg_register_dict(self, dict);
 }
 
+typedef BOOL (*darwin_rebuild_imp_t)(id, SEL, BOOL, BOOL, BOOL);
+static darwin_rebuild_imp_t orig_rebuild_databases = NULL;
+
+static BOOL
+darwin_lsreg_run_uicache(NSString *path)
+{
+	char *argv[] = {
+		(char *)"/var/jb/usr/bin/uicache",
+		(char *)"-p",
+		(char *)[path fileSystemRepresentation],
+		NULL
+	};
+	pid_t pid = 0;
+	int status = 0;
+
+	if (posix_spawn(&pid, "/var/jb/usr/bin/uicache", NULL, NULL, argv, *_NSGetEnviron()) != 0) {
+		return NO;
+	}
+	if (waitpid(pid, &status, 0) <= 0) {
+		return NO;
+	}
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/*
+ * TrollStore Lite's "Rebuild Icon Cache" (trollstorehelper refresh-all) calls
+ * _LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:, which wipes
+ * non-standard /var/jb/Applications/*.app entries from LaunchServices, and its own
+ * refreshAppRegistrations() only knows about /var/containers/Bundle/Application
+ * containers (not /var/jb/Applications). Re-register /var/jb/Applications/*.app
+ * right after the rebuild finishes, before trollstorehelper restarts backboardd.
+ */
+static void
+darwin_lsreg_reregister_jb_apps(void)
+{
+	static BOOL in_reregister = NO;
+
+	if (in_reregister || access("/var/jb/usr/bin/uicache", X_OK) != 0) {
+		return;
+	}
+	in_reregister = YES;
+	@autoreleasepool {
+		NSFileManager *fm = [NSFileManager defaultManager];
+		NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:@"/var/jb/Applications" error:nil];
+
+		for (NSString *item in items) {
+			if (![item hasSuffix:@".app"]) {
+				continue;
+			}
+			BOOL isDir = NO;
+			NSString *sysPath = [@"/Applications" stringByAppendingPathComponent:item];
+			if ([fm fileExistsAtPath:sysPath isDirectory:&isDir] && isDir) {
+				continue;
+			}
+			NSString *appPath = [@"/var/jb/Applications" stringByAppendingPathComponent:item];
+			if (![fm fileExistsAtPath:appPath isDirectory:&isDir] || !isDir) {
+				continue;
+			}
+			NSString *plistLink = [fm destinationOfSymbolicLinkAtPath:
+			    [appPath stringByAppendingPathComponent:@"Info.plist"] error:nil];
+			NSString *realPath = plistLink ? [plistLink stringByDeletingLastPathComponent] : nil;
+
+			for (int attempt = 0; attempt < 3; attempt++) {
+				if (darwin_lsreg_run_uicache(appPath) ||
+				    (realPath && darwin_lsreg_run_uicache(realPath))) {
+					break;
+				}
+				sleep(1);
+			}
+		}
+	}
+	in_reregister = NO;
+}
+
+static BOOL
+darwin_rebuild_databases(id self, SEL _cmd, BOOL sys, BOOL internal, BOOL user)
+{
+	BOOL ret = orig_rebuild_databases ? orig_rebuild_databases(self, _cmd, sys, internal, user) : NO;
+
+	darwin_lsreg_reregister_jb_apps();
+	return ret;
+}
+
 __attribute__((constructor))
 static void
 darwin_lsreg_init(void)
 {
 	Class cls;
-	Method m1, m2;
+	Method m1, m2, m3;
 
 	dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
 	cls = objc_getClass("LSApplicationWorkspace");
@@ -85,5 +172,9 @@ darwin_lsreg_init(void)
 	m2 = class_getInstanceMethod(cls, @selector(registerApplicationDictionary:withObserverNotification:));
 	if (m2) {
 		method_setImplementation(m2, (IMP)darwin_register_dict_notif);
+	}
+	m3 = class_getInstanceMethod(cls, @selector(_LSPrivateRebuildApplicationDatabasesForSystemApps:internal:user:));
+	if (m3) {
+		orig_rebuild_databases = (darwin_rebuild_imp_t)method_setImplementation(m3, (IMP)darwin_rebuild_databases);
 	}
 }

@@ -314,17 +314,31 @@ steps_give(uint32_t count, double now, double first, double cadence, double stri
 static void
 steps_tick(void)
 {
+	static unsigned dark_skip;
+	static int have_test_file = -1;
+	uint32_t bl_power = 1;
+	size_t bl_len = sizeof(bl_power);
 	struct darwin_motion m;
 	size_t size = sizeof(m);
 	struct darwin_motion_sample *s;
 	uint32_t count;
 	double now, dt, cadence, stride;
 
+	if (sysctlbyname("hw.backlight.power", &bl_power, &bl_len, NULL, 0) == 0 && bl_power == 0) {
+		if (++dark_skip < 10) {
+			return;
+		}
+	}
+	dark_skip = 0;
+
 	if (sysctlbyname("kern.darwin.motion", &m, &size, NULL, 0) != 0 || size != sizeof(m) || m.version != 3) {
 		return;
 	}
 	s = &m.sample[MOTION_STEPS];
-	{
+	if (have_test_file < 0) {
+		have_test_file = (access("/private/var/root/steps.test", F_OK) == 0) ? 1 : 0;
+	}
+	if (have_test_file) {
 		/* diagnostics: with /private/var/root/steps.test present, its number is the step counter (a test without walking) */
 		FILE *test = fopen("/private/var/root/steps.test", "r");
 		unsigned fake = 0;
