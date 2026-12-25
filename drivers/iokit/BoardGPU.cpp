@@ -275,6 +275,7 @@ extern "C" void darwin_cputop_start(void);
 extern "C" void darwin_display_poll_settle(void);
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
+static TUNABLE(uint32_t, gGPUSkipGpuFlush, "gpu_skip_gpu_flush", 1);
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
 
 /* What the last seconds' submissions were and cost here, for the log. */
@@ -2152,7 +2153,10 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 				}
 				b->seed = s->snapshotSeed;
 				b->pushed = began;
-			} else if (seed == b->seed && !b->seen && (s->scanoutPhys != 0 || s->isScanout || began - b->pushed < again)) {
+			} else if (seed == b->seed && !b->seen &&
+			    (s->scanoutPhys != 0 || s->isScanout ||
+			    (gGPUSkipGpuFlush != 0 && s->gpuWrittenSeed != 0 && s->gpuWrittenSeed == seed) ||
+			    began - b->pushed < again)) {
 				continue;
 			} else {
 				b->seed = seed;
@@ -2278,6 +2282,9 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 						b->surface->shared()->seed++;
 					}
 					b->seed = b->surface->shared()->seed;
+				}
+				if ((flags & MSM_SUBMIT_BO_WRITE) != 0) {
+					b->surface->gpuWrittenSeed = b->surface->shared()->seed;
 				}
 				b->surface->drawn = request->fence;
 			}
@@ -2882,6 +2889,12 @@ darwin_gpu_scale_blit(IOMemoryDescriptor * srcDesc, uint32_t srcOffset, uint32_t
 	if (fence == 0) {
 		return false;
 	}
+	if (darwin_gpu_irq_active()) {
+		uint64_t deadline = 0;
+
+		clock_interval_to_deadline(50, kMillisecondScale, &deadline);
+		return darwin_gpu_wait_irq(fence, deadline);
+	}
 	for (unsigned w = 0; w < 500; w++) {
 		IOLockLock(gGPULock);
 		bool done = darwin_gpu_done(fence);
@@ -2908,6 +2921,13 @@ darwin_gpu_wait_idle(void)
 	uint32_t fence = darwin_gpu_last();
 	bool done = fence == 0 || darwin_gpu_done(fence);
 	IOLockUnlock(gGPULock);
+	if (!done && darwin_gpu_irq_active()) {
+		uint64_t deadline = 0;
+
+		clock_interval_to_deadline(50, kMillisecondScale, &deadline);
+		(void) darwin_gpu_wait_irq(fence, deadline);
+		return;
+	}
 	for (unsigned w = 0; !done && w < 500; w++) {
 		delay_for_interval(100, NSEC_PER_USEC);
 		IOLockLock(gGPULock);

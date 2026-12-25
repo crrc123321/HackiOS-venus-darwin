@@ -1342,7 +1342,23 @@ IOMobileFramebuffer::pollFlipSettle(void)
 {
 	MiniIOSurface * drop = NULL;
 
-	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fFlipCount == 0 || fCtlRegs == NULL) {
+	if (fFlipQuiescing || !fGraphics || fFlipCount == 0) {
+		return false;
+	}
+	if (fVenusFlip) {
+		if (fLock == NULL || (fPending == FLIP_NONE && fPendingSurface == NULL)) {
+			return false;
+		}
+		IOLockLock(fLock);
+		bool hadPending = (fPending != FLIP_NONE || fPendingSurface != NULL);
+		if (hadPending) {
+			flipTrySettle();
+		}
+		bool settled = hadPending && (fPending == FLIP_NONE && fPendingSurface == NULL);
+		IOLockUnlock(fLock);
+		return settled;
+	}
+	if (fFlipLock == NULL || fCtlRegs == NULL) {
 		return false;
 	}
 	IOLockLock(fFlipLock);

@@ -3070,6 +3070,7 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 				}
 			}
 			sh->seed++;
+			s->gpuWrittenSeed = 0;
 			if (s->snapshotLock != NULL) {
 				IOLockUnlock(s->snapshotLock);
 			}

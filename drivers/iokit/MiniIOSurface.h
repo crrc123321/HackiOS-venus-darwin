@@ -150,6 +150,7 @@ public:
 	bool                            refreshSnapshot(void);
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; BoardGPU.cpp) */
 	uint32_t                        cpuSynced;      /* ...the one a lock last waited for and took out of the processor's cache */
+	uint32_t                        gpuWrittenSeed; /* shared()->seed when GPU last wrote this surface (MSM_SUBMIT_BO_WRITE); 0 if CPU-owned */
 	/*
 	 * The display's driver is copying the pixels to the panel (MiniIOMobileFramebuffer show()): a submission that has the
 	 * GPU draw into them waits until it is done (BoardGPU.cpp submit). The window server draws its next frame into the
