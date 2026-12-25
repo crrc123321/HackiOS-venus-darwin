@@ -1675,15 +1675,22 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    irq_mode ? "irq" : "poll", reads ? reading / reads : 0, report_rate);
 		}
 		if (irq_mode) {
-			uint32_t wait_us = hot != 0 ? fast_us : (TOUCH_IRQ_IDLE_MS * 1000u);
+			bool panel_off = __atomic_load_n(&touch_panel_off, __ATOMIC_ACQUIRE);
 
-			if (hot != 0) {
-				hot--;
+			if (hot == 0 && panel_off) {
+				/* Screen off + TLMM hardware IRQ active: block indefinitely (0 Hz) until touch or screen-on. */
+				assert_wait((event_t)&touch_irq_event, THREAD_UNINT);
+			} else {
+				uint32_t wait_us = hot != 0 ? fast_us : (TOUCH_IRQ_IDLE_MS * 1000u);
+				if (hot != 0) {
+					hot--;
+				}
+				assert_wait_timeout((event_t)&touch_irq_event, THREAD_UNINT, wait_us, NSEC_PER_USEC);
 			}
-			assert_wait_timeout((event_t)&touch_irq_event, THREAD_UNINT, wait_us, NSEC_PER_USEC);
 			if (__atomic_load_n(&touch_irq_pending, __ATOMIC_ACQUIRE) ||
 			    !__atomic_load_n(&touch_irq_active, __ATOMIC_ACQUIRE) ||
 			    !gpio_get(PIN_INT) ||
+			    (panel_off && !__atomic_load_n(&touch_panel_off, __ATOMIC_ACQUIRE)) ||
 			    __atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
@@ -1764,6 +1771,7 @@ darwin_goodix_init(void)
 	max_y = focaltech_max_y = WIRED->max_y;
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
 	if (kernel_thread_start(goodix_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "touch-goodix");
 		thread_deallocate(thread);
 	}
 }

@@ -177,6 +177,10 @@ darwin_scmi_perf_set(unsigned domain, uint32_t level)
 
 bool darwin_cpufreq_is_governed(unsigned domain);
 bool darwin_cpufreq_is_governed(unsigned domain __unused) { return false; }
+bool darwin_cpufreq_is_busy(void);
+bool darwin_cpufreq_is_busy(void) { return false; }
+void darwin_ddr_update(bool busy, uint32_t thermal_step, uint32_t thermal_most);
+void darwin_ddr_update(bool busy __unused, uint32_t thermal_step __unused, uint32_t thermal_most __unused) {}
 void darwin_adreno_thermal_step(uint32_t step, uint32_t of);
 void darwin_adreno_thermal_step(uint32_t step __unused, uint32_t of __unused) {}
 

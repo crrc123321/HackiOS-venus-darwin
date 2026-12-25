@@ -275,6 +275,8 @@ apply(uint32_t s)
 static uint32_t period_ms = PERIOD_MS;          /* boot-arg th_period_ms (100 to 10000) */
 
 static int poke;
+static volatile int thermal_running;
+static volatile int thermal_pressure;
 
 static void
 th_thread(__unused void *argument, __unused wait_result_t result)
@@ -321,6 +323,20 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 			step = next;
 			apply(step);
 			darwin_ddr_update(darwin_cpufreq_is_busy(), step, most);
+			/*
+			 * Expose Darwin thermal pressure (0 nominal, 1 moderate, 2 heavy, 3 trapping) via
+			 * kern.darwin.thermal_pressure for /darwin/bin/thermald -> com.apple.system.thermalpressurelevel
+			 * so iOS background daemons shed load when the SoC warms up.
+			 */
+			if (most > 0 && step >= most) {
+				thermal_pressure = 3;
+			} else if (most > 0 && step * 2 >= most) {
+				thermal_pressure = 2;
+			} else if (step > 0 || (t != TH_NONE && t >= 620)) {
+				thermal_pressure = 1;
+			} else {
+				thermal_pressure = 0;
+			}
 			if (step != said_step) {
 				char rows[48], degrees[16];
 
@@ -351,6 +367,12 @@ darwin_thermal_step(uint32_t *of)
 }
 
 /* ---- sysctl hw.thermal ---------------------------------------------------------------------------- */
+
+SYSCTL_DECL(_kern_darwin);
+SYSCTL_INT(_kern_darwin, OID_AUTO, thermal_running, CTLFLAG_RD | CTLFLAG_LOCKED,
+    __DEVOLATILE(int *, &thermal_running), 0, "1 while the thermal limiter thread runs");
+SYSCTL_INT(_kern_darwin, OID_AUTO, thermal_pressure, CTLFLAG_RD | CTLFLAG_LOCKED,
+    __DEVOLATILE(int *, &thermal_pressure), 0, "Darwin thermal pressure level (0 nominal..3 trapping)");
 
 SYSCTL_NODE(_hw, OID_AUTO, thermal, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "keeping the phone from getting hot");
 SYSCTL_INT(_hw_thermal, OID_AUTO, hottest, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &hottest), 0,
@@ -478,6 +500,7 @@ darwin_thermal_init(void)
 		    rows_text(floor_row, floors, sizeof(floors)), mode >= 2 ? "" : " (thermal=1: looking only)");
 	}
 	if (kernel_thread_start(th_thread, NULL, &thread) == KERN_SUCCESS) {
+		thermal_running = 1;
 		thread_set_thread_name(thread, "thermal");
 		thread_deallocate(thread);
 	}

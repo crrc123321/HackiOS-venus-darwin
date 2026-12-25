@@ -76,8 +76,12 @@
 #include <miscfs/apfs/apfs_rw.h>
 
 #define APFS_RW_HASH            4096u           /* chains of the node table, a power of two */
-#define APFS_RW_COMMIT_AGE_MS   1000            /* a transaction with changes is committed once this old */
+#define APFS_RW_COMMIT_AGE_MS      5000         /* screen-on background commit age (fsync/F_FULLFSYNC still immediate) */
+#define APFS_RW_COMMIT_AGE_IDLE_MS 10000        /* screen-off background commit age, matching iOS apfs.kext */
 #define APFS_RW_IDLE_SECS       10              /* the committer's sleep with nothing to commit */
+
+extern void thread_set_thread_name(thread_t thread, const char *name);
+extern bool darwin_display_is_on(void) __attribute__((weak));
 #define APFS_RW_KEEP_BLOCKS     16384           /* metadata blocks kept in memory between transactions (64 MB) */
 #define APFS_RW_DIRTY_MAX       4096            /* blocks a transaction may have changed before it is committed */
 #define APFS_RW_RESERVE         512             /* blocks an operation must find free (its metadata's worst case) */
@@ -542,16 +546,18 @@ rw_committer(void *arg, __unused wait_result_t wr)
 
 		if (rm->rm_dirty && !rm->rm_broken) {
 			uint64_t age_ns, left_ns;
+			uint64_t age_limit_ns = ((darwin_display_is_on != NULL && !darwin_display_is_on()) ?
+			    APFS_RW_COMMIT_AGE_IDLE_MS : APFS_RW_COMMIT_AGE_MS) * NSEC_PER_MSEC;
 
 			absolutetime_to_nanoseconds(mach_absolute_time() - rm->rm_dirty_at, &age_ns);
-			if (rm->rm_commit_now || age_ns >= APFS_RW_COMMIT_AGE_MS * NSEC_PER_MSEC) {
+			if (rm->rm_commit_now || age_ns >= age_limit_ns) {
 				rm->rm_commit_now = false;
 				lck_mtx_unlock(&rm->rm_wake);
 				(void)rw_commit(rm, true);
 				lck_mtx_lock(&rm->rm_wake);
 				continue;
 			}
-			left_ns = APFS_RW_COMMIT_AGE_MS * NSEC_PER_MSEC - age_ns;
+			left_ns = age_limit_ns - age_ns;
 			ts.tv_sec = (long)(left_ns / NSEC_PER_SEC);
 			ts.tv_nsec = (long)(left_ns % NSEC_PER_SEC);     /* (never 0 and 0: that would be no time limit) */
 		}
@@ -2520,6 +2526,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 
 		rm->rm_committer_on = true;
 		if (kernel_thread_start(rw_committer, rm, &th) == KERN_SUCCESS) {
+			thread_set_thread_name(th, "apfs-rw-commit");
 			thread_deallocate(th);
 		} else {
 			rm->rm_committer_on = false;

@@ -246,12 +246,30 @@ smem_item(uint16_t item, uint32_t *size)
 	return area.at ? darwin_smem_item(&area, SMEM_US, SMEM_SLPI, item, size) : 0;
 }
 
+/*
+ * Cache SMEM offset and clamped size once (SM8350 SMP2P items can be smaller than sizeof(struct smp2p)),
+ * preventing repeated SMEM table scans on every link_thread wakeup.
+ */
 static bool
 dsp_words(struct smp2p *words)
 {
-	uint32_t size = 0, at = smem_item(ITEM_SMP2P_THEIRS, &size);
+	static uint32_t at, item_size;
+	static bool looked;
 
-	return at != 0 && size >= sizeof(*words) && smem_peek(at, words, sizeof(*words)) && words->magic == SMP2P_MAGIC;
+	if (!looked) {
+		at = smem_item(ITEM_SMP2P_THEIRS, &item_size);
+		if (at == 0 || item_size < 20) {
+			at = 0;
+			item_size = 0;
+			return false;
+		}
+		if (item_size > sizeof(*words)) {
+			item_size = (uint32_t)sizeof(*words);
+		}
+		looked = true;
+	}
+	bzero(words, sizeof(*words));
+	return smem_peek(at, words, item_size) && words->magic == SMP2P_MAGIC;
 }
 
 static uint32_t
@@ -1723,6 +1741,8 @@ static const struct darwin_fastrpc_ops slpi_fastrpc_ops = {
 	.send = slpi_fastrpc_send,
 };
 
+extern bool darwin_display_is_on(void) __attribute__((weak));
+
 static void
 link_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -1730,6 +1750,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct smp2p words, last = { 0 };
 	bool gave_up = false;
 	uint32_t idle_us = 1000;
+	uint64_t last_smp2p_us = 0;
+	uint32_t seen_smp2p = doorbell.smp2p;
 
 	link_thread_is = current_thread();
 	__atomic_store_n(&link_active_until, now_us() + 200000ull, __ATOMIC_RELEASE);
@@ -1740,17 +1762,23 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		if (doorbells()) {
 			busy = true;
 		}
-		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
-			busy = true;
-			last = words;
-			dsp_listen(&words);
-			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
-				gave_up = true;
-				lck_mtx_lock(&glink_lock);
-				glink.given_up = true;
-				lck_mtx_unlock(&glink_lock);
-				tell("slpi: link: SLPI SAYS IT HAS GIVEN UP (%#x)\n", dsp_state(&words));
-				show_crash_reason();
+		/* Only inspect SMEM SMP2P on an SMP2P doorbell or a 2 s safety heartbeat to keep slpi-link quiet. */
+		uint64_t loop_now = now_us();
+		if (doorbell.smp2p != seen_smp2p || loop_now - last_smp2p_us >= 2000000ull) {
+			seen_smp2p = doorbell.smp2p;
+			last_smp2p_us = loop_now;
+			if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+				busy = true;
+				last = words;
+				dsp_listen(&words);
+				if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
+					gave_up = true;
+					lck_mtx_lock(&glink_lock);
+					glink.given_up = true;
+					lck_mtx_unlock(&glink_lock);
+					tell("slpi: link: SLPI SAYS IT HAS GIVEN UP (%#x)\n", dsp_state(&words));
+					show_crash_reason();
+				}
 			}
 		}
 		for (;;) {
@@ -1789,7 +1817,12 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			__atomic_store_n(&link_active_until, now_us() + 200000ull, __ATOMIC_RELEASE);
 			idle_us = 1000;
 		} else if (now_us() >= __atomic_load_n(&link_active_until, __ATOMIC_ACQUIRE)) {
-			idle_us = idle_us < 16000 ? idle_us * 2 : 16000;
+			/* Stretch idle poll backoff from 50 ms (screen-on) to 100 ms (screen-off) for deep CPU sleep. */
+			uint32_t max_idle_us = (darwin_display_is_on != NULL && !darwin_display_is_on()) ? 100000u : 50000u;
+			idle_us = idle_us < max_idle_us ? idle_us * 2 : max_idle_us;
+			if (idle_us > max_idle_us) {
+				idle_us = max_idle_us;
+			}
 		} else {
 			idle_us = 1000;
 		}
@@ -1876,6 +1909,7 @@ step_link(void)
 		link_wanted = link_runs = false;
 		return false;
 	}
+	thread_set_thread_name(thread, "slpi-link");
 	thread_deallocate(thread);
 	while (now_us() - began < 5000000ull && (!glink.agreed || !glink.channel[CHANNEL_QRTR].open || !glink.channel[CHANNEL_FASTRPC].open)) {
 		sleep_ms(10);
@@ -1967,6 +2001,7 @@ darwin_slpi_dsp_up(void)
 	if (kernel_thread_start(slpi_thread, NULL, &thread) != KERN_SUCCESS) {
 		return;
 	}
+	thread_set_thread_name(thread, "slpi-main");
 	thread_deallocate(thread);
 	tell("slpi: bringing up sensor DSP (SLPI)\n");
 }
@@ -2003,6 +2038,7 @@ darwin_slpi_init(void)
 	keep = true;
 	quiet = true;
 	if (kernel_thread_start(slpi_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "slpi-main");
 		thread_deallocate(thread);
 	}
 }

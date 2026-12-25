@@ -75,6 +75,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
@@ -815,6 +816,7 @@ events(uint8_t service, __unused uint16_t port, uint32_t opcode, uint32_t token,
 		}
 		OSIncrementAtomic((volatile SInt32 *)&written_done);
 		OSBitOrAtomic(1u << (token & 31), &returned);
+		thread_wakeup((event_t)&returned);
 		return true;
 	}
 	if (opcode == APR_BASIC_RSP_RESULT && (token & WRITE_TOKEN)) {
@@ -822,6 +824,7 @@ events(uint8_t service, __unused uint16_t port, uint32_t opcode, uint32_t token,
 		OSIncrementAtomic((volatile SInt32 *)&write_errors);
 		OSIncrementAtomic((volatile SInt32 *)&written_done);
 		OSBitOrAtomic(1u << (token & 31), &returned);
+		thread_wakeup((event_t)&returned);
 		return true;
 	}
 	if (opcode == ASM_SESSION_EVENT_RX_UNDERFLOW) {
@@ -1052,11 +1055,13 @@ play(uint32_t ms, bool amplifiers)
  */
 #define RING_FRAMES             65536           /* 1.36 s; a power of two, the indices run on and wrap */
 #define SILENCE                 8               /* samples no larger than this are silence (as board/audio.c's) */
-#define QUIET_BEFORE_OFF_US     60000000ull     /* quiet this long before powering CS35L41 down */
+#define QUIET_BEFORE_OFF_US     10000000ull     /* 10 s quiet while screen on before powering CS35L41 down */
+#define QUIET_SCREEN_OFF_US     2000000ull      /* 2 s quiet while screen off */
 
 static int16_t ring[RING_FRAMES * 2];
 static volatile uint32_t ring_head, ring_tail;  /* frames: written by the sink, taken by the feeder */
 static volatile uint64_t last_sound_us;         /* when the latest write that was not silence came */
+static volatile bool venus_stream_paused;       /* Venus ASM/ADM paused in silence; sink drops silence so ring never stalls */
 static volatile bool feeder_runs, watcher_runs;
 static uint64_t fed_frames, silent_frames, darwin_frames, dropped_frames;
 static volatile bool cut_off;                   /* the amplifiers given up on: none of Darwin's sound goes to the DSP */
@@ -1066,32 +1071,50 @@ static volatile uint32_t darwin_peak;              /* the largest sample since t
 static uint32_t
 darwin_sink(const int16_t *frames, uint32_t count)
 {
-	uint32_t head = ring_head, room = RING_FRAMES - (head - ring_tail), taken = count < room ? count : room;
 	bool sound = false;
 	bool muted = venus_digital_route && darwin_audio_sink_muted();
 
 	if (muted) {
-		venus_muted_frames += taken;
+		venus_muted_frames += count;
 	}
 	if (venus_physical_route) {
 		venus_guard_below = darwin_audio_sink_attenuation(venus_output_ceiling, 816);
 	}
+	/* Always scan incoming samples so non-silent audio wakes a paused Venus stream even if the ring filled. */
+	if (!muted) {
+		for (uint32_t i = 0; i < count; i++) {
+			int16_t left = frames[2 * i], right = frames[2 * i + 1];
+			uint32_t l = left < 0 ? (uint32_t)-(int32_t)left : (uint32_t)left;
+			uint32_t r = right < 0 ? (uint32_t)-(int32_t)right : (uint32_t)right;
+
+			sound |= l > SILENCE || r > SILENCE;
+			if (l > darwin_peak || r > darwin_peak) {
+				darwin_peak = l > r ? l : r;
+			}
+		}
+	}
+	if (__atomic_load_n(&venus_stream_paused, __ATOMIC_ACQUIRE) && !sound) {
+		ring_tail = ring_head;
+		darwin_frames += count;
+		return count;
+	}
+	if (__atomic_load_n(&venus_stream_paused, __ATOMIC_ACQUIRE) && (ring_head - ring_tail) >= RING_FRAMES) {
+		ring_tail = ring_head;
+	}
+	uint32_t head = ring_head, room = RING_FRAMES - (head - ring_tail), taken = count < room ? count : room;
 	for (uint32_t i = 0; i < taken; i++) {
 		int16_t left = muted ? 0 : frames[2 * i], right = muted ? 0 : frames[2 * i + 1];
-		uint32_t l = left < 0 ? (uint32_t)-(int32_t)left : (uint32_t)left, r = right < 0 ? (uint32_t)-(int32_t)right : (uint32_t)right;
 
 		ring[2 * ((head + i) % RING_FRAMES)] = left;
 		ring[2 * ((head + i) % RING_FRAMES) + 1] = right;
-		sound |= l > SILENCE || r > SILENCE;
-		if (l > darwin_peak || r > darwin_peak) {
-			darwin_peak = l > r ? l : r;
-		}
 	}
 	OSMemoryBarrier();
 	ring_head = head + taken;
 	darwin_frames += taken;
 	if (sound) {
-		last_sound_us = now_us();
+		__atomic_store_n(&last_sound_us, now_us(), __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&last_sound_us);
+		thread_wakeup((event_t)&returned);
 	}
 	return taken;
 }
@@ -1441,6 +1464,8 @@ static void
 take_down(void)
 {
 	stopping = true;
+	thread_wakeup((event_t)&last_sound_us);
+	thread_wakeup((event_t)&returned);
 	if (level >= 4) {
 		darwin_audio_set_sink("nothing", NULL);
 	}
@@ -1552,6 +1577,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 			say("sound: no thread for the feeder\n");
 			goto out;
 		}
+		thread_set_thread_name(feeder, "sound-feeder");
 		thread_deallocate(feeder);
 		watcher_runs = true;
 		darwin_audio_set_sink("the speakers (the audio DSP, board/sound.c)", darwin_sink);
@@ -1629,6 +1655,7 @@ darwin_sound_dsp_up(void)
 			say("sound: no Venus playback thread\n");
 			return;
 		}
+		thread_set_thread_name(thread, "sound-venus");
 		thread_deallocate(thread);
 		return;
 	}
@@ -1676,6 +1703,7 @@ darwin_sound_dsp_up(void)
 		say("sound: no thread\n");
 		return;
 	}
+	thread_set_thread_name(thread, "sound-main");
 	thread_deallocate(thread);
 }
 

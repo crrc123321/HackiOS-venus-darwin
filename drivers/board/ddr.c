@@ -144,6 +144,7 @@ ddr_slots(void)
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
 static bool ddr_voted;
+static volatile bool ddr_display_on = true;
 static uint32_t ddr_vote_now;
 static uint32_t ddr_vote_max = 0x3fff;
 
@@ -183,7 +184,8 @@ static const char *
 ddr_vote(uint32_t vote)
 {
 	uint32_t address[3] = { ddr_mc0, ddr_sh0, ddr_acv };
-	uint32_t data[3] = { BCM_VOTE(vote, vote), BCM_VOTE(vote, vote), BCM_VOTE(0, BCM_ACV_APPS) };
+	uint32_t mc_data = vote != 0 ? BCM_VOTE(vote, vote) : BCM_COMMIT;
+	uint32_t data[3] = { mc_data, mc_data, BCM_VOTE(0, BCM_ACV_APPS) };
 
 	return ddr_rpmh_send(address, data, 3);
 }
@@ -219,6 +221,30 @@ ddr_raise(void)
 	    problem == NULL ? "" : ddr_voted ? ": FAILED, or perhaps not: given back at the run's end all the same" : ": FAILED");
 }
 
+void darwin_ddr_display_power(bool on);
+void
+darwin_ddr_display_power(bool on)
+{
+	uint32_t want;
+	const char *problem;
+
+	__atomic_store_n(&ddr_display_on, on, __ATOMIC_RELEASE);
+	if (!ddr_voted || ddr_rsc == 0) {
+		return;
+	}
+	want = on ? MIN(DDR_IDLE_VOTE, ddr_vote_max) : 0u;
+	if (want == ddr_vote_now) {
+		return;
+	}
+	darwin_rpmh_lock();
+	problem = ddr_vote(want);
+	darwin_rpmh_unlock();
+	if (problem == NULL) {
+		ddr_vote_now = want;
+		tell("ddr: display %s -> bandwidth vote %u\n", on ? "on" : "off", want);
+	}
+}
+
 void darwin_ddr_update(bool busy, uint32_t th_step, uint32_t th_of);
 void
 darwin_ddr_update(bool busy, uint32_t th_step, uint32_t th_of)
@@ -230,7 +256,9 @@ darwin_ddr_update(bool busy, uint32_t th_step, uint32_t th_of)
 	if (!ddr_voted || ddr_rsc == 0) {
 		return;
 	}
-	if (!busy) {
+	if (!__atomic_load_n(&ddr_display_on, __ATOMIC_ACQUIRE)) {
+		want = 0;
+	} else if (!busy) {
 		want = MIN(DDR_IDLE_VOTE, ddr_vote_max);
 	} else if (th_of > 0 && th_step * 2 >= th_of) {
 		want = MIN(DDR_HOT_VOTE, ddr_vote_max);

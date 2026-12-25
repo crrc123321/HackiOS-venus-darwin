@@ -865,6 +865,7 @@ darwin_haptic_pretend(uint32_t peak)
 	if (peak > heard_peak) {
 		heard_peak = peak;
 	}
+	thread_wakeup((event_t)&onset_frames);
 }
 
 static int
@@ -1145,9 +1146,16 @@ serve(void)
 		if (state == IDLE && !staged && !active && !broken) {
 			stage_tap();
 		}
-		/* a look every 4 ms, or at once when haptic_write() has something to decide */
+		/* Block indefinitely while completely idle; poll every 4 ms only during active playback or rest. */
 		if (leaving) {
 			wait_ms(4);
+		} else if (state == IDLE && !active && staged) {
+			assert_wait((event_t)&onset_frames, THREAD_UNINT);
+			if (leaving || (heard_us != 0 && now_us() - heard_us < ACTIVE_US)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
 		} else {
 			assert_wait_timeout((event_t)&onset_frames, THREAD_UNINT, 4000, NSEC_PER_USEC);
 			thread_block(THREAD_CONTINUE_NULL);
@@ -1259,6 +1267,7 @@ darwin_haptic_init(void)
 		settle_frames = UINT32_MAX;
 	}
 	if (kernel_thread_start(haptic_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "haptic");
 		thread_deallocate(thread);
 	}
 }
@@ -1269,6 +1278,7 @@ darwin_haptic_quiesce(void)
 {
 	if (released && tlmm != 0) {
 		leaving = true;
+		thread_wakeup((event_t)&onset_frames);
 		reset_pin(false);
 		if (level == 5) {
 			say("haptic: at the run's end: %u taps and %u vibrations played (%u cut at %u ms), from %llu frames Darwin "

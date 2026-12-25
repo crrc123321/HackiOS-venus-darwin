@@ -58,6 +58,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
@@ -1569,7 +1570,8 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static int
 mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	darwin_wants = 1;
+	__atomic_store_n(&darwin_wants, 1u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&darwin_wants);
 	return 0;
 }
 
@@ -1577,7 +1579,8 @@ mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused
 static int
 mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	darwin_wants = 0;
+	__atomic_store_n(&darwin_wants, 0u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&darwin_wants);
 	return 0;
 }
 
@@ -1839,8 +1842,13 @@ for_darwin(void)
 		uint64_t began, ns;
 		bool failed, closed;
 
-		if (!darwin_wants) {
-			sleep_ms(20);
+		if (!__atomic_load_n(&darwin_wants, __ATOMIC_ACQUIRE)) {
+			assert_wait((event_t)&darwin_wants, THREAD_UNINT);
+			if (__atomic_load_n(&darwin_wants, __ATOMIC_ACQUIRE) || stopping) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
 			continue;
 		}
 		lck_mtx_lock(&mic_lock);
@@ -1960,6 +1968,7 @@ darwin_mic_dsp_up(void)
 		running = false;
 		return;
 	}
+	thread_set_thread_name(thread, "mic");
 	thread_deallocate(thread);
 }
 
@@ -1967,6 +1976,7 @@ void
 darwin_mic_dsp_down(void)
 {
 	stopping = true;
+	thread_wakeup((event_t)&darwin_wants);
 	if (running) {
 		lck_mtx_lock(&mic_lock);
 		undo();

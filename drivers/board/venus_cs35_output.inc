@@ -378,6 +378,8 @@ darwin_speaker_cs35_output_stop(void)
     lck_mtx_unlock(&venus_output_lock);
 }
 
+extern bool darwin_display_is_on(void) __attribute__((weak));
+
 static void
 venus_output_worker(__unused void *context, __unused wait_result_t result)
 {
@@ -407,7 +409,11 @@ venus_output_worker(__unused void *context, __unused wait_result_t result)
         if (want != active) {
             if (!want) venus_output_update_audible(false, true);
             good = darwin_speaker_cs35_digital_running(want);
-            if (good) active = want;
+            if (good) {
+                active = want;
+                /* Reset health-check cadence after each power transition so idle checks start cleanly. */
+                checked = venus_output_now();
+            }
         }
         uint64_t now = venus_output_now();
         if (good && active && now - ramped >= 8000u) {
@@ -415,7 +421,9 @@ venus_output_worker(__unused void *context, __unused wait_result_t result)
             ramped = now;
         }
         venus_output_update_audible(good && active, muted);
-        if (good && now - checked >= 500000u) {
+        bool disp_on = darwin_display_is_on == NULL || darwin_display_is_on();
+        uint64_t check_us = active ? 500000u : 5000000u;
+        if (good && (active || disp_on) && now - checked >= check_us) {
             good = darwin_speaker_cs35_digital_safe();
             checked = venus_output_now();
         }
@@ -424,11 +432,23 @@ venus_output_worker(__unused void *context, __unused wait_result_t result)
             (!active || muted || (!venus_output.hw_muted[0] && venus_output.below[0] == target));
         if (!steady) {
             delay_for_interval(1u, NSEC_PER_MSEC);
+        } else if (!active && !disp_on) {
+            /*
+             * Screen-off and amps idle: sleep at 0 Hz (no periodic I2C safety polls) until
+             * darwin_speaker_cs35_output_request() / _stop() signals &venus_output on wake or audio.
+             */
+            lck_mtx_lock(&venus_output_lock);
+            if (!venus_output.stop && venus_output.want_active == active &&
+                venus_output.want_muted == muted && venus_output.extra == extra) {
+                (void)lck_mtx_sleep(&venus_output_lock, LCK_SLEEP_DEFAULT,
+                    (event_t)&venus_output, THREAD_UNINT);
+            }
+            lck_mtx_unlock(&venus_output_lock);
         } else {
-            uint64_t wait_us = active ? 50000u : 500000u;
+            uint64_t wait_us = active ? 50000u : 5000000u;
             uint64_t elapsed = venus_output_now() - checked;
-            if (elapsed < 500000u && 500000u - elapsed < wait_us) {
-                wait_us = 500000u - elapsed;
+            if (elapsed < check_us && check_us - elapsed < wait_us) {
+                wait_us = check_us - elapsed;
             }
             if (wait_us < 1000u) {
                 wait_us = 1000u;

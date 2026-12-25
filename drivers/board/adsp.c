@@ -383,20 +383,31 @@ show_partition(void)
 #define OUR_ENTRY_STOP          "master-kernel"
 #define DSP_STOP                (1u << 0)
 
+/*
+ * Read the DSP's SMP2P state item from SMEM.
+ * Invariant: SM8350's SMP2P SMEM item can be shorter than sizeof(struct smp2p) (>= 20 B header),
+ * so cache both offset and clamped length once instead of re-scanning the SMEM TOC on every tick.
+ */
 static bool
 dsp_words(struct smp2p *words)
 {
-	static uint32_t at;
-	uint32_t size = 0;
+	static uint32_t at, item_size;
+	static bool looked;
 
-	if (at == 0) {
-		at = smem_item(ITEM_SMP2P_THEIRS, &size);
-		if (at == 0 || size < sizeof(*words)) {
+	if (!looked) {
+		at = smem_item(ITEM_SMP2P_THEIRS, &item_size);
+		if (at == 0 || item_size < 20) {
 			at = 0;
+			item_size = 0;
 			return false;
 		}
+		if (item_size > sizeof(*words)) {
+			item_size = (uint32_t)sizeof(*words);
+		}
+		looked = true;
 	}
-	return smem_peek(at, words, sizeof(*words)) && words->magic == SMP2P_MAGIC;
+	bzero(words, sizeof(*words));
+	return smem_peek(at, words, item_size) && words->magic == SMP2P_MAGIC;
 }
 
 static uint32_t
@@ -2990,6 +3001,8 @@ battmgr_charge_uah(uint32_t raw)
 	return (uint32_t)((raw + charge_counter_divisor / 2ull) / charge_counter_divisor);
 }
 
+extern bool darwin_display_is_on(void) __attribute__((weak));
+
 static void
 battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -3111,18 +3124,38 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		/*
 		 * The wait for the next round, cut short when a look at the port finds it is not as this round read it, and
-		 * when a round after such a change is due (board/plug_watch_core.h)
+		 * when a round after such a change is due (board/plug_watch_core.h). Sleep event-driven on &battmgr.wanted
+		 * rather than 50 ms polling, stretching plug checks to >= 2 s while the display is off.
 		 */
 		plug_watch_round(&watch, good ? (usb != 0 || wls != 0) : -1);
-		for (unsigned ms = 0, next_look = look_ms; ms < BATTMGR_SECONDS * 1000 && battmgr.wanted && glink.up; ms += 50) {
-			sleep_ms(50);
-			if (look_ms != 0 && ms + 50 >= next_look) {
+		for (unsigned ms = 0, next_look = look_ms; ms < BATTMGR_SECONDS * 1000 && battmgr.wanted && glink.up;) {
+			bool display_on = darwin_display_is_on == NULL || darwin_display_is_on();
+			unsigned eff_look = look_ms == 0 ? 0 : (display_on ? look_ms : MAX(look_ms, 2000u));
+			unsigned step_ms = eff_look != 0 ? eff_look : 2000u;
+
+			if (ms + step_ms > BATTMGR_SECONDS * 1000) {
+				step_ms = BATTMGR_SECONDS * 1000 - ms;
+			}
+			if (step_ms < 50) {
+				step_ms = 50;
+			}
+			assert_wait_timeout((event_t)&battmgr.wanted, THREAD_UNINT, step_ms, NSEC_PER_MSEC);
+			if (!battmgr.wanted || !glink.up) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				break;
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+			ms += step_ms;
+			if (!battmgr.wanted || !glink.up) {
+				break;
+			}
+			if (eff_look != 0 && ms >= next_look) {
 				uint32_t online = 0, wls_on = 0;
 				bool answered = battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &online);
 				(void)battmgr_get(BATTMGR_WLS_GET, WLS_ONLINE, &wls_on);
 				bool any_online = (online != 0 || wls_on != 0);
 
-				next_look += look_ms;
+				next_look = ms + eff_look;
 
 				if (plug_watch_look(&watch, answered ? any_online : -1, now_us() / 1000)) {
 					if (watch.changes <= 20) {
@@ -3161,6 +3194,7 @@ battmgr_start(void)
 	 */
 	battmgr.wanted = true;
 	if (kernel_thread_start(battmgr_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "adsp-battmgr");
 		thread_deallocate(thread);
 	}
 }
@@ -3169,6 +3203,7 @@ static void
 battmgr_stop(void)
 {
 	battmgr.wanted = false;
+	thread_wakeup((event_t)&battmgr.wanted);
 	for (unsigned ms = 0; ms < 2000 && battmgr.runs; ms++) {
 		sleep_ms(1);
 	}
@@ -3195,6 +3230,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct glink_packet *packet;
 	bool gave_up = false;
 	uint32_t idle_us = 1000;
+	uint64_t last_smp2p_us = 0;
+	uint32_t seen_smp2p = doorbell.smp2p;
 
 	link_thread_is = current_thread();
 	bzero(&last, sizeof(last));
@@ -3207,23 +3244,29 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		if (doorbells()) {
 			busy = true;
 		}
-		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
-			busy = true;
-			last = words;
-			dsp_listen(&words);
-			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
-				gave_up = true;
-				/*
-				 * (whoever sends to it would wait five seconds for an intent it never gives, and a question over APR
-				 * for an answer that never comes -- the sound's and the microphones' way down, a command after another,
-				 * and the battery's every round: they fail at once from here, as on Linux once the DSP has crashed)
-				 */
-				lck_mtx_lock(&glink_lock);
-				glink.given_up = true;
-				lck_mtx_unlock(&glink_lock);
-				tell("adsp: link: THE AUDIO DSP SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
-				show_crash_reason();
-				darwin_battery_source_lost("the audio DSP has given up");
+		/* Only read SMEM SMP2P on an SMP2P doorbell edge or a 2 s safety heartbeat to avoid hot SMEM polling. */
+		uint64_t loop_now = now_us();
+		if (doorbell.smp2p != seen_smp2p || loop_now - last_smp2p_us >= 2000000ull) {
+			seen_smp2p = doorbell.smp2p;
+			last_smp2p_us = loop_now;
+			if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+				busy = true;
+				last = words;
+				dsp_listen(&words);
+				if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
+					gave_up = true;
+					/*
+					 * (whoever sends to it would wait five seconds for an intent it never gives, and a question over APR
+					 * for an answer that never comes -- the sound's and the microphones' way down, a command after another,
+					 * and the battery's every round: they fail at once from here, as on Linux once the DSP has crashed)
+					 */
+					lck_mtx_lock(&glink_lock);
+					glink.given_up = true;
+					lck_mtx_unlock(&glink_lock);
+					tell("adsp: link: THE AUDIO DSP SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
+					show_crash_reason();
+					darwin_battery_source_lost("the audio DSP has given up");
+				}
 			}
 		}
 		for (;;) {
@@ -3266,7 +3309,11 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			__atomic_store_n(&link_active_until, now_us() + 200000ull, __ATOMIC_RELEASE);
 			idle_us = 1000;
 		} else if (now_us() >= __atomic_load_n(&link_active_until, __ATOMIC_ACQUIRE)) {
-			idle_us = idle_us < 16000 ? idle_us * 2 : 16000;
+			uint32_t max_idle_us = (darwin_display_is_on != NULL && !darwin_display_is_on()) ? 100000u : 50000u;
+			idle_us = idle_us < max_idle_us ? idle_us * 2 : max_idle_us;
+			if (idle_us > max_idle_us) {
+				idle_us = max_idle_us;
+			}
 		} else {
 			idle_us = 1000;
 		}
@@ -3399,6 +3446,7 @@ step_link(void)
 		printf("adsp: %u: no thread\n", step);
 		return false;
 	}
+	thread_set_thread_name(thread, "adsp-link");
 	thread_deallocate(thread);
 	for (unsigned ms = 0; ms < 5000 && !glink.channel[CHANNEL_QRTR].open && !glink.broken; ms++) {
 		sleep_ms(1);
@@ -3646,6 +3694,7 @@ darwin_adsp_init(void)
 			printf("adsp: no thread: the audio DSP is not brought up\n");
 			return;
 		}
+		thread_set_thread_name(thread, "adsp-whole");
 		thread_deallocate(thread);
 		tell("adsp: the audio DSP is being brought up beside the system's start (adsp=1)\n");
 		return;

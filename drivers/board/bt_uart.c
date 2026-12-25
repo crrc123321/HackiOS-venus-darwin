@@ -8,6 +8,7 @@
  * drivers/pinctrl/qcom/pinctrl-spmi-gpio.c and drivers/bluetooth/btqca.{c,h}.
  * Inspect before powering; refuse a non-UART SE, a busy engine, or an unsupported PMIC arbiter.
  */
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/device_tree.h>
@@ -578,18 +579,32 @@ transmit(const uint8_t *bytes, unsigned length)
 	return transmit_failed();
 }
 
+static volatile bool bt_rx_kicked;
+static uint64_t bt_active_until;
+extern bool darwin_display_is_on(void) __attribute__((weak));
+
+static void
+controller_kick(void)
+{
+	__atomic_store_n(&bt_rx_kicked, true, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&bt_rx_kicked);
+}
+
 /*
  * A byte from the controller: one the software RX ring buffer still holds whatever the time, else one that comes
- * before DEADLINE. (The deadline is the wait's measure: a count of tries was, and gave up after half a second whatever
- * the deadline said. The tries left are a backstop for a clock that does not move.)
+ * before DEADLINE. When FIRST_BYTE is true (idle between HCI frames), back off adaptively instead of spinning
+ * at 10 kHz and abort immediately if TX kicks us.
  */
 static bool
-receive_byte(uint8_t *byte, uint64_t deadline)
+receive_byte_mode(uint8_t *byte, uint64_t deadline, bool first_byte)
 {
+	uint32_t idle_wait_us = 200;
+
 	for (unsigned tries = 0; tries < 1000000; tries++) {
 		if (rx_head != rx_tail) {
 			*byte = rx_buf[rx_tail];
 			rx_tail = (rx_tail + 1u) & (RX_BUF_SIZE - 1u);
+			bt_active_until = now_us() + 100000ull;
 			return true;
 		}
 		if (!uart_drain_rx()) {
@@ -598,14 +613,51 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 		if (rx_head != rx_tail) {
 			*byte = rx_buf[rx_tail];
 			rx_tail = (rx_tail + 1u) & (RX_BUF_SIZE - 1u);
+			bt_active_until = now_us() + 100000ull;
 			return true;
 		}
-		if (now_us() >= deadline) {
+		if (first_byte && __atomic_exchange_n(&bt_rx_kicked, false, __ATOMIC_ACQ_REL)) {
 			return false;
 		}
-		sleep_us(100);
+		uint64_t now = now_us();
+		if (now >= deadline) {
+			return false;
+		}
+		if (!first_byte) {
+			sleep_us(100);
+			continue;
+		}
+		uint32_t max_us = (darwin_display_is_on != NULL && !darwin_display_is_on()) ? 50000u : 15000u;
+		uint32_t wait_us = now < bt_active_until ? 500u : idle_wait_us;
+		if (wait_us > max_us) {
+			wait_us = max_us;
+		}
+		if (deadline - now < wait_us) {
+			wait_us = (uint32_t)(deadline - now);
+		}
+		if (wait_us < 100u) {
+			wait_us = 100u;
+		}
+		assert_wait_timeout((event_t)&bt_rx_kicked, THREAD_UNINT, wait_us, NSEC_PER_USEC);
+		if (__atomic_load_n(&bt_rx_kicked, __ATOMIC_ACQUIRE) || returning) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+		if (now >= bt_active_until && idle_wait_us < max_us) {
+			idle_wait_us = idle_wait_us * 2u;
+			if (idle_wait_us > max_us) {
+				idle_wait_us = max_us;
+			}
+		}
 	}
 	return false;
+}
+
+static bool
+receive_byte(uint8_t *byte, uint64_t deadline)
+{
+	return receive_byte_mode(byte, deadline, false);
 }
 
 /* What the engine and its lines say, for a log read afterwards. */
@@ -1098,7 +1150,7 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 		return 0;
 	}
 	for (;;) {
-		if (!receive_byte(&h4[0], deadline)) {
+		if (!receive_byte_mode(&h4[0], deadline, true)) {
 			return 0;
 		}
 		if (h4[0] == 0xfc || h4[0] == 0xfe) {
@@ -1138,13 +1190,17 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 }
 
 static const struct board_bt_controller qualcomm_uart = {
-	.name = "the Qualcomm controller on the UART", .send = controller_send, .receive = controller_receive,
+	.name = "the Qualcomm controller on the UART",
+	.send = controller_send,
+	.receive = controller_receive,
+	.kick = controller_kick,
 };
 
 void
 darwin_bt_uart_quiesce(void)
 {
 	returning = true;
+	controller_kick();
 	bt_cleanup();
 	returning = false;
 }
@@ -1291,6 +1347,7 @@ darwin_bt_uart_init(void)
 	}
 	board_bt_set_state(1);
 	if (kernel_thread_start(bt_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "bt-uart");
 		thread_deallocate(thread);
 	} else {
 		board_bt_set_state(-1);

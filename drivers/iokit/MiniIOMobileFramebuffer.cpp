@@ -3226,6 +3226,7 @@ public:
 	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
+	void setDisplayPower(bool on);
 private:
 	IOReturn method(uint32_t selector, IOExternalMethodArguments * args);
 };
@@ -3252,6 +3253,14 @@ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void * securityID
 	return true;
 }
 
+static IOLock * gFBClientLock;
+#define kFBMaxClients 16
+class IOMobileFramebufferUserClient;
+static IOMobileFramebufferUserClient * gFBClients[kFBMaxClients];
+static volatile bool gFBDisplayOn = true;
+
+extern "C" void darwin_fb_display_power(bool on);
+
 bool
 IOMobileFramebufferUserClient::start(IOService * provider)
 {
@@ -3262,15 +3271,42 @@ IOMobileFramebufferUserClient::start(IOService * provider)
 	fLock = IOLockAlloc();
 	fVSyncCall = thread_call_allocate_with_options(&IOMobileFramebufferUserClient::vsyncFired, this,
 	    THREAD_CALL_PRIORITY_HIGH, 0);
-	return fLock != NULL && fVSyncCall != NULL;
+	if (fLock == NULL || fVSyncCall == NULL) {
+		return false;
+	}
+	if (gFBClientLock == NULL) {
+		gFBClientLock = IOLockAlloc();
+	}
+	if (gFBClientLock != NULL) {
+		IOLockLock(gFBClientLock);
+		for (unsigned i = 0; i < kFBMaxClients; i++) {
+			if (gFBClients[i] == NULL) {
+				gFBClients[i] = this;
+				break;
+			}
+		}
+		IOLockUnlock(gFBClientLock);
+	}
+	return true;
 }
 
 IOReturn
 IOMobileFramebufferUserClient::clientClose(void)
 {
+	if (gFBClientLock != NULL) {
+		IOLockLock(gFBClientLock);
+		for (unsigned i = 0; i < kFBMaxClients; i++) {
+			if (gFBClients[i] == this) {
+				gFBClients[i] = NULL;
+				break;
+			}
+		}
+		IOLockUnlock(gFBClientLock);
+	}
 	if (fLock != NULL) {
 		IOLockLock(fLock);
 		fClosed = true;
+		fVSyncRunning = false;
 		IOLockUnlock(fLock);
 	}
 	if (fVSyncCall != NULL) {
@@ -3280,6 +3316,47 @@ IOMobileFramebufferUserClient::clientClose(void)
 		terminate();
 	}
 	return kIOReturnSuccess;
+}
+
+void
+IOMobileFramebufferUserClient::setDisplayPower(bool on)
+{
+	if (fLock == NULL) {
+		return;
+	}
+	IOLockLock(fLock);
+	if (!on) {
+		fVSyncRunning = false;
+		if (fVSyncCall != NULL) {
+			thread_call_cancel(fVSyncCall);
+		}
+	} else if (!fClosed && fCallbacks[kFBNotifyVSync] != 0 &&
+	    fPorts[kFBNotifyVSync] != NULL && !fVSyncRunning) {
+		fVSyncRunning = true;
+		armVSync();
+	}
+	IOLockUnlock(fLock);
+}
+
+/*
+ * Display power hook called by backlight.c: pauses all IOMobileFramebuffer client VSync timers
+ * (0 Hz VSync while screen-off so WindowServer/backboardd stop waking the CPU) and re-arms them on wake.
+ */
+extern "C" void
+darwin_fb_display_power(bool on)
+{
+	__atomic_store_n(&gFBDisplayOn, on, __ATOMIC_RELEASE);
+	if (gFBClientLock == NULL) {
+		return;
+	}
+	IOLockLock(gFBClientLock);
+	for (unsigned i = 0; i < kFBMaxClients; i++) {
+		IOMobileFramebufferUserClient * c = gFBClients[i];
+		if (c != NULL) {
+			c->setDisplayPower(on);
+		}
+	}
+	IOLockUnlock(gFBClientLock);
 }
 
 void
@@ -3319,7 +3396,8 @@ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32
 	IOLockLock(fLock);
 	old = fPorts[type];
 	fPorts[type] = port;
-	if (type == kFBNotifyVSync && port != NULL && fCallbacks[type] != 0 && !fVSyncRunning && !fClosed) {
+	if (type == kFBNotifyVSync && port != NULL && fCallbacks[type] != 0 && !fVSyncRunning && !fClosed &&
+	    __atomic_load_n(&gFBDisplayOn, __ATOMIC_ACQUIRE)) {
 		/* (the refreshes asked for before there was a port to send them to stopped at the first: started again) */
 		fVSyncRunning = true;
 		armVSync();
@@ -3384,7 +3462,8 @@ IOMobileFramebufferUserClient::vsync(void)
 
 	IOLockLock(fLock);
 	now = fVSyncTime;
-	if (fClosed || fCallbacks[kFBNotifyVSync] == 0 || fPorts[kFBNotifyVSync] == NULL) {
+	if (fClosed || !__atomic_load_n(&gFBDisplayOn, __ATOMIC_ACQUIRE) ||
+	    fCallbacks[kFBNotifyVSync] == 0 || fPorts[kFBNotifyVSync] == NULL) {
 		fVSyncRunning = false;
 	} else {
 		fVSyncCount++;
@@ -3562,7 +3641,8 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			darwin_tl("tl: Y %s at %llu\n", in[0] != 0 ? (fVSyncRunning ? "on-running" : "on") : "asked-off",
 			    micros(mach_absolute_time()));
 		}
-		if (in[2] == kFBNotifyVSync && in[0] != 0 && !fVSyncRunning && !fClosed) {
+		if (in[2] == kFBNotifyVSync && in[0] != 0 && !fVSyncRunning && !fClosed &&
+		    __atomic_load_n(&gFBDisplayOn, __ATOMIC_ACQUIRE)) {
 			fVSyncRunning = true;
 			armVSync();
 		}

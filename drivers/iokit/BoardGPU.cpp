@@ -78,7 +78,11 @@ void darwin_gpu_report(const char * why);
 void darwin_gpu_ib(uint64_t ib[2]);
 static void gpuSayWhose(void);
 bool darwin_gpu_recover(void);
+bool darwin_gpu_is_suspended(void);
+bool darwin_gpu_suspend(void);
+bool darwin_gpu_resume(void);
 void darwin_gpu_stop(void);
+void darwin_gpu_display_power(bool on);
 
 void DarwinGPUStart(void);
 void DarwinGPUStop(void);
@@ -576,6 +580,74 @@ DarwinGPU::start(IOService * provider)
 }
 
 static void spareStart(void);
+static volatile bool gGPUDisplayOn = true;
+static thread_call_t gGPUSleepCall;
+static thread_call_t gGPUWakeCall;
+
+static void
+gpuSleepWorker(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	if (gGPULock == NULL || __atomic_load_n(&gGPUDisplayOn, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	IOLockLock(gGPULock);
+	if (!__atomic_load_n(&gGPUDisplayOn, __ATOMIC_ACQUIRE) && darwin_gpu_ready() && !darwin_gpu_is_suspended()) {
+		uint32_t last = darwin_gpu_last();
+		if (last != 0) {
+			(void) gpuWait(last, 500);
+		}
+		if (!__atomic_load_n(&gGPUDisplayOn, __ATOMIC_ACQUIRE) && darwin_gpu_ready() && !darwin_gpu_is_suspended()) {
+			(void) darwin_gpu_suspend();
+		}
+	}
+	IOLockUnlock(gGPULock);
+}
+
+static void
+gpuWakeWorker(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	if (gGPULock == NULL || !__atomic_load_n(&gGPUDisplayOn, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	IOLockLock(gGPULock);
+	if (__atomic_load_n(&gGPUDisplayOn, __ATOMIC_ACQUIRE) && darwin_gpu_ready() && darwin_gpu_is_suspended()) {
+		(void) darwin_gpu_resume();
+	}
+	IOLockUnlock(gGPULock);
+}
+
+/*
+ * Screen-off runtime GPU slumber bridge (invoked from backlight.c after OLED dark fade):
+ * - Screen off: waits 1.5 s, drains the last fence (up to 500 ms), then suspends GX + GMU + RSCC
+ *   under gGPULock while preserving CX/SMMU mappings. Any screen-off GPU submit auto-resumes inside
+ *   darwin_gpu_submit() and re-arms the 1.5 s slumber timer.
+ * - Screen on: cancels pending slumber and resumes GX/GMU asynchronously on a high-priority callout.
+ */
+extern "C" void
+darwin_gpu_display_power(bool on)
+{
+	__atomic_store_n(&gGPUDisplayOn, on, __ATOMIC_RELEASE);
+	if (gGPULock == NULL) {
+		return;
+	}
+	if (!on) {
+		if (gGPUWakeCall != NULL) {
+			thread_call_cancel(gGPUWakeCall);
+		}
+		if (gGPUSleepCall != NULL) {
+			uint64_t deadline;
+			clock_interval_to_deadline(1500, kMillisecondScale, &deadline);
+			thread_call_enter_delayed(gGPUSleepCall, deadline);
+		}
+	} else {
+		if (gGPUSleepCall != NULL) {
+			thread_call_cancel(gGPUSleepCall);
+		}
+		if (gGPUWakeCall != NULL && darwin_gpu_is_suspended()) {
+			thread_call_enter(gGPUWakeCall);
+		}
+	}
+}
 
 void
 DarwinGPUStart(void)
@@ -589,6 +661,8 @@ DarwinGPUStart(void)
 	darwin_cputop_start();                         /* (boot-arg cputop=S: who the CPUs work for; bsd/dev/board/cputop.c) */
 	gGPUFairMs = MIN(gGPUFairMs, 500u);             /* (a wait of a second is taken for a GPU that has stopped: gpuWait) */
 	gGPULock = IOLockAlloc();
+	gGPUSleepCall = thread_call_allocate_with_options(gpuSleepWorker, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
+	gGPUWakeCall = thread_call_allocate_with_options(gpuWakeWorker, NULL, THREAD_CALL_PRIORITY_HIGH, 0);
 	spareStart();
 	gpu = OSTypeAlloc(DarwinGPU);
 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
@@ -607,6 +681,12 @@ DarwinGPUStart(void)
 void
 DarwinGPUStop(void)
 {
+	if (gGPUSleepCall != NULL) {
+		thread_call_cancel_wait(gGPUSleepCall);
+	}
+	if (gGPUWakeCall != NULL) {
+		thread_call_cancel_wait(gGPUWakeCall);
+	}
 	IOLockLock(gGPULock);
 	darwin_gpu_stop();
 	IOLockUnlock(gGPULock);
@@ -711,6 +791,7 @@ static uint32_t gSpareGiven, gSpareMissed, gSpareMade;
 extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter, integer_t priority,
     thread_t * new_thread);
 extern "C" void thread_deallocate(thread_t thread);
+extern "C" void thread_set_thread_name(thread_t thread, const char *name);
 
 extern "C" uint64_t darwin_gpu_trim_all(void);
 
@@ -900,6 +981,7 @@ spareStart(void)
 
 	if (gGPUSpare != 0 &&
 	    kernel_thread_start_priority((thread_continue_t) spareThread, NULL, GPU_SPARE_PRIORITY, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "gpu-spare");
 		thread_deallocate(thread);
 		IOLog("DarwinGPU: pre-allocated spare buffers enabled (%llu-%llu MiB, %u each, %llu MiB max; gpu_spare=0 to disable)\n",
 		    GPU_SPARE_FROM >> 20, GPU_SPARE_TO >> 20, GPU_SPARE_EACH, GPU_SPARE_BYTES >> 20);
@@ -2265,6 +2347,11 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 		goto out;
 	}
 	request->fence = darwin_gpu_submit(addresses, words, count);
+	if (!__atomic_load_n(&gGPUDisplayOn, __ATOMIC_ACQUIRE) && gGPUSleepCall != NULL) {
+		uint64_t deadline;
+		clock_interval_to_deadline(1500, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(gGPUSleepCall, deadline);
+	}
 	/*
 	 * The ring is full and the core is not reading it: it has stopped. With gpu_recover=1 it is
 	 * reset and given this submission again -- after a reset the ring is empty, so there is
@@ -2275,6 +2362,11 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 		gpuStopped("the ring is full");
 		if (!gGPUReported) {
 			request->fence = darwin_gpu_submit(addresses, words, count);
+			if (!__atomic_load_n(&gGPUDisplayOn, __ATOMIC_ACQUIRE) && gGPUSleepCall != NULL) {
+				uint64_t deadline;
+				clock_interval_to_deadline(1500, kMillisecondScale, &deadline);
+				thread_call_enter_delayed(gGPUSleepCall, deadline);
+			}
 		}
 	}
 	gpuOwnerNote(request->fence, fPid);

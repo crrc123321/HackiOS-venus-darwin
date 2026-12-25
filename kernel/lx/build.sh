@@ -96,7 +96,7 @@ W=$ROOT/kernel/lx
 python3 - "$B/src" "$B/src-patched" <<'PY'
 import os, re, shutil, sys
 src_dir, dst_dir = sys.argv[1], sys.argv[2]
-tag = "qca6490-hw10-v2"
+tag = "qca6490-hw10-v3"
 tag_file = os.path.join(dst_dir, ".profile")
 if os.path.isdir(dst_dir) and open(tag_file).read().strip() == tag if os.path.exists(tag_file) else False:
     sys.exit(0)
@@ -163,6 +163,13 @@ def add_qca6490_hw_params(s):
         qca = qca.replace(old, new, 1)
     return s[:start] + qca + ",\n" + s[start:]
 patch_file("core.c", add_qca6490_hw_params)
+# Upstream ath11k_dp_process_rxdma_err() uses `while (quota-- && (desc = ...))` and returns
+# `budget - quota`, which returns 1 on an empty ring and keeps adaptive polling pinned at 1 kHz.
+patch_file("dp_rx.c", lambda s: s.replace(
+    "\twhile (quota-- &&\n\t       (desc = ath11k_hal_srng_dst_get_next_entry(ab, srng))) {\n",
+    "\twhile (quota > 0 &&\n\t       (desc = ath11k_hal_srng_dst_get_next_entry(ab, srng))) {\n\t\tquota--;\n",
+    1,
+))
 open(tag_file, "w").write(tag + "\n")
 PY
 

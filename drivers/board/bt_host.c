@@ -25,6 +25,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <miscfs/devfs/devfs.h>
@@ -117,6 +118,14 @@ trace_packet(char way, const uint8_t *p, unsigned n)
 
 static LCK_GRP_DECLARE(bt_host_lck_grp, "board-bt");
 static LCK_MTX_DECLARE(bt_host_lock, &bt_host_lck_grp);
+static volatile uint32_t carry_wake_gen;
+
+static void
+bt_carry_wake(void)
+{
+	__atomic_add_fetch(&carry_wake_gen, 1u, __ATOMIC_SEQ_CST);
+	thread_wakeup((event_t)&carry_wake_gen);
+}
 
 /* what bluetoothd wrote, not sent yet (a line: whole packets, perhaps the start of one more), and the whole packets for
  * bluetoothd not in the channel yet (a ring): board/bt_queue.h, under bt_host_lock */
@@ -163,6 +172,7 @@ pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unus
 	le_scan_enabled = drop_scan_params = drop_scan_enable = 0;
 	channel_open = true;
 	lck_mtx_unlock(&bt_host_lock);
+	bt_carry_wake();
 	return 0;
 }
 static void pipe_pre_disconnect(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c) { }
@@ -272,8 +282,11 @@ pipe_sync_tx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_cha
 		kern_channel_advance_slot(ring, last);
 	}
 	(void)kern_channel_reclaim(ring);
-	if (last != NULL && controller != NULL && controller->kick != NULL) {
-		controller->kick();     /* (the thread, waiting for the controller, takes what came) */
+	if (last != NULL) {
+		bt_carry_wake();
+		if (controller != NULL && controller->kick != NULL) {
+			controller->kick();     /* (the thread, waiting for the controller, takes what came) */
+		}
 	}
 	return 0;
 }
@@ -471,6 +484,9 @@ control_connect(__unused kern_ctl_ref r, struct sockaddr_ctl *address, __unused 
 		had = client_unit;
 	}
 	lck_mtx_unlock(&bt_host_lock);
+	if (!busy) {
+		bt_carry_wake();
+	}
 	proc_selfname(name, sizeof(name));
 	if (busy) {
 		say("bt: com.apple.uart.sk.bluetooth: %s (pid %d, unit %u) refused: unit %u has it\n", name, proc_selfpid(),
@@ -523,8 +539,11 @@ control_send(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, mb
 	}
 	lck_mtx_unlock(&bt_host_lock);
 	mbuf_freem(m);
-	if (error == 0 && controller != NULL && controller->kick != NULL) {
-		controller->kick();
+	if (error == 0) {
+		bt_carry_wake();
+		if (controller != NULL && controller->kick != NULL) {
+			controller->kick();
+		}
 	}
 	return error;
 }
@@ -714,6 +733,22 @@ carry(__unused void *parameter, __unused wait_result_t result)
 	for (;;) {
 		int length;
 		uint64_t now = mach_absolute_time(), ns;
+
+		/* Sleep indefinitely (0 Hz) while no Bluetooth client/channel is open and no TX bytes wait. */
+		lck_mtx_lock(&bt_host_lock);
+		if (!channel_open && !client_connected && tx_line.count == 0) {
+			uint32_t seen_wake = __atomic_load_n(&carry_wake_gen, __ATOMIC_ACQUIRE);
+
+			lck_mtx_unlock(&bt_host_lock);
+			assert_wait((event_t)&carry_wake_gen, THREAD_UNINT);
+			if (__atomic_load_n(&carry_wake_gen, __ATOMIC_ACQUIRE) != seen_wake) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+			continue;
+		}
+		lck_mtx_unlock(&bt_host_lock);
 
 		/* what has gone each way, now and then while it moves (every 10 s at most) */
 		absolutetime_to_nanoseconds(now - said_at, &ns);
@@ -945,6 +980,8 @@ board_bt_start(const struct board_bt_controller *given)
 		nodes_remove();
 		return error;
 	}
+extern void thread_set_thread_name(thread_t thread, const char *name);
+
 	controller = given;
 	if (kernel_thread_start(carry, NULL, &thread) != KERN_SUCCESS) {
 		controller = NULL;
@@ -955,6 +992,7 @@ board_bt_start(const struct board_bt_controller *given)
 		nodes_remove();
 		return ENOMEM;
 	}
+	thread_set_thread_name(thread, "bt-host");
 	thread_deallocate(thread);
 	say("bt: %s is Darwin's: service \"bluetooth\", /dev/btwake, the Skywalk pipe and com.apple.uart.sk.bluetooth made "
 	    "(bt_quirks=%#x)\n", controller->name, quirks);

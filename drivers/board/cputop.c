@@ -119,6 +119,8 @@ cputop_thread(void *arg __unused, wait_result_t w __unused)
 	}
 }
 
+extern void thread_set_thread_name(thread_t thread, const char *name);
+
 void darwin_cputop_start(void);
 void
 darwin_cputop_start(void)
@@ -131,6 +133,7 @@ darwin_cputop_start(void)
 	/* at most an hour: in milliseconds (the wait's unit) more than 49 days would not fit in 32 bits */
 	cputop_seconds = cputop_seconds > CPUTOP_MAX_SECONDS ? CPUTOP_MAX_SECONDS : cputop_seconds;
 	if (kernel_thread_start(cputop_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "cputop");
 		thread_deallocate(thread);
 	}
 }

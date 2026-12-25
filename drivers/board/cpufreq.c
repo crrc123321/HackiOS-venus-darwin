@@ -16,6 +16,7 @@
  * whose hardware is not in charge of its clock (the block's enable bit clear) is left alone, as Linux leaves it.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -515,7 +516,7 @@ static bool park_wanted;
  * SpringBoard's main thread works the whole of each frame of the opening (19-20 ms of every 20) and goes as fast as its
  * core. Using 75 % keeps touch/animation bursts snappy while avoiding full-voltage spikes; heavy threads still ramp via load.
  */
-#define GOV_HINT_PCT            100
+#define GOV_HINT_PCT            85
 /*
  * Not every frame is the interface moving under a finger, though. The home screen of a phone left alone draws ten frames
  * a second (a live wallpaper, a clock), and each of them was a hint that held every governed group at its top row for the
@@ -543,7 +544,18 @@ static uint64_t gov_wi_active_until;    /* mach_absolute_time() deadline of an i
 static uint64_t gov_hint_span;          /* GOV_HINT_MS in absolute time, GOV_FRAME_MS and GOV_TOUCH_MS */
 static uint64_t gov_frame_span, gov_touch_span;
 static uint32_t gov_hinted;             /* looks under a hint since the last line in the log */
+static volatile bool cpufreq_display_on = true;
+static volatile uint32_t cpufreq_wake;
 extern void darwin_gpu_work_interval(uint32_t op, uint64_t deadline) __attribute__((weak));
+
+void darwin_cpufreq_display_power(bool on);
+void
+darwin_cpufreq_display_power(bool on)
+{
+	__atomic_store_n(&cpufreq_display_on, on, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&cpufreq_wake, 1u, __ATOMIC_SEQ_CST);
+	thread_wakeup((event_t)&cpufreq_wake);
+}
 static struct gov_group {
 	vm_offset_t base;               /* 0: not governed */
 	uint32_t rows, khz[GOV_ROWS], top, row, down_looks, down_most;
@@ -723,7 +735,6 @@ darwin_perfctl_work_interval(uint32_t op, uint32_t wi_type, uint64_t start __unu
 		}
 		until = (deadline > now && deadline - now <= span) ? deadline : (now + span);
 		os_atomic_store(&gov_wi_active_until, until, relaxed);
-		darwin_cpufreq_frame();
 		if (darwin_gpu_work_interval != NULL) {
 			darwin_gpu_work_interval(op, deadline);
 		}
@@ -768,9 +779,10 @@ gov_look(const uint32_t *busy)
 	const uint64_t touch = os_atomic_load(&gov_hint_at, relaxed), frames = os_atomic_load(&gov_frames_at, relaxed);
 	const uint64_t wi_until = os_atomic_load(&gov_wi_active_until, relaxed);
 	const uint64_t now = mach_absolute_time();
-	const bool wi_active = wi_until != 0 && now < wi_until;
-	const bool drawing = wi_active || (frames != 0 && now - frames < gov_hint_span);
-	const bool moving = touch != 0 && (now - touch < gov_hint_span || (drawing && now - touch < gov_touch_span));
+	const bool disp_on = __atomic_load_n(&cpufreq_display_on, __ATOMIC_ACQUIRE);
+	const bool wi_active = disp_on && wi_until != 0 && now < wi_until;
+	const bool drawing = disp_on && (wi_active || (frames != 0 && now - frames < gov_hint_span));
+	const bool moving = disp_on && touch != 0 && (now - touch < gov_hint_span || (drawing && now - touch < gov_touch_span));
 
 	gov_hinted += moving;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
@@ -842,8 +854,8 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, ten;
-	uint32_t big = 0, all = 0, calm = 0;
-	bool parked;
+	uint32_t big = 0, all = 0, calm = 0, idle_streak = 0;
+	bool parked, screen_off_small = false;
 
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 		all |= 1u << i;
@@ -865,14 +877,26 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	for (;;) {
 		uint64_t now, least = 100;
-		uint32_t busy_of[32] = { 0 };
+		uint32_t busy_of[32] = { 0 }, max_busy = 0;
+		bool disp_on = __atomic_load_n(&cpufreq_display_on, __ATOMIC_ACQUIRE);
+		uint32_t wait_ms = !disp_on ? 200u : (idle_streak >= 4 ? 32u : PARK_MS);
+		uint32_t seen_wake = __atomic_load_n(&cpufreq_wake, __ATOMIC_ACQUIRE);
 
-		delay_for_interval(PARK_MS, NSEC_PER_MSEC);
+		assert_wait_timeout((event_t)&cpufreq_wake, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+		if (__atomic_load_n(&cpufreq_wake, __ATOMIC_ACQUIRE) != seen_wake) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 		{
 			extern uint64_t psci_smp_wake_expired(void);
 			(void)psci_smp_wake_expired();
 		}
+		disp_on = __atomic_load_n(&cpufreq_display_on, __ATOMIC_ACQUIRE);
 		now = mach_absolute_time();
+		if (now <= then) {
+			continue;
+		}
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 			uint64_t idle = 0, busy;
 
@@ -882,6 +906,9 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			busy = (now - then) > (idle - idle_before[i]) ? (now - then) - (idle - idle_before[i]) : 0;
 			idle_before[i] = idle;
 			busy_of[i] = (uint32_t)MIN(100, 100 * busy / (now - then));
+			if (busy_of[i] > max_busy) {
+				max_busy = busy_of[i];
+			}
 			if ((big >> i) & 1) {
 				least = MIN(least, 100 * busy / (now - then));
 			}
@@ -891,8 +918,28 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		if (gov_on) {
 			gov_look(busy_of);
 		}
+		{
+			uint64_t t_at = os_atomic_load(&gov_hint_at, relaxed);
+			uint64_t f_at = os_atomic_load(&gov_frames_at, relaxed);
+			bool active_ui = disp_on && ((t_at != 0 && now - t_at < gov_hint_span) ||
+			    (f_at != 0 && now - f_at < gov_hint_span) || max_busy >= 15);
+			idle_streak = active_ui ? 0 : (idle_streak < 16 ? idle_streak + 1 : 16);
+		}
 		if (!parking) {
 			/* (no parking: the governor alone) */
+		} else if (!disp_on) {
+			/* Screen off: steer background wakeups to low-power small A55 cores so A78 big cores stay in rail-pc. */
+			if (!screen_off_small) {
+				sched_perfcontrol_update_recommended_cores(all & ~big);
+				screen_off_small = true;
+				parked = false;
+			}
+		} else if (screen_off_small) {
+			sched_perfcontrol_update_recommended_cores(big);
+			screen_off_small = false;
+			parked = true;
+			calm = 0;
+			park_stat.parks++;
 		} else if (parked && least >= PARK_BUSY) {
 			sched_perfcontrol_update_recommended_cores(all);
 			parked = false;
@@ -950,6 +997,7 @@ park_start(void)
 	PE_parse_boot_argn("park_small", &on, sizeof(on));
 	park_wanted = on != 0;
 	if ((park_wanted || gov_on) && kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "cpufreq-gov");
 		thread_deallocate(thread);
 	}
 }

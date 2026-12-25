@@ -262,31 +262,71 @@ static struct {
 	unsigned long when;
 } later[16];
 
+static unsigned long long ticker_began;
+
+static unsigned long
+lx_now_jiffies(void)
+{
+	unsigned long long now = lx_os_nanoseconds();
+
+	if (ticker_began == 0) {
+		ticker_began = now;
+	}
+	return (unsigned long)((now - ticker_began) / 1000000ull);
+}
+
+/*
+ * Event-driven LinuxKPI timer/delayed_work dispatcher: computes the nearest pending deadline
+ * (capped at 50 ms screen-on / 100 ms screen-off) and sleeps until due or woken by mod_timer() /
+ * linux_queue_delayed_work_on(), avoiding a fixed 500 Hz (2 ms) wakeup loop.
+ */
 static void
 ticker(void *argument)
 {
-	unsigned long long began = lx_os_nanoseconds();
-
 	ticker_self = lx_os_thread_self();
+	lx_os_lock();
+	if (ticker_began == 0) {
+		ticker_began = lx_os_nanoseconds();
+	}
+	lx_os_unlock();
 	for (;;) {
 		struct timer_list *due = NULL;
 		struct delayed_work *work = NULL;
 		struct workqueue_struct *queue = NULL;
+		unsigned long max_wait = lx_os_display_is_on() ? 50ul : 100ul;
+		unsigned long wait_ms = max_wait;
 
 		lx_os_lock();
-		lx_os_sleep(&jiffies, 2 * 1000000ull);
-		jiffies = (unsigned long)((lx_os_nanoseconds() - began) / 1000000ull);
-		for (unsigned i = 0; i < nitems(armed) && due == NULL; i++) {
-			if (armed[i] != NULL && (long)(jiffies - armed[i]->expires) >= 0) {
-				due = armed[i];
-				armed[i] = NULL;
+		jiffies = lx_now_jiffies();
+		for (unsigned i = 0; i < nitems(armed); i++) {
+			if (armed[i] != NULL) {
+				long rem = (long)(armed[i]->expires - jiffies);
+				if (rem <= 0) {
+					if (due == NULL) {
+						due = armed[i];
+						armed[i] = NULL;
+					} else {
+						wait_ms = 0;
+					}
+				} else if ((unsigned long)rem < wait_ms) {
+					wait_ms = (unsigned long)rem;
+				}
 			}
 		}
-		for (unsigned i = 0; i < nitems(later) && work == NULL; i++) {
-			if (later[i].work != NULL && (long)(jiffies - later[i].when) >= 0) {
-				work = later[i].work;
-				queue = later[i].queue;
-				later[i].work = NULL;
+		for (unsigned i = 0; i < nitems(later); i++) {
+			if (later[i].work != NULL) {
+				long rem = (long)(later[i].when - jiffies);
+				if (rem <= 0) {
+					if (work == NULL) {
+						work = later[i].work;
+						queue = later[i].queue;
+						later[i].work = NULL;
+					} else {
+						wait_ms = 0;
+					}
+				} else if ((unsigned long)rem < wait_ms) {
+					wait_ms = (unsigned long)rem;
+				}
 			}
 		}
 		/*
@@ -297,6 +337,12 @@ ticker(void *argument)
 			printf("lx: work whose time has come finds its queue full: it will not be done\n");
 		}
 		firing = due;
+		if (due == NULL && work == NULL) {
+			if (wait_ms < 2) {
+				wait_ms = 2;
+			}
+			lx_os_sleep(&jiffies, (unsigned long long)wait_ms * 1000000ull);
+		}
 		lx_os_unlock();
 		/* (a timer that a part of the driver not built yet would have given its function has none) */
 		if (due != NULL && due->function_415 != NULL) {
@@ -353,9 +399,11 @@ linux_queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed
 		return (queued);
 	}
 	if (slot >= 0) {
+		jiffies = lx_now_jiffies();
 		later[slot].work = dwork;
 		later[slot].queue = wq;
 		later[slot].when = jiffies + delay;
+		lx_os_wakeup(&jiffies);
 	}
 	lx_os_unlock();
 	if (slot < 0) {
@@ -440,6 +488,7 @@ mod_timer(struct timer_list *timer, unsigned long expires)
 	timer->expires = expires;
 	if (slot >= 0) {
 		armed[slot] = timer;
+		lx_os_wakeup(&jiffies);
 	}
 	lx_os_unlock();
 	if (slot < 0) {

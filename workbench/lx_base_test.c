@@ -271,6 +271,8 @@ lx_os_sleep(const void *address __attribute__((unused)), unsigned long long nano
 void lx_os_wakeup(const void *address __attribute__((unused))) { pthread_cond_broadcast(&os_woken); }
 void lx_os_random(void *buffer, unsigned long size) { memset(buffer, 0x5a, size); }
 unsigned lx_os_option(const char *name __attribute__((unused))) { return 0; }
+unsigned lx_os_radio_model(void) { return 0; }
+int lx_os_display_is_on(void) { return 1; }
 
 int
 lx_os_firmware(const char *name __attribute__((unused)), const void **data __attribute__((unused)),

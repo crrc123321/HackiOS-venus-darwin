@@ -1,4 +1,6 @@
 
+extern bool darwin_display_is_on(void) __attribute__((weak));
+
 static bool venus_playback_muted;
 static uint32_t venus_playback_secs;
 static volatile bool venus_system_running, venus_pcm_running;
@@ -440,6 +442,8 @@ venus_system_pcm(uint16_t port, uint32_t backend_rate)
 	darwin_audio_set_sink("Venus stock protected output", darwin_sink);
 	say("sound: Venus stock PCM sink ready, asynchronous amplifier owner\n");
 	began = progress = now_us();
+	bool stream_paused = false, post_resume_startup = false;
+	__atomic_store_n(&venus_stream_paused, false, __ATOMIC_RELEASE);
 	while (!stopping && (!venus_playback_secs || now_us() - began < (uint64_t)venus_playback_secs * 1000000u)) {
 		uint64_t now = now_us();
 		uint32_t extra, next_generation;
@@ -453,22 +457,81 @@ venus_system_pcm(uint16_t port, uint32_t backend_rate)
 			    generation, muted, extra);
 		}
 		/* A writer on another CPU may publish a timestamp newer than this loop's snapshot. */
-		uint64_t sounded = last_sound_us;
+		uint64_t sounded = __atomic_load_n(&last_sound_us, __ATOMIC_ACQUIRE);
+		bool display_on = darwin_display_is_on == NULL || darwin_display_is_on();
+		uint64_t quiet_limit = display_on ? QUIET_BEFORE_OFF_US : QUIET_SCREEN_OFF_US;
 		/* Keep amps powered cleanly (muted) through the boot chime window so charging chime fires with haptic. */
-		bool boot_warm = (now - began < 35000000u) && (sounded == 0 || now - sounded < QUIET_BEFORE_OFF_US);
+		bool boot_warm = display_on && (now - began < 35000000u) && (sounded == 0 || now - sounded < quiet_limit);
 		bool want_active = boot_warm || (!venus_playback_muted && sounded != 0 &&
-		    (sounded > now || now - sounded < QUIET_BEFORE_OFF_US));
+		    (sounded > now || now - sounded < quiet_limit));
 		if (!darwin_speaker_cs35_output_status(&alive) || !alive) goto out;
 		darwin_speaker_cs35_output_request(want_active, output_extra, venus_playback_muted);
+
+		bool settled_silent = !want_active && !darwin_speaker_cs35_output_audible() && !boot_warm &&
+		    (sounded == 0 || (now > sounded && now - sounded >= quiet_limit + 1000000ull));
+		if (settled_silent) {
+			if (!stream_paused) {
+				/* Pause ASM/ADM silent PCM while keeping 24.576 MHz TDM BCLK intact for CS35L41. */
+				venus_stream_off();
+				pending = 0;
+				returned = 0;
+				stream_paused = true;
+				__atomic_store_n(&venus_stream_paused, true, __ATOMIC_RELEASE);
+				say("sound: Venus system PCM paused while silent\n");
+			}
+			uint64_t seen_sound = sounded;
+			assert_wait_timeout((event_t)&last_sound_us, THREAD_UNINT, 2000, NSEC_PER_MSEC);
+			if (stopping || __atomic_load_n(&last_sound_us, __ATOMIC_ACQUIRE) != seen_sound) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+			progress = now_us();
+			continue;
+		}
+		if (stream_paused) {
+			__atomic_store_n(&venus_stream_paused, false, __ATOMIC_RELEASE);
+			returned = 0;
+			pending = 0;
+			if (!venus_stream_on(port, backend_rate)) goto out;
+			for (unsigned p = 0; p < PERIODS; p++) {
+				period_fill_darwin(p);
+				if (!period_write(p)) goto out;
+				pending |= 1u << p;
+				submitted++;
+			}
+			startup_underflows = underflows;
+			/*
+			 * Invariant: ADSP ASM commonly emits one initial underflow right after venus_stream_on()
+			 * resumes from silent pause. Absorb underflows until the first resumed buffer completes,
+			 * otherwise the check below would permanently tear down the Venus PCM sink (no sound!).
+			 */
+			post_resume_startup = true;
+			progress = now_us();
+			stream_paused = false;
+			say("sound: Venus system PCM resumed\n");
+		}
+		uint32_t done_before = done;
 		if (!venus_system_refill(&pending, &submitted, &done, &progress, &startup_underflows)) goto out;
-		if (write_errors || (done != 0 && underflows > startup_underflows) || now_us() - progress > 1000000u) {
+		if (post_resume_startup && done != done_before) {
+			startup_underflows = underflows;
+			post_resume_startup = false;
+		}
+		if (write_errors || (done != 0 && !post_resume_startup && underflows > startup_underflows) ||
+		    now_us() - progress > 1000000u) {
 			say("sound: Venus system PCM lost progress, writes=%u underflows=%u/%u\n", write_errors, startup_underflows, underflows);
 			goto out;
 		}
-		sleep_ms(2);
+		assert_wait_timeout((event_t)&returned, THREAD_UNINT, 20, NSEC_PER_MSEC);
+		if (stopping || (returned & pending) != 0) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 	}
 	completed = true;
 out:
+	__atomic_store_n(&venus_stream_paused, false, __ATOMIC_RELEASE);
 	/* Detach under audio_lock before the ring or DMA ownership is released. */
 	darwin_audio_set_sink("nothing", NULL);
 	bool paused;

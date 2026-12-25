@@ -125,6 +125,7 @@ static uint32_t speed_bin;              /* which of the GPUs of this kind the fu
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
 static char last_write[96] = "nothing written";
 static bool quiet;                      /* repeating accesses that have been announced and seen to work: say nothing */
+static bool resume_silent;              /* suppress verbose step logs during fast runtime resume from slumber */
 
 /*
  * The kernel's log reaches the loader when a run is over, and a run that ends in a reset
@@ -134,7 +135,7 @@ static bool quiet;                      /* repeating accesses that have been ann
  */
 
 DARWIN_DEFINE_SAY(true)
-#define printf say
+#define printf(...) do { if (!resume_silent) { say(__VA_ARGS__); } } while (0)
 
 /* ---- register access ------------------------------------------------------------------------------- */
 
@@ -189,6 +190,9 @@ hold(bool single_access)
 static void
 announce(const char *what)
 {
+	if (quiet) {
+		return;
+	}
 	printf("adreno: step %u: %s\n", step, what);
 	hold(false);
 }
@@ -205,12 +209,16 @@ static volatile uint64_t watch_since;          /* mach_absolute_time() an access
 static volatile uint32_t watch_phys;
 static const char *volatile watch_name;
 static thread_call_t watch_call;
+static volatile bool watch_armed;
 
 static void
 watch_again(void)
 {
 	uint64_t interval;
 
+	if (watch_call == NULL || __atomic_exchange_n(&watch_armed, true, __ATOMIC_ACQ_REL)) {
+		return;
+	}
 	nanoseconds_to_absolutetime((uint64_t)WATCH_MS / 2 * NSEC_PER_MSEC, &interval);
 	thread_call_enter_delayed(watch_call, mach_absolute_time() + interval);
 }
@@ -222,6 +230,7 @@ watch_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 	const uint64_t since = watch_since, now = mach_absolute_time();
 	uint64_t ns = 0;
 
+	__atomic_store_n(&watch_armed, false, __ATOMIC_RELEASE);
 	if (since != 0 && now > since) {
 		absolutetime_to_nanoseconds(now - since, &ns);
 		if (ns >= (uint64_t)WATCH_MS * NSEC_PER_MSEC && told_phys != watch_phys) {
@@ -229,8 +238,8 @@ watch_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
 			printf("adreno: THE BUS HUNG: the access to %s at %#x has not come back in %llu ms (its block's clock is off?)\n",
 			    watch_name != NULL ? watch_name : "?", watch_phys, ns / NSEC_PER_MSEC);
 		}
+		watch_again();
 	}
-	watch_again();
 }
 
 /* an access to PHYS about to begin (NAME saying what), or (PHYS 0) the last one back; for the display driver too
@@ -246,12 +255,6 @@ darwin_mmio_watch(const char *name, uint32_t phys)
 static void
 watch(const char *name, uint32_t phys)
 {
-	if (watch_call == NULL) {
-		watch_call = thread_call_allocate_with_options(watch_tick, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
-		if (watch_call != NULL) {
-			watch_again();
-		}
-	}
 	if (phys == 0) {
 		watch_since = 0;
 		return;
@@ -259,6 +262,10 @@ watch(const char *name, uint32_t phys)
 	watch_name = name;
 	watch_phys = phys;
 	watch_since = mach_absolute_time();
+	if (watch_call == NULL) {
+		watch_call = thread_call_allocate_with_options(watch_tick, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
+	}
+	watch_again();
 }
 
 static uint32_t
@@ -772,6 +779,10 @@ static uint32_t gpu_irq_opt = 1;        /* boot-arg gpu_irq=0 falls back to poll
 static uint32_t gpu_llcc_opt = 1;       /* boot-arg gpu_llcc=0 disables SM8350 GPU LLCC SCID 12 programming */
 static uint32_t gpu_smmu_actlr_opt = 1; /* boot-arg gpu_smmu_actlr=0 skips QSMMUv500 ACTLR prefetch tuning */
 static uint32_t gpu_smmu_coherent_opt = 1; /* boot-arg gpu_smmu_coherent=0 forces full dc civac on SMMU page tables */
+static uint32_t gpu_hwcg_opt = 1;       /* boot-arg gpu_hwcg=0 disables Adreno 660 RBBM hardware clock gating */
+static uint32_t gpu_slumber_opt = 1;    /* boot-arg gpu_slumber=0 disables screen-off GX/GMU runtime slumber */
+static volatile bool gpu_suspended;     /* GX + GMU + RSCC suspended during screen-off; CX + SMMU + zap kept */
+extern bool darwin_display_is_on(void) __attribute__((weak));
 static uint32_t gpu_irq_intid;          /* GIC INTID = 32 + board->adreno.irq (332 on SM8350); 0: none */
 static bool     gpu_irq_attached;
 static int      gpu_fence_event;
@@ -1991,11 +2002,15 @@ step_gmu_start(void)
 	if (!cx_ready() || !gmu_space_is_on) {
 		return false;
 	}
-	hfi = (volatile struct hfi_table *)block_uncached(&gmu_hfi);
+	if (hfi == NULL) {
+		hfi = (volatile struct hfi_table *)block_uncached(&gmu_hfi);
+	}
 	if (hfi == NULL) {
 		printf("adreno: %u: the page for the messages is not in one piece\n", step);
 		return false;
 	}
+	/* Clear HFI header and ring pointers so a runtime resume from slumber starts with fresh queues. */
+	bzero((void *)(uintptr_t)hfi, sizeof(struct hfi_table));
 	hfi->words = sizeof(struct hfi_table) / 4;
 	hfi->first_queue = 6;
 	hfi->queue_words = sizeof(struct hfi_queue) / 4;
@@ -2956,6 +2971,10 @@ step_core_start(void)
 	put(&gpu, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 0);
 	put(&gpu, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
 	put(&gpu, "rb_dbg_eco_cntl", RB_DBG_ECO_CNTL, 0x04100000);     /* Mesa's value for this GPU */
+	if (gpu_hwcg_opt != 0 && gpu_profile != NULL && gpu_profile->chip_id == 0x06060001u) {
+		/* Enable Adreno 660 RBBM hardware clock gating (Linux a6xx_gpu.c: 0x8aa8aa82). */
+		put(&gpu, "rbbm_clock_cntl", RBBM_CLOCK_CNTL, 0x8aa8aa82u);
+	}
 	/*
 	 * adreno_blind=1: the command processor is started with its microcode at an address where
 	 * nothing is. All it can do then is ask the SMMU for it, and the SMMU's record of the refusal
@@ -2975,11 +2994,13 @@ step_core_start(void)
 	    "start the 3D core's command processor");
 	core_runs = true;
 	put(&gpu, "cp_sqe_cntl", CP_SQE_CNTL, 1);
-	sleep_ms(20);
-	printf("adreno: %u: alive after it; status %#x, interrupts %#x, command processor: fault %#x, interrupts %#x, "
-	    "protection %#x, ring read up to %u\n", step, rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS),
-	    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS),
-	    rd(gpu.base + CP_RB_RPTR));
+	sleep_ms(quiet ? 2 : 20);
+	if (!quiet) {
+		printf("adreno: %u: alive after it; status %#x, interrupts %#x, command processor: fault %#x, interrupts %#x, "
+		    "protection %#x, ring read up to %u\n", step, rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS),
+		    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS),
+		    rd(gpu.base + CP_RB_RPTR));
+	}
 	get(&smmu, "sgfsr", SMMU_SGFSR);
 	get(&smmu, "sgfsynr0", SMMU_SGFSR + 8);
 	get(&smmu, "sgfsynr1", SMMU_SGFSR + 12);
@@ -3300,6 +3321,7 @@ gpu_block_stop(void)
 	uint32_t slumber[3] = { 0, 0, 0 };
 	bool power_off = cx_ours;               /* (also where a step failed before the GMU had its memory: steps 5 to 12) */
 
+	__atomic_store_n(&gpu_suspended, false, __ATOMIC_RELEASE);
 	step = 0;
 	newest_step = ~0u;
 	if (core_runs && core_is_on && !gpu_gx_lost) {
@@ -3668,7 +3690,7 @@ darwin_adreno_core_mhz(void)
 {
 	uint32_t hz;
 
-	if (!gpu_kept || !core_is_on) {
+	if (!gpu_kept || !core_is_on || __atomic_load_n(&gpu_suspended, __ATOMIC_ACQUIRE)) {
 		return 0;
 	}
 	if (!clock_counter_usable) {
@@ -4259,6 +4281,114 @@ gx_on(const char *when)
  * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
  * full and the core is not reading it.
  */
+bool darwin_gpu_is_suspended(void);
+bool darwin_gpu_suspend(void);
+bool darwin_gpu_resume(void);
+
+bool
+darwin_gpu_is_suspended(void)
+{
+	return __atomic_load_n(&gpu_suspended, __ATOMIC_ACQUIRE);
+}
+
+/*
+ * Screen-off runtime GPU slumber (called under BoardGPU.cpp's gGPULock):
+ * collapses the 3D core GX GDSC (0 mV / 0 MHz), halts GMU CM3, and puts RSCC asleep
+ * (dropping GMU RPMh gfx/cx/mx votes) while keeping CX, SMMU client mappings, and
+ * the TrustZone zap shader intact for fast (~10 ms) resume on screen-on or submission.
+ */
+bool
+darwin_gpu_suspend(void)
+{
+	uint32_t slumber[3] = { 0, 0, 0 };
+
+	if (!gpu_slumber_opt || !gpu_kept || gpu_gx_lost || !core_runs || !core_is_on || !gmu_talks ||
+	    __atomic_load_n(&gpu_suspended, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	if (!darwin_gpu_done(gpu_fence)) {
+		return false;
+	}
+	for (unsigned i = 0; i < 200; i++) {
+		if ((rd(gpu.base + RBBM_STATUS) & ~1u) == 0 && rd(gpu.base + CP_RB_RPTR) == ring_at) {
+			break;
+		}
+		sleep_us(100);
+	}
+	if ((rd(gpu.base + RBBM_STATUS) & ~1u) != 0 || rd(gpu.base + CP_RB_RPTR) != ring_at) {
+		return false;
+	}
+	gpu_dvfs_stop();
+	adreno_irq_disable();
+	(void)core_bus_halt(false);
+
+	lck_mtx_lock(&hfi_lock);
+	wr(gmu.base + GMU_HOST2GMU_INTR_SET, 1u << 31);
+	core_is_on = false;
+	(void)hfi_send("runtime slumber", HFI_PREPARE_SLUMBER, slumber, 3);
+	(void)wait_for(&gmu, GMU_AO_GPU_CX_BUSY_STATUS, 1u << 23, 0, 100);
+	gmu_talks = false;
+	lck_mtx_unlock(&hfi_lock);
+
+	wr(gmu.base + GMU_CM3_SYSRESET, 1);
+	gmu_runs = false;
+	gx_off();
+	core_runs = false;
+
+	if (rsc_awake && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == 0xeaaae5a0) {
+		wr(gmu.base + GMU_RSCC_CONTROL_REQ, 1);
+		(void)wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100);
+		wr(gmu.base + GMU_RSCC_CONTROL_REQ, 0);
+		rsc_awake = false;
+	}
+	current_gpu_speed = 0;
+	core_khz = 0;
+	__atomic_store_n(&gpu_suspended, true, __ATOMIC_RELEASE);
+	darwin_tl("adreno: gpu: entered screen-off slumber (sptprac %#x, gx_gdscr %#x)\n",
+	    rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS), rd(gpucc.base + GPUCC_GX_GDSCR));
+	return true;
+}
+
+bool
+darwin_gpu_resume(void)
+{
+	if (!__atomic_load_n(&gpu_suspended, __ATOMIC_ACQUIRE)) {
+		return gpu_kept && !gpu_gx_lost;
+	}
+	if (!gpu_kept || gpu_gx_lost || !cx_ready()) {
+		return false;
+	}
+	quiet = true;
+	resume_silent = true;
+	step = 0;
+	newest_step = ~0u;
+	hfi_number = 0;
+	bzero((void *)core_ring.memory, CORE_RING_SIZE);
+	to_memory(core_ring.memory, CORE_RING_SIZE);
+	ring_at = ring_sent = 0;
+
+	if (!step_gmu_firmware() || !step_gmu_start() || !step_gmu_queues() || !step_core_power() ||
+	    !step_core_start() || !step_core_commands()) {
+		resume_silent = false;
+		darwin_tl("adreno: gpu: FAILED to resume from screen-off slumber (gmu_runs=%d gmu_talks=%d core_is_on=%d core_runs=%d)\n",
+		    gmu_runs ? 1 : 0, gmu_talks ? 1 : 0, core_is_on ? 1 : 0, core_runs ? 1 : 0);
+		gpu_gx_lost = true;
+		__atomic_store_n(&gpu_suspended, false, __ATOMIC_RELEASE);
+		return false;
+	}
+	bzero((void *)core_scratch.memory, 4096);
+	*(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT) = gpu_fence;
+	to_memory(core_scratch.memory, 4096);
+	gpu_timed = gpu_fence;
+	quiet = true;
+	__atomic_store_n(&gpu_suspended, false, __ATOMIC_RELEASE);
+	adreno_irq_enable();
+	gpu_dvfs_start();
+	resume_silent = false;
+	darwin_tl("adreno: gpu: resumed from slumber (%u MHz)\n", core_khz / 1000);
+	return true;
+}
+
 uint32_t
 darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
@@ -4269,6 +4399,9 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	}
 	wanted = 26 + 4 * count;
 
+	if (__atomic_load_n(&gpu_suspended, __ATOMIC_ACQUIRE) && !darwin_gpu_resume()) {
+		return 0;
+	}
 	/*
 	 * (the run is ending, or has given the GPU back: its core has no power, and a register of it would hang the bus. The
 	 * caller holds the lock darwin_gpu_stop() is called under, so what it sees here stays so until it lets go; a
@@ -4326,7 +4459,7 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 void
 darwin_gpu_ib(uint64_t ib[2])
 {
-	if (!gpu_kept || !gx_on("where the command processor is")) {
+	if (!gpu_kept || __atomic_load_n(&gpu_suspended, __ATOMIC_ACQUIRE) || !gx_on("where the command processor is")) {
 		ib[0] = ib[1] = 0;
 		return;
 	}
@@ -4617,7 +4750,8 @@ darwin_gpu_work_interval(uint32_t op, uint64_t deadline __unused)
 {
 	uint64_t now_ns = 0;
 
-	if ((op != 6u && op != 7u) || !gpu_kept || !gpu_dvfs_opt || gpu_dvfs_call == NULL || current_gpu_speed > 1) {
+	if ((op != 6u && op != 7u) || !gpu_kept || !gpu_dvfs_opt || gpu_dvfs_call == NULL ||
+	    __atomic_load_n(&gpu_suspended, __ATOMIC_ACQUIRE) || current_gpu_speed > 1) {
 		return;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
@@ -5373,10 +5507,12 @@ darwin_display_autorefresh_set(bool on)
 		wr(disp_intf.base + INTF_TEAR_AUTOREFRESH, cur & ~INTF_AUTOREFRESH_ENABLE);
 		dpu_dsb_sy();
 		autorefresh_paused = true;
+		darwin_tl("adreno: display autorefresh paused\n");
 	} else if (autorefresh_paused) {
 		wr(disp_intf.base + INTF_TEAR_AUTOREFRESH, autorefresh_saved);
 		dpu_dsb_sy();
 		autorefresh_paused = false;
+		darwin_tl("adreno: display autorefresh resumed\n");
 	}
 }
 
@@ -5386,7 +5522,7 @@ darwin_display_flip_scaled(uint64_t iova_addr, uint32_t src_w, uint32_t src_h, u
 	static uint32_t cur_w, cur_h, cur_stride;
 	static bool cur_scaled, logged_scaled;
 
-	if (autorefresh_paused) {
+	if (autorefresh_paused && (darwin_display_is_on == NULL || darwin_display_is_on())) {
 		darwin_display_autorefresh_set(true);
 	}
 	if (!flip_ready || iova_addr == 0 || (iova_addr >> 32) != 0 || (iova_addr & 63) != 0) {
@@ -5601,6 +5737,8 @@ darwin_adreno_init(void)
 	PE_parse_boot_argn("gpu_llcc", &gpu_llcc_opt, sizeof(gpu_llcc_opt));
 	PE_parse_boot_argn("gpu_smmu_actlr", &gpu_smmu_actlr_opt, sizeof(gpu_smmu_actlr_opt));
 	PE_parse_boot_argn("gpu_smmu_coherent", &gpu_smmu_coherent_opt, sizeof(gpu_smmu_coherent_opt));
+	PE_parse_boot_argn("gpu_hwcg", &gpu_hwcg_opt, sizeof(gpu_hwcg_opt));
+	PE_parse_boot_argn("gpu_slumber", &gpu_slumber_opt, sizeof(gpu_slumber_opt));
 	for (newest_step = last_step; newest_step > 0 && (skip_steps & 1u << newest_step); newest_step--) {
 	}
 

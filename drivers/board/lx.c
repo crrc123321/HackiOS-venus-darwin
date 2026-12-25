@@ -286,12 +286,20 @@ lx_os_option(const char *name)
 	return darwin_wifi_option(name);
 }
 
+extern bool darwin_display_is_on(void) __attribute__((weak));
+
 unsigned
 lx_os_radio_model(void)
 {
 	const struct darwin_board *board = darwin_board();
 
 	return board != NULL ? board->wifi.radio_model : 0;     /* the board's wifi { } radio_model */
+}
+
+int
+lx_os_display_is_on(void)
+{
+	return darwin_display_is_on == NULL || darwin_display_is_on() ? 1 : 0;
 }
 
 int

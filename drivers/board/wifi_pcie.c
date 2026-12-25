@@ -1239,6 +1239,7 @@ static void driver_wait(void) {
     lck_mtx_unlock(&wifi_pcie_wait_lock);
 }
 static void driver_worker(void *unused __unused, wait_result_t wr __unused) {
+    extern bool darwin_display_is_on(void) __attribute__((weak));
     uint32_t idle_us = 1000;
     uint64_t active_span;
 
@@ -1265,11 +1266,17 @@ static void driver_worker(void *unused __unused, wait_result_t wr __unused) {
             kfree_data(packet, sizeof(*packet) + packet->length);
         }
         darwin_wifi_pcie_qrtr_poll();
+        /* Back off MHI polling from 20 ms (screen-on) to 100 ms (screen-off) so idle dark sleep stays deep. */
+        uint32_t max_idle_us = (darwin_display_is_on != NULL && !darwin_display_is_on()) ? 100000u : 20000u;
         if (busy) {
             __atomic_store_n(&driver_active_until, mach_absolute_time() + active_span, __ATOMIC_RELEASE);
             idle_us = 1000;
         } else if (mach_absolute_time() >= __atomic_load_n(&driver_active_until, __ATOMIC_ACQUIRE)) {
-            idle_us = idle_us < 20000 ? (idle_us * 2 > 20000 ? 20000 : idle_us * 2) : 20000;
+            if (idle_us > max_idle_us) {
+                idle_us = max_idle_us;
+            } else if (idle_us < max_idle_us) {
+                idle_us = idle_us * 2 > max_idle_us ? max_idle_us : idle_us * 2;
+            }
         } else {
             idle_us = 1000;
         }

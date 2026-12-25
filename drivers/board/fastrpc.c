@@ -33,6 +33,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/vm_param.h>
@@ -418,7 +419,8 @@ darwin_fastrpc_input(const uint8_t *data, uint32_t length)
 		frpc.answer_context = context;
 		frpc.answers++;
 		__asm__ volatile ("dmb ish");
-		frpc.answered = true;
+		__atomic_store_n(&frpc.answered, true, __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&frpc.answered);
 	} else if (frpc.strays++ < 8) {
 		tell("fastrpc: an answer for context %#llx (value %d) while %#llx is outstanding\n", context, value, frpc.context);
 	}
@@ -483,11 +485,17 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 	if (error != 0) {
 		return error;
 	}
-	while (!frpc.answered) {
-		if (!frpc.wanted || !frpc_transport->open()) {
+	while (!__atomic_load_n(&frpc.answered, __ATOMIC_ACQUIRE)) {
+		if (!__atomic_load_n(&frpc.wanted, __ATOMIC_ACQUIRE) || !frpc_transport->open()) {
 			return ECANCELED;
 		}
-		sleep_ms(1);
+		assert_wait_timeout((event_t)&frpc.answered, THREAD_UNINT, 2000, NSEC_PER_MSEC);
+		if (__atomic_load_n(&frpc.answered, __ATOMIC_ACQUIRE) ||
+		    !__atomic_load_n(&frpc.wanted, __ATOMIC_ACQUIRE) || !frpc_transport->open()) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 	}
 	flush(pool, at);
 	for (uint32_t i = SCALARS_IN(scalars); i < n; i++) {
@@ -1276,6 +1284,8 @@ out:
 	thread_terminate(current_thread());
 }
 
+extern void thread_set_thread_name(thread_t thread, const char *name);
+
 void
 darwin_fastrpc_up(const struct darwin_fastrpc_ops *transport)
 {
@@ -1292,6 +1302,7 @@ darwin_fastrpc_up(const struct darwin_fastrpc_ops *transport)
 		frpc.runs = false;
 		return;
 	}
+	thread_set_thread_name(thread, "fastrpc");
 	thread_deallocate(thread);
 }
 
@@ -1304,7 +1315,8 @@ darwin_fastrpc_dsp_up(void)
 void
 darwin_fastrpc_dsp_down(void)
 {
-	frpc.wanted = false;
+	__atomic_store_n(&frpc.wanted, false, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&frpc.answered);
 	for (unsigned ms = 0; ms < 2000 && frpc.runs; ms += 10) {
 		sleep_ms(10);
 	}

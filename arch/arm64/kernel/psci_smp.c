@@ -175,6 +175,7 @@ extern uint64_t gic_cpu_resume_count;
 
 #if !defined(DARWIN_HOST_TEST)
 #include <kern/simple_lock.h>
+extern bool darwin_timebase_24;
 static decl_simple_lock_data(, bc_lock);
 static uint64_t bc_deadline[MAX_CPUS];
 static uint64_t bc_earliest = UINT64_MAX;
@@ -183,13 +184,12 @@ static uint64_t bc_min_residency;
 static void
 psci_bc_init(void)
 {
-	uint64_t freq = __builtin_arm_rsr64("CNTFRQ_EL0");
-
 	for (int c = 0; c < MAX_CPUS; c++) {
 		bc_deadline[c] = UINT64_MAX;
 	}
 	simple_lock_init(&bc_lock, 0);
-	bc_min_residency = freq * 5 / 1000;     /* >= 5 ms matches phone.dts min-residency-us */
+	/* True 5 ms in mach_absolute_time() ticks (24 MHz when tb24=1 -> 120000 ticks, >= A78/X1 4.488 ms). */
+	nanoseconds_to_absolutetime(5ULL * NSEC_PER_MSEC, &bc_min_residency);
 }
 
 uint64_t
@@ -302,21 +302,35 @@ psci_smp_cpu_idle(void)
 				return;
 			}
 		} else {
-			/* Boot CPU handles WFI + acts as broadcast timer for sleeping secondary cores. */
+			/*
+			 * Boot CPU handles WFI + acts as broadcast timer for sleeping secondary cores.
+			 * Convert `soonest` from 24 MHz mach_absolute_time() ticks to raw hardware CNTV
+			 * (19.2 MHz on SM8350) using the exact inverse of ml_set_decrementer().
+			 */
 			uint64_t soonest = psci_smp_wake_expired();
 			uint64_t orig_cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
 			uint64_t orig_ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
+			bool armed_bc = false;
 
-			if (soonest != UINT64_MAX && (cdp->rtcPop == UINT64_MAX || soonest < orig_cval)) {
-				__builtin_arm_wsr64("CNTV_CVAL_EL0", soonest);
-				__builtin_arm_wsr64("CNTV_CTL_EL0", 1);
-				__builtin_arm_isb(ISB_SY);
-				__builtin_arm_wfi();
+			if (soonest != UINT64_MAX) {
+				uint64_t now_tb = ml_get_timebase();
+				uint64_t hw_now = __builtin_arm_rsr64("CNTVCT_EL0");
+				uint64_t delta_tb = (soonest > now_tb) ? (soonest - now_tb) : 0;
+				uint64_t delta_hw = darwin_timebase_24 ? ((delta_tb * 4 + 4) / 5) : delta_tb;
+				uint64_t target_cval = hw_now + delta_hw;
+
+				if (cdp->rtcPop == UINT64_MAX || (orig_ctl & 1) == 0 || target_cval < orig_cval) {
+					__builtin_arm_wsr64("CNTV_CVAL_EL0", target_cval);
+					__builtin_arm_wsr64("CNTV_CTL_EL0", 1);
+					__builtin_arm_isb(ISB_SY);
+					armed_bc = true;
+				}
+			}
+			__builtin_arm_wfi();
+			if (armed_bc) {
 				__builtin_arm_wsr64("CNTV_CVAL_EL0", orig_cval);
 				__builtin_arm_wsr64("CNTV_CTL_EL0", orig_ctl);
 				__builtin_arm_isb(ISB_SY);
-			} else {
-				__builtin_arm_wfi();
 			}
 			(void)psci_smp_wake_expired();
 			return;

@@ -1310,6 +1310,7 @@ ufs_workers_start(void)
 		thread_t thread;
 
 		if (kernel_thread_start(ufs_worker, NULL, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "ufs-worker");
 			thread_deallocate(thread);
 			started++;
 		}
@@ -2201,6 +2202,7 @@ ufs_watch_start(void)
 		return;
 	}
 	if (kernel_thread_start(ufs_watch_loader, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "ufs-watch-loader");
 		thread_deallocate(thread);
 		printf("ufs: the loader's loop is watched (%llu passes so far)\n", ufs_watch->beats);
 	}
@@ -2429,6 +2431,7 @@ darwin_ufs_init(void)
 		thread_t thread;
 
 		if (kernel_thread_start(ufs_check, NULL, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "ufs-check");
 			thread_deallocate(thread);
 		}
 	}
@@ -2443,6 +2446,7 @@ darwin_ufs_init(void)
 
 			if (kernel_thread_start(ufs_raw_log_thread, NULL, &raw_thread) == KERN_SUCCESS) {
 				raw_log_started = true;
+				thread_set_thread_name(raw_thread, "ufs-raw-log");
 				thread_deallocate(raw_thread);
 			}
 		} else {

@@ -31,6 +31,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
@@ -94,7 +95,24 @@ static const struct {
 /* what streams: the sensors' users say (kern.darwin.sensors_wanted); the orientation and the brightness at the start */
 static volatile uint32_t wanted = 1u << DARWIN_MOTION_ACCEL | 1u << DARWIN_MOTION_LIGHT | 1u << DARWIN_MOTION_STEPS |
     1u << DARWIN_MOTION_PICKUP;
+static volatile bool ssc_display_on = true;
+static volatile uint32_t ssc_wake_gen;
 static uint32_t active;                 /* what streams now (follow_wanted()); a single-shot sensor's bit is cleared when it fires */
+
+static void
+ssc_wake(void)
+{
+	__atomic_add_fetch(&ssc_wake_gen, 1u, __ATOMIC_SEQ_CST);
+	thread_wakeup((event_t)&ssc_wake_gen);
+}
+
+void darwin_ssc_display_power(bool on);
+void
+darwin_ssc_display_power(bool on)
+{
+	__atomic_store_n(&ssc_display_on, on, __ATOMIC_RELEASE);
+	ssc_wake();
+}
 static uint32_t single_shot;            /* the sensors whose stream type (attribute 16) is 2: one event, then off */
 
 static struct {
@@ -1018,7 +1036,11 @@ follow_wanted(uint32_t *now_active)
 {
 	uint32_t *active_bits = now_active;
 
-	uint32_t want = wanted;
+	uint32_t want = __atomic_load_n(&wanted, __ATOMIC_ACQUIRE);
+	if (!__atomic_load_n(&ssc_display_on, __ATOMIC_ACQUIRE)) {
+		/* Screen off: stop 50 Hz accel/gyro/mag/fusion & ALS on SLPI; keep only on-change steps & pickup wake. */
+		want &= (1u << DARWIN_MOTION_STEPS) | (1u << DARWIN_MOTION_PICKUP);
+	}
 	if (want & (1u << DARWIN_MOTION_GYRO)) {
 		want |= 1u << SSC_FUSION_GAME_RV;
 	}
@@ -1107,7 +1129,18 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 			say_state(last_said == 0 ? "the first word" : "now");
 			last_said = now_ns();
 		}
-		sleep_ms(100);
+		{
+			bool disp_on = __atomic_load_n(&ssc_display_on, __ATOMIC_ACQUIRE);
+			uint32_t wait_ms = (found < SSC_ALL_SENSORS && round < 36) ? 1000u : (disp_on ? 1000u : 5000u);
+			uint32_t seen_wake = __atomic_load_n(&ssc_wake_gen, __ATOMIC_ACQUIRE);
+
+			assert_wait_timeout((event_t)&ssc_wake_gen, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+			if (!ssc.wanted || __atomic_load_n(&ssc_wake_gen, __ATOMIC_ACQUIRE) != seen_wake) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		}
 	}
 	for (unsigned s = 0; s < SSC_ALL_SENSORS && ssc.peer != 0; s++) {
 		if ((active >> s) & 1) {
@@ -1119,6 +1152,8 @@ out:
 	ssc.runs = false;
 	thread_terminate(current_thread());
 }
+
+extern void thread_set_thread_name(thread_t thread, const char *name);
 
 void
 darwin_ssc_dsp_up(const struct darwin_qrtr_ops *transport)
@@ -1145,6 +1180,7 @@ darwin_ssc_dsp_up(const struct darwin_qrtr_ops *transport)
 		ssc.runs = false;
 		return;
 	}
+	thread_set_thread_name(thread, "ssc-hub");
 	thread_deallocate(thread);
 }
 
@@ -1155,6 +1191,7 @@ darwin_ssc_dsp_down(void)
 		return;
 	}
 	ssc.wanted = false;
+	ssc_wake();
 	for (unsigned ms = 0; ms < 2000 && ssc.runs; ms += 10) {
 		sleep_ms(10);
 	}
@@ -1192,7 +1229,8 @@ sysctl_sensors_wanted SYSCTL_HANDLER_ARGS
 	if (value < 0 || value >= (1 << DARWIN_MOTION_SENSORS)) {
 		return EINVAL;
 	}
-	wanted = (uint32_t)value;
+	__atomic_store_n(&wanted, (uint32_t)value, __ATOMIC_RELEASE);
+	ssc_wake();
 	return 0;
 }
 

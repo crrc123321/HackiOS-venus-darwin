@@ -249,17 +249,26 @@ gic_v3_spi_unmask(uint32_t intid)
 }
 
 /*
- * Prefer the lowest online CPU (CPU 0, little cluster on SM8350 / Cluster 0 on big.LITTLE) for
- * SPI routing so external interrupts (GPU, Wi-Fi, BT UART) do not keep waking the boot Prime core
- * (bootcpu=7) out of deep idle. Falls back to the calling CPU if no lower CPU is online yet.
+ * Prefer the online CPU with the lowest physical MPIDR (little cluster, Cortex-A55 on SM8350)
+ * for SPI routing so external interrupts (GPU, touch, Wi-Fi) do not keep waking the boot Prime
+ * core (bootcpu=7 -> logical CPU 0, MPIDR 0x700) out of idle. Falls back to the calling CPU if
+ * none is online yet.
  */
 static uint64_t
 gic_spi_default_route(void)
 {
+	uint64_t best = UINT64_MAX;
+
 	for (int i = 0; i < MAX_CPUS; i++) {
 		if (os_atomic_load(&gic_cpu_up[i], acquire) && gicr_cpu_base[i] != 0) {
-			return gic_cpu_mpidr[i];
+			uint64_t mpidr = gic_cpu_mpidr[i];
+			if (mpidr < best) {
+				best = mpidr;
+			}
 		}
+	}
+	if (best != UINT64_MAX) {
+		return best;
 	}
 	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
 	return (mpidr & 0xff00000000ull) | (mpidr & 0xffffffull);
@@ -661,16 +670,16 @@ gic_v3_irq_cpu_init(void)
 	os_atomic_store(&gic_cpu_up[cpu], true, release);
 
 	/*
-	 * When CPU 0 (little cluster) finishes bring-up after bootcpu=7, migrate any SPIs attached
-	 * earlier during boot off the Prime core so it can enter deep idle cleanly.
+	 * When a lower-MPIDR CPU (e.g. little cluster A55 after bootcpu=7 Prime X1) finishes bring-up,
+	 * migrate any SPIs attached earlier during boot off the Prime core so it can stay idle.
 	 */
-	if (cpu == 0 && gicd_base != 0) {
-		uint64_t route0 = gic_cpu_mpidr[0];
+	if (gicd_base != 0 && gic_spi_default_route() == gic_cpu_mpidr[cpu]) {
+		uint64_t route = gic_cpu_mpidr[cpu];
 		simple_lock(&gic_spi_lock, LCK_GRP_NULL);
 		for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
 			uint32_t id = gic_spi[i].intid;
 			if (id >= GIC_INTID_SPI_MIN && id < GIC_INTID_SPURIOUS_MIN) {
-				*(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) = route0;
+				*(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) = route;
 			}
 		}
 		simple_unlock(&gic_spi_lock);

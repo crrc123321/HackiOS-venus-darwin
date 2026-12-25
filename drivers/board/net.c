@@ -316,7 +316,19 @@ net_thread(void *parameter, __unused wait_result_t result)
 	unsigned quiet = 0;
 
 	for (unsigned tick = 1;; tick++) {
-		quiet = n->link->poll != NULL && n->link->poll() ? 0 : quiet + 1;
+		if (n->link->poll == NULL) {
+			/* Event/IRQ/ring-driven link: no RX polling needed; sleep 60 s between stats checks. */
+			delay_for_interval(60000, NSEC_PER_MSEC);
+			total = n->count.sent + n->count.received + n->count.dropped_out + n->count.dropped_in;
+			if (total != said) {
+				said = total;
+				printf("net: en%u so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
+				    n->unit, n->count.sent, n->count.sent_bytes, n->count.received, n->count.received_bytes,
+				    n->count.dropped_out, n->count.dropped_in);
+			}
+			continue;
+		}
+		quiet = n->link->poll() ? 0 : quiet + 1;
 		/* about once a minute, if anything has moved since */
 		total = n->count.sent + n->count.received + n->count.dropped_out + n->count.dropped_in;
 		if (tick % 8192 == 0 && total != said) {
@@ -420,7 +432,10 @@ darwin_net_attach(const struct darwin_net_link *link)
 		printf("net: en%u attached on %s, address %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", unit, link->name, address[0],
 		    address[1], address[2], address[3], address[4], address[5], n->up ? "up" : "down");
 	}
+extern void thread_set_thread_name(thread_t thread, const char *name);
+
 	if (kernel_thread_start(net_thread, n, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "net-en0");
 		thread_deallocate(thread);
 	} else {
 		/* (the interface stays, as Darwin has it; but nothing will ever be received on it: said, and its link down) */

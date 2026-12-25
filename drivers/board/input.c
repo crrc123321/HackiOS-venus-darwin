@@ -178,13 +178,16 @@ count_fingers(uint32_t type, uint32_t finger)
 }
 
 extern void darwin_cpufreq_hint(void);         /* board/cpufreq.c */
+extern bool darwin_display_is_on(void) __attribute__((weak));
 
 static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
 {
 	struct darwin_touch *t;
 
-	darwin_cpufreq_hint();          /* (the interface is about to move: board/cpufreq.c GOV_HINT_MS) */
+	if (darwin_display_is_on == NULL || darwin_display_is_on()) {
+		darwin_cpufreq_hint();          /* (the interface is about to move: board/cpufreq.c GOV_HINT_MS) */
+	}
 
 	lck_mtx_lock(&touch_lock);
 	if (touch_tail - touch_head == TOUCH_QUEUE) {

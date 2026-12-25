@@ -556,6 +556,19 @@ bl_curve_lux(uint32_t millilux)
 }
 
 extern void darwin_display_autorefresh_set(bool on) __attribute__((weak));
+extern void darwin_touch_display_power(bool on) __attribute__((weak));
+extern void darwin_fb_display_power(bool on) __attribute__((weak));
+extern void darwin_cpufreq_display_power(bool on) __attribute__((weak));
+extern void darwin_ddr_display_power(bool on) __attribute__((weak));
+extern void darwin_ssc_display_power(bool on) __attribute__((weak));
+extern void darwin_gpu_display_power(bool on) __attribute__((weak));
+
+bool darwin_display_is_on(void);
+bool
+darwin_display_is_on(void)
+{
+	return __atomic_load_n(&power, __ATOMIC_ACQUIRE) != 0;
+}
 
 static void
 bl_thread(__unused void *argument, __unused wait_result_t result)
@@ -604,14 +617,28 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 				}
 			}
 			behind = true;
-			if (dark && !refresh_paused && darwin_display_autorefresh_set != NULL) {
+			if (dark && !refresh_paused) {
 				uint64_t elapsed = mach_absolute_time() - dark_at;
 				if (elapsed >= dark_wait_span) {
-					darwin_display_autorefresh_set(false);
+					if (darwin_display_autorefresh_set != NULL) {
+						darwin_display_autorefresh_set(false);
+					}
+					if (darwin_fb_display_power != NULL) {
+						darwin_fb_display_power(false);
+					}
+					if (darwin_cpufreq_display_power != NULL) {
+						darwin_cpufreq_display_power(false);
+					}
+					if (darwin_ddr_display_power != NULL) {
+						darwin_ddr_display_power(false);
+					}
+					if (darwin_gpu_display_power != NULL) {
+						darwin_gpu_display_power(false);
+					}
 					refresh_paused = true;
 				}
 			}
-			if (dark && !refresh_paused && darwin_display_autorefresh_set != NULL) {
+			if (dark && !refresh_paused) {
 				uint64_t elapsed = mach_absolute_time() - dark_at;
 				uint64_t remain_ns = 0;
 				absolutetime_to_nanoseconds(elapsed < dark_wait_span ? dark_wait_span - elapsed : 0, &remain_ns);
@@ -739,7 +766,7 @@ darwin_als_report(uint32_t millilux, const char *source)
 {
 	ambient_mlx = millilux;
 	ambient_source = source;
-	if (automatic) {
+	if (automatic && __atomic_load_n(&power, __ATOMIC_ACQUIRE) != 0) {
 		bl_poke();
 	}
 }
@@ -747,8 +774,6 @@ darwin_als_report(uint32_t millilux, const char *source)
 /* ---- sysctl hw.backlight ------------------------------------------------------------------------ */
 
 SYSCTL_NODE(_hw, OID_AUTO, backlight, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the panel's light");
-
-extern void darwin_touch_display_power(bool on) __attribute__((weak));
 
 static int
 sysctl_level SYSCTL_HANDLER_ARGS
@@ -775,9 +800,44 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		}
 		automatic = value;
 	} else if (arg1 == &power) {
-		power = value > 2 ? 1 : value;
-		if (darwin_touch_display_power != NULL) {
-			darwin_touch_display_power(power != 0);
+		uint32_t next_power = value > 2 ? 1 : value;
+		bool was_on = __atomic_load_n(&power, __ATOMIC_ACQUIRE) != 0;
+		bool now_on = next_power != 0;
+
+		__atomic_store_n(&power, next_power, __ATOMIC_RELEASE);
+		if (now_on != was_on) {
+			if (now_on) {
+				/* Wake memory, CPU, GPU, display scanout, VSync, touch and sensors immediately on screen-on. */
+				if (darwin_ddr_display_power != NULL) {
+					darwin_ddr_display_power(true);
+				}
+				if (darwin_cpufreq_display_power != NULL) {
+					darwin_cpufreq_display_power(true);
+				}
+				if (darwin_gpu_display_power != NULL) {
+					darwin_gpu_display_power(true);
+				}
+				if (darwin_display_autorefresh_set != NULL) {
+					darwin_display_autorefresh_set(true);
+				}
+				if (darwin_fb_display_power != NULL) {
+					darwin_fb_display_power(true);
+				}
+				if (darwin_touch_display_power != NULL) {
+					darwin_touch_display_power(true);
+				}
+				if (darwin_ssc_display_power != NULL) {
+					darwin_ssc_display_power(true);
+				}
+			} else {
+				/* Touch and SLPI high-rate sensors gate immediately; VSync/DDR/CPU/GPU sleep after dark fade. */
+				if (darwin_touch_display_power != NULL) {
+					darwin_touch_display_power(false);
+				}
+				if (darwin_ssc_display_power != NULL) {
+					darwin_ssc_display_power(false);
+				}
+			}
 		}
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;

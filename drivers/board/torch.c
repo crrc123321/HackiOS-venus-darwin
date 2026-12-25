@@ -65,6 +65,7 @@
  * drivers/thermal/qcom/qcom-spmi-temp-alarm.c.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -571,8 +572,9 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if ((error = uiomove((caddr_t)&value, sizeof(value), uio)) != 0) {
 			return error;
 		}
-		wanted = value > 1000 ? 1000 : value;
+		__atomic_store_n(&wanted, value > 1000 ? 1000 : value, __ATOMIC_RELEASE);
 		asked++;
+		thread_wakeup((event_t)&wanted);
 	}
 	return 0;
 }
@@ -704,7 +706,17 @@ serve(void)
 			}
 		}
 		__atomic_store_n(&writing, false, __ATOMIC_SEQ_CST);
-		wait_ms(20);
+		if (applied == 0 && __atomic_load_n(&wanted, __ATOMIC_ACQUIRE) == 0) {
+			assert_wait((event_t)&wanted, THREAD_UNINT);
+			if (__atomic_load_n(&wanted, __ATOMIC_ACQUIRE) != 0 ||
+			    __atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		} else {
+			wait_ms(20);
+		}
 	}
 	if (lit && !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 		(void)dark();
@@ -839,6 +851,7 @@ darwin_torch_init(void)
 	alarm.id = darwin_board()->torch.temp_alarm;
 	level = level > 3 ? 3 : level;
 	if (kernel_thread_start(torch_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "torch");
 		thread_deallocate(thread);
 	}
 }
@@ -853,6 +866,7 @@ darwin_torch_quiesce(void)
 		return;
 	}
 	__atomic_store_n(&leaving, true, __ATOMIC_SEQ_CST);
+	thread_wakeup((event_t)&wanted);
 	for (unsigned i = 0; i < 100 && __atomic_load_n(&writing, __ATOMIC_SEQ_CST); i++) {
 		wait_ms(1);             /* (the thread finishing what it writes: 100 ms at most, a stopped CPU's never ends) */
 	}

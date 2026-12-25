@@ -4943,6 +4943,7 @@ darwin_camera_init(void)
 	}
 	darwin_thread_started = true;
 	if (kernel_thread_start(camera_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "camera");
 		thread_deallocate(thread);
 	} else {
 		darwin_thread_started = false;

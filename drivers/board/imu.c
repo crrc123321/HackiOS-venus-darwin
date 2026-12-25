@@ -1007,6 +1007,7 @@ darwin_imu_init(void)
 	}
 	gyro_scale = sensor_gyro_scale(chip->gyro_udps_per_count(chip->gyro_range));
 	if (kernel_thread_start(imu_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "imu");
 		thread_deallocate(thread);
 	}
 }

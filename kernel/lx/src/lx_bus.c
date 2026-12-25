@@ -219,14 +219,16 @@ said_write(u32 offset, u32 value)
 {
 	static struct {
 		u32 offset, value;
-	} pointers[24];				/* while the copy engines are looked at: what each pointer was moved to last */
+		bool used;
+	} pointers[64];				/* while the copy engines are looked at: what each pointer was moved to last (QCA6490 uses 30 shadow regs) */
 	static unsigned row;
 
 	if (bus.looks) {
 		for (unsigned i = 0; i < nitems(pointers); i++) {
-			if (pointers[i].offset == offset || pointers[i].offset == 0) {
-				bool moved = pointers[i].offset == 0 || pointers[i].value != value;
+			if (!pointers[i].used || pointers[i].offset == offset) {
+				bool moved = !pointers[i].used || pointers[i].value != value;
 
+				pointers[i].used = true;
 				pointers[i].offset = offset;
 				pointers[i].value = value;
 				bus.same += !moved;
@@ -332,7 +334,7 @@ errors_say(struct ath11k_base *ab)
 void
 lx_bus_poke(void)
 {
-	unsigned long long until = lx_os_nanoseconds() + 150000000ull;
+	unsigned long long until = lx_os_nanoseconds() + 40000000ull;
 
 	lx_os_lock();
 	if (until > bus.active_until) {
@@ -350,10 +352,10 @@ bus_looks(void *argument)
 	unsigned long long said = lx_os_nanoseconds(), every = 120000000000ull;
 	unsigned idle_ms = 1;
 
-	bus.active_until = said + 150000000ull;
+	bus.active_until = said + 40000000ull;
 	bus.looks = true;
 	while (bus.looking) {
-		bool more = false, busy = false;
+		bool more = false, dp_busy = false;
 		unsigned seen_wakes = bus.wakes;
 		unsigned moved_before = bus.writes - bus.same;
 
@@ -374,29 +376,49 @@ bus_looks(void *argument)
 		for (unsigned i = 0; i < ab->hw_params.ce_count; i++) {
 			ath11k_ce_per_engine_service(ab, i);
 		}
-		for (unsigned i = 0; bus.data && i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
-			int done = ath11k_dp_service_srng(ab, &ab->ext_irq_grp[i], DATA_BUDGET);
+		{
+			const struct ath11k_hw_ring_mask *mask = ab->hw_params.ring_mask;
 
-			if (done > 0) {
-				busy = true;
+			for (unsigned i = 0; bus.data && i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
+				if (mask != NULL &&
+				    !mask->tx[i] && !mask->rx[i] && !mask->rx_err[i] &&
+				    !mask->rx_wbm_rel[i] && !mask->reo_status[i] &&
+				    !mask->rxdma2host[i] && !mask->host2rxdma[i] &&
+				    (!ab->hw_params.supports_monitor || !mask->rx_mon_status[i])) {
+					continue;
+				}
+				int done = ath11k_dp_service_srng(ab, &ab->ext_irq_grp[i], DATA_BUDGET);
+
+				if (done > 0) {
+					dp_busy = true;
+				}
+				more |= done >= DATA_BUDGET;
+				bus.late += bus.irq && done > 0;
 			}
-			more |= done >= DATA_BUDGET;
-			bus.late += bus.irq && done > 0;
 		}
 		if (bus.irq) {
 			mutex_unlock(&bus.service);
 		}
-		if ((bus.writes - bus.same) != moved_before) {
-			busy = true;
-		}
 		if (!more) {
 			unsigned long long now = lx_os_nanoseconds();
+			int disp_on = lx_os_display_is_on();
+			unsigned max_idle_ms = disp_on ? 15 : 100;
+			unsigned long long hold_ns = disp_on ? 40000000ull : 10000000ull;
+			/*
+			 * While screen is off, periodic 102.4 ms AP beacons on CE2 should not drag the poller
+			 * back to 1 kHz; only data-path frames (dp_busy) or outbound TX (bus.wakes) boost it.
+			 */
+			bool busy = dp_busy || (disp_on && (bus.writes - bus.same) != moved_before);
 
 			if (busy) {
-				bus.active_until = now + 150000000ull;
+				bus.active_until = now + hold_ns;
 				idle_ms = 1;
 			} else if (now >= bus.active_until) {
-				idle_ms = idle_ms < 15 ? (idle_ms * 2 > 15 ? 15 : idle_ms * 2) : 15;
+				if (idle_ms > max_idle_ms) {
+					idle_ms = max_idle_ms;
+				} else if (idle_ms < max_idle_ms) {
+					idle_ms = idle_ms * 2 > max_idle_ms ? max_idle_ms : idle_ms * 2;
+				}
 			} else {
 				idle_ms = 1;
 			}

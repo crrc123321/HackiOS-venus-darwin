@@ -1176,12 +1176,37 @@ apfs_w_queues_full(struct apfs_w *w)
 			continue;
 		}
 		/*
-		 * What the commit adds itself: the internal pool's queue a block for every chunk bitmap and chunk-info
-		 * block it moves; the main queue the old blocks of what is written anew (a margin). The main queue's tree
-		 * is kept to half its limit.
+		 * What the commit adds itself: the internal pool's queue a block for every dirty chunk bitmap and
+		 * chunk-info block it actually moves (not the entire container's chunk_count, which on large volumes
+		 * exceeds sfq_tree_node_limit even for an empty transaction); the main queue the old blocks of what
+		 * is written anew (a margin). The main queue's tree is kept to half its limit.
 		 */
-		extra = q == APFS_SFQ_IP ? w->chunk_count + w->cib_count + 8 : 512;
+		if (q == APFS_SFQ_IP) {
+			uint64_t dirty_bm = 0, dirty_cib = 0, move_cib;
+
+			for (uint64_t c = 0; c < w->chunk_count; c++) {
+				if (w->chunk_bm[c] != NULL && w->chunk_bm[c]->dirty) {
+					dirty_bm++;
+				}
+			}
+			for (uint32_t c = 0; c < w->cib_count; c++) {
+				if (w->cib[c].dirty) {
+					dirty_cib++;
+				}
+			}
+			/* apfs_w_commit() marks a chunk's CIB dirty whenever its bitmap moves. */
+			move_cib = dirty_cib + dirty_bm;
+			if (move_cib > w->cib_count) {
+				move_cib = w->cib_count;
+			}
+			extra = dirty_bm + move_cib + 8;
+		} else {
+			extra = 512;
+		}
 		need = (w->fq[q].count + extra + per - 1) / per;
+		if (need > 1) {
+			need += 1;      /* index root above multiple leaves */
+		}
 		if (need > (q == APFS_SFQ_IP ? limit : (limit + 1) / 2)) {
 			return true;
 		}

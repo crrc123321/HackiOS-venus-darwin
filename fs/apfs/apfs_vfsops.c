@@ -962,11 +962,13 @@ apfs_pool_start(void)
 	apfs_par_max = want;
 	lck_mtx_unlock(&apfs_pool_lock);
 	for (i = 0; i + 1 < want; i++) {
+		extern void thread_set_thread_name(thread_t thread, const char *name);
 		thread_t th;
 
 		if (kernel_thread_start(apfs_pool_thread, NULL, &th) != KERN_SUCCESS) {
 			break;
 		}
+		thread_set_thread_name(th, "apfs-pool");
 		thread_deallocate(th);
 		OSIncrementAtomic((volatile SInt32 *)&apfs_pool_threads);
 	}
