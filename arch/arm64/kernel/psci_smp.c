@@ -458,16 +458,22 @@ psci_smp_start_cpu(int cpu)
 		    phys_id, psci_smp_loader_entry ? psci_smp_loader_entry : entry, entry);
 		loader_log_line(line);
 	}
-	for (int attempt = 0; attempt < 50; attempt++) {
-		if (psci_smp_loader_entry != 0) {
-			status = psci_call(PSCI_CPU_ON, phys_id, psci_smp_loader_entry, entry);
-		} else {
-			status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
+	{
+		uint32_t ret_after = 1;
+		bool standalone = PE_parse_boot_argn("loader_return_after", &ret_after, sizeof(ret_after)) && ret_after == 0;
+		int max_attempts = (standalone && phys_id == 0) ? 50 : 1;
+
+		for (int attempt = 0; attempt < max_attempts; attempt++) {
+			if (psci_smp_loader_entry != 0) {
+				status = psci_call(PSCI_CPU_ON, phys_id, psci_smp_loader_entry, entry);
+			} else {
+				status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
+			}
+			if (status != -4 /* PSCI_ALREADY_ON */) {
+				break;
+			}
+			delay(1000);
 		}
-		if (status != -4 /* PSCI_ALREADY_ON */) {
-			break;
-		}
-		delay(1000);
 	}
 	if (status != 0) {
 		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);

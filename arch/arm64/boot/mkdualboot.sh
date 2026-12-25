@@ -14,7 +14,9 @@ LOADER=${LOADER:-$HERE/loader.efi}
 OUT_BOOT=${OUT_BOOT:-$IOS/ios-boot.img}
 OUT_PAYLOAD=${OUT_PAYLOAD:-$IOS/ios-payload.bin}
 
-CMDLINE="loader_return_after=0 gpu=1 metal=1 gpu_recover=1 adreno_speed=4 metal_all=1 fb_hz=120 wifi=1 adsp=1 sensors=1 sound=4 sound_gain=0 mic=4 mic_adc_gain=12 mic_hpf=1 mic_unmute_ms=750 haptic=5 cpufreq=1 thermal=2 ddr=2 battery=1 touchscreen=1 buttons=1 launchd_unsecure_cache=1 backlight=2 bt=2 bt_fw=1 bootcpu=7 root_apfs=ufs_darwin ufs=2 ufs_native=1 ufs_write=1 torch=3 cam=5 psci_idle=2 cpus=8 identity=e453dc02d7ef8663"
+# Kernel-only finished-feature defaults live in pexpert/gen/bootargs.c (DARWIN_BOOT_DEFAULTS;
+# boot_defaults=0 disables them). Only loader-read and userland kern.bootargs words stay here.
+CMDLINE="loader_return_after=0 bootcpu=7 cpus=8 root_apfs=ufs_darwin ufs=2 ufs_native=1 ufs_write=1 battery=1 torch=3 cam=5 metal=1 metal_all=1 sensors=1 launchd_unsecure_cache=1 identity=e453dc02d7ef8663"
 
 if [ "${#CMDLINE}" -gt 608 ]; then
 	echo "mkdualboot.sh: cmdline too long (${#CMDLINE} > 608 bytes)" >&2

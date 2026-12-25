@@ -427,7 +427,7 @@ chip_answers(void)
 		say("haptic: the chip at %#x is 0x%04x, an AW86927\n", AW_ADDRESS, AW_CHIPID);
 		return true;
 	}
-	{
+	if (id[0] != (AW_CHIPID >> 8)) {
 		uint8_t id64 = 0;
 		if (regs_read(AW8622X_CHIPID, &id64, 1) && !(id64 & 0x40)) {
 			aw8622x = true;
@@ -754,7 +754,13 @@ play_effect(unsigned effect)
 /* ---- haptic=5: the motor for Darwin ------------------------------------------------------------------- */
 
 #define ACTIVE_US               30000           /* a write that was not silence counts for this long */
-#define SILENT_BELOW            32              /* of 32768: samples no larger are silence (lowered from 256 for light UIKit taps) */
+#define SILENT_BELOW            256             /* of 32768: samples no larger are silence */
+#define SILENT_BELOW_8697       32              /* AW8697: lowered for light UIKit taps */
+static inline uint32_t
+silent_below(void)
+{
+	return is_aw8697 ? SILENT_BELOW_8697 : SILENT_BELOW;
+}
 #define TAP_US                  60000           /* longer than this, and it is a vibration, not a tap */
 #define SETTLE_US               8000            /* how long Darwin's waveform is listened to before a tap at most: its loudness */
 #define SETTLE_FRAMES           256             /* ... or until this much of it is heard (48 kHz: 5.3 ms), or it has ended, */
@@ -793,17 +799,18 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			break;
 		}
 		unsigned first = (unsigned)(bytes / 2);
+		uint32_t thresh = silent_below();
 
 		for (unsigned i = 0; i < bytes / 2; i++) {
 			uint32_t v = samples[i] < 0 ? (uint32_t)-(int32_t)samples[i] : (uint32_t)samples[i];
 
 			peak = v > peak ? v : peak;
-			if (v > SILENT_BELOW && first == bytes / 2) {
+			if (v > thresh && first == bytes / 2) {
 				first = i;
 			}
 		}
 		written_frames += (uint64_t)bytes / 2;
-		if (peak > SILENT_BELOW) {
+		if (peak > thresh) {
 			uint64_t now = now_us();
 			uint32_t before = onset_frames;
 			bool onset = heard_us == 0 || quiet_us > heard_us || now - heard_us >= ACTIVE_US;
@@ -845,7 +852,7 @@ darwin_haptic_pretend(uint32_t peak)
 {
 	uint64_t now = now_us();
 
-	if (peak <= SILENT_BELOW) {
+	if (peak <= silent_below()) {
 		quiet_us = now;
 		return;
 	}

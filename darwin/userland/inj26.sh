@@ -124,7 +124,10 @@ $DYN -dynamiclib -install_name /darwin/lib/libdarwin-locationd.dylib -framework 
 # dead synchronous XPC services (darwin/userland/inject_wifid.c)
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-wifid.dylib -framework CoreFoundation -framework SystemConfiguration \
 	-o "$O/libdarwin-wifid.dylib" "$RN/userland/inject_wifid.c"
+# Remove any prior plain-arm64 libdarwin-lsreg.dylib before pac_strip loops over $O/*.dylib
+rm -f "$O/libdarwin-lsreg.dylib"
 for f in "$O"/*.dylib "$O/DarwinAudio"; do
+	[ "$(basename "$f")" = "libdarwin-lsreg.dylib" ] && continue
 	pac_strip "$f"
 	"$LDID" -S "$f"
 	echo "  $(basename "$f"): $(file -b "$f" | cut -c1-60)"

@@ -2524,3 +2524,59 @@ diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
  #define BOOT_LINE_LENGTH 1024
  
  /*
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -188,13 +188,41 @@ PE_parse_boot_argn_internal(
+ 	return arg_found;
+ }
+ 
++/*
++ * Default kernel-only boot-args for finished board features (command line always wins;
++ * boot_defaults=0 disables this fallback table). Loader-read args (bootcpu, cpus, ufs*,
++ * battery, cam, torch, identity, loader_return_after) and userland kern.bootargs readers
++ * (root_apfs, launchd_unsecure_cache, metal, metal_all, sensors) stay on the command line.
++ */
++#define DARWIN_BOOT_DEFAULTS \
++	"gpu=1 gpu_recover=1 adreno_speed=4 fb_hz=120 " \
++	"wifi=1 adsp=1 sound=4 sound_gain=0 " \
++	"mic=4 mic_adc_gain=12 mic_hpf=1 mic_unmute_ms=750 " \
++	"haptic=5 cpufreq=1 thermal=2 ddr=2 " \
++	"touchscreen=1 buttons=1 backlight=2 bt=2 bt_fw=1 " \
++	"psci_idle=2"
++
++static char darwin_boot_defaults[] = DARWIN_BOOT_DEFAULTS;
++
++static boolean_t
++PE_parse_boot_default(const char *arg_string, void *arg_ptr, int max_len, boolean_t force_string)
++{
++	uint32_t use = 1;
++
++	if (PE_parse_boot_argn_internal(PE_boot_args(), "boot_defaults", &use, sizeof(use), FALSE) && use == 0) {
++		return FALSE;
++	}
++	return PE_parse_boot_argn_internal(darwin_boot_defaults, arg_string, arg_ptr, max_len, force_string);
++}
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE) ||
++	       PE_parse_boot_default(arg_string, arg_ptr, max_len, FALSE);
+ }
+ 
+ boolean_t
+@@ -214,7 +242,8 @@ PE_parse_boot_arg_str(
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE) ||
++	       PE_parse_boot_default(arg_string, arg_ptr, strlen, TRUE);
+ }
+ 
+ #if defined(CONFIG_XNUPOST)
