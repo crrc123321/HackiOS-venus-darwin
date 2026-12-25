@@ -55,7 +55,7 @@
 | 🟡 | 灵动岛 | 充电、手电筒、铃声调节三个场景可正常上岛；因基于 iPhone 11 Pro Max（无灵动岛硬件机型）移植，固件内缺少完整灵动岛逻辑 |
 | 🟡 | 双启动引导器 | 脱机图形菜单（HyperOS / iOS 27、10 秒无闪烁倒计时）已可用，仅支持音量键/电源键交互，暂不支持触屏 |
 | 🟡 | 指南针与自动锁屏 | 静态方向基本稳定，但转动机身时指南针方位角仍存在跳变；1 分钟自动熄屏/锁屏计时器暂未完全生效（待后续排查） |
-| 🟡 | 视频硬解（VPU 2.0） | **Phase 1 已打通**：自研 SM8350 Venus / Iris2 VPU 2.0 内核驱动（`video=1`）已实机验证 `vpu20_4v` TrustZone PAS 9 认证、`apps_smmu` 隔离、Lucid 5LPE `video_pll0` 720 MHz 上电、GIC SPI 174 中断、HFI Gen1 握手（回报支持 H.264/HEVC/VP9/VP8 硬解）及全 8 核子系统共生与 3.1 ms 干净卸载；Phase 2 解码会话与 Phase 3 VideoToolbox 接入开发中 |
+| 🟡 | 视频硬解（VPU 2.0） | **Phase 1 & Phase 2 已真机打通**：自研 SM8350 Venus / Iris2 VPU 2.0 驱动（`video=1/2/3`，`/dev/darwin-video`）已完成 `vpu20_4v` PAS 9 认证、256 MiB `apps_smmu` 4 KiB 离散页动态 IOVA 池、720 MHz `video_pll0`、HFI Gen1 Split Mode（UBWC DPB + 线性 NV12）解码引擎与动态分辨率切换（DRC）；小米 11 真机实测 H.264 720p（含 `320×240 → 1280×720` DRC）与 HEVC 720p（含 B 帧重排）全部帧与 FFmpeg `libavcodec` **100% 逐像素一致**，10× 连续会话压测 0 SMMU 故障 / 0 IOVA 泄漏且 8 核共生干净退出；Phase 3 `AppleVideoToolboxParavirtualizationDriver` 系统级接入开发中 |
 | ❌ | NFC / 接近传感器 / 基带 / LDAC / 蓝牙麦 | 架构或硬件层面限制，详见下方[已知限制与不修复项](#3-已知限制与不修复项) |
 
 ## 3. 已知限制与不修复项
@@ -68,7 +68,7 @@
 - **LDAC**：iOS 原生不支持 LDAC 蓝牙音频编码。
 - **蓝牙麦克风**：高通芯片与 Apple 博通芯片私有指令及 SCO/HFP 专有扩展不互通，修复成本极高且成功率低。
 
-> 注：**视频硬解**已从不修复项移至推进中（Phase 1 SM8350 VPU 2.0 硬件点亮与 HFI Gen1 握手已实机跑通，后续按 Phase 2 解码会话 → Phase 3 `AppleVideoToolboxParavirtualizationDriver` 纯内核接入分阶段落地；SM8350 硬件支持 H.264/HEVC/VP9/VP8，不含 AV1）。
+> 注：**视频硬解**已从不修复项移至推进中（Phase 1 硬件点亮与 Phase 2 SM8350 VPU 2.0 / HFI Gen1 H.264 & HEVC 720p 线性 NV12 逐像素硬解及 10× 压测均已真机跑通，下一步推进 Phase 3 `AppleVideoToolboxParavirtualizationDriver` + `MiniIOSurface` 零拷贝全系统接入；SM8350 硬件支持 H.264/HEVC/VP9/VP8，不含 AV1）。
 
 更多当前可继续排查优化的待办项（如指南针转动跳变、自动锁屏、视频硬解后续阶段、持续发热优化）见 [`docs/venus/known-issues.md`](docs/venus/known-issues.md)。
 

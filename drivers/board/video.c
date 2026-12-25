@@ -3,19 +3,26 @@
 /*
  * Qualcomm Venus / Iris2 VPU 2.0 video accelerator driver for SM8350 (Xiaomi Mi 11 / venus).
  *
- * Phase 1 (hardware bringup & HFI Gen1 handshake):
+ * Phase 1 (hardware bringup & HFI Gen1 system handshake):
  *   1. Read and validate split MDT firmware (vpu20_4v.mdt + vpu20_4v.bNN) from /fw (ramdisk or /darwin/fw).
- *   2. Allocate a contiguous 256 KiB uncached DMA block for HFI queue table + CMD/MSG/DBG rings + SFR,
- *      and map it at IOVA 0x25800000 via a dedicated 4 KiB Stage-1 context bank in apps_smmu (SID 0x2100/0x400).
+ *   2. Allocate a contiguous 256 KiB uncached DMA block for HFI queue table + CMD/MSG/DBG rings + SFR
+ *      and map a 256 MiB dynamic 4 KiB Stage-1 IOVA arena (0x25a00000..0x359fffff) in apps_smmu (SID 0x2100/0x400).
  *   3. Power up SM8350 video subsystem in strict order:
  *        RPMh (mmcx.lvl) -> GCC video clocks -> VIDEOCC critical clocks + video_pll0 (Lucid 5LPE 720 MHz)
  *        -> mvs0_clk_src RCG -> mvs0c_gdsc + gcc_video_axi0 + mvs0c_clk -> mvs0_gdsc + mvs0_clk -> VPU presets & SPI 174.
  *   4. Authenticate and start firmware via TrustZone PAS ID 9 (SCM_PAS_INIT_IMAGE / MEM_SETUP / AUTH_AND_RESET)
  *      followed by SCM_MP_VIDEO_VAR(0, 0x25800000, 0x01000000, 0x24800000).
- *   5. Boot the VPU Xtensa core, switch mvs0_gdsc to HW_CTL, and perform HFI Gen1 SYS_INIT,
- *      SYS_IMAGE_VERSION query, and SYS_CODEC_POWER_PLANE_CTRL handshake.
- *   6. Cleanly tear down (PAS_SHUTDOWN, SMMU restore, GDSC/clock/PLL undo)
- *      either on darwin_video_stop() (loader return / reboot) or immediately in self-test mode (video=2).
+ *   5. Boot the VPU Xtensa core, switch mvs0_gdsc to HW_CTL, start the HFI RX dispatcher thread,
+ *      and perform HFI Gen1 SYS_INIT, SYS_IMAGE_VERSION query, and SYS_CODEC_POWER_PLANE_CTRL handshake.
+ *
+ * Phase 2 (HFI Gen1 hardware decode sessions & /dev/darwin-video):
+ *   - Supports H.264, HEVC, and VP9 split-mode decoding (internal UBWC DPB on HFI_BUFFER_OUTPUT / stream_id 0,
+ *     linear NV12 display frames on HFI_BUFFER_OUTPUT2 / stream_id 1).
+ *   - Scatter-gather 4 KiB SMMU IOVA mapping over standard non-contiguous XNU kmem_alloc() pages
+ *     (and arbitrary 4 KiB physical page lists for Phase 3 MiniIOSurface zero-copy integration).
+ *   - Dynamic Resolution Change (SEQ_CHANGED -> SESSION_CONTINUE), automatic DPB buffer requeue,
+ *     B-frame reordering & EOS drain, clean resource/buffer release, /dev/darwin-video ioctl interface,
+ *     and built-in bit-exact H.264/HEVC self-test (video=3).
  */
 #include <kern/clock.h>
 #include <kern/kalloc.h>
@@ -25,7 +32,10 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
+#include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
+#include <sys/conf.h>
+#include <sys/errno.h>
 #include <sys/kernel.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -46,6 +56,7 @@
 #include "scm.h"
 #include "smmu.h"
 #include "time.h"
+#include "video.h"
 #include "video_hfi_gen1.h"
 
 extern const uint8_t *darwin_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
@@ -120,30 +131,27 @@ extern lck_mtx_t darwin_smmu_lock;      /* board/soc.c: shared apps_smmu match &
 #define VPU_WRAPPER                     0xb0000u
 #define VPU_WRAPPER_INTR_STATUS         (VPU_WRAPPER + 0x0cu)
 #define VPU_WRAPPER_INTR_MASK           (VPU_WRAPPER + 0x10u)
-#define VPU_WRAPPER_DBG_BRIDGE_LPI_CTRL (VPU_WRAPPER + 0x54u)
-#define VPU_WRAPPER_DBG_BRIDGE_LPI_STAT (VPU_WRAPPER + 0x58u)
-#define VPU_WRAPPER_CPU_NOC_LPI_CTRL    (VPU_WRAPPER + 0x5cu)
-#define VPU_WRAPPER_CPU_NOC_LPI_STAT    (VPU_WRAPPER + 0x60u)
 #define VPU_WRAPPER_CORE_POWER_STATUS   (VPU_WRAPPER + 0x80u)
 #define VPU_WRAPPER_CORE_CLK_CONFIG     (VPU_WRAPPER + 0x88u)
 
 #define VPU_WRAPPER_TZ                  0xc0000u
 #define VPU_WRAPPER_TZ_CPU_STATUS       (VPU_WRAPPER_TZ + 0x10u)
-#define VPU_WRAPPER_TZ_CTL_AXI_CLK_CFG  (VPU_WRAPPER_TZ + 0x14u)
-#define VPU_WRAPPER_TZ_QNS4PDXFIFO_RST  (VPU_WRAPPER_TZ + 0x18u)
-
-#define VPU_AON                         0xe0000u
-#define VPU_AON_MVP_NOC_LPI_CTRL        (VPU_AON + 0x00u)
-#define VPU_AON_MVP_NOC_LPI_STAT        (VPU_AON + 0x04u)
 
 #define VPU_INTR_A2H                    (1u << 2)
 #define VPU_INTR_WD                     (1u << 3)
 #define VPU_CTRL_ERR_MASK               0xfeu
-#define VPU_CTRL_PC_READY               0x100u
-#define VPU_CTRL_IDLE_MSG               0x40000000u
 
-/* Non-secure VPU IOVA window (from SM8350 DT non_secure_cb virtual-addr-pool) */
-#define VIDEO_IOVA_BASE                 0x25800000u
+/* Non-secure VPU IOVA window (SM8350 DT non_secure_cb virtual-addr-pool: [0x25800000, 0xe0000000)) */
+#define VIDEO_IOVA_BASE                 0x25800000u     /* L2[0x12c]: 2 MiB fixed HFI rings region */
+#define VIDEO_IOVA_DYN_BASE             0x25a00000u     /* L2[0x12d..0x1ac]: 256 MiB dynamic 4 KiB arena */
+#define VIDEO_IOVA_DYN_L3_COUNT         128u            /* 128 x 2 MiB = 256 MiB */
+#define VIDEO_IOVA_TOTAL_L3_COUNT       (1u + VIDEO_IOVA_DYN_L3_COUNT)
+#define VIDEO_IOVA_DYN_BYTES            (VIDEO_IOVA_DYN_L3_COUNT * 2u * 1024u * 1024u)
+#define VIDEO_IOVA_GRANULE              16384u          /* 16 KiB (= 1 XNU page = 4 SMMU 4 KiB PTEs) */
+#define VIDEO_IOVA_DYN_BLOCKS           (VIDEO_IOVA_DYN_BYTES / VIDEO_IOVA_GRANULE) /* 16384 blocks */
+#define VIDEO_IOVA_BITMAP_WORDS         (VIDEO_IOVA_DYN_BLOCKS / 64u)               /* 256 words */
+#define VIDEO_SMMU_TABLES_BYTES         (((2u + VIDEO_IOVA_TOTAL_L3_COUNT) * 4096u + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u))
+
 #define VIDEO_TZ_CP_START               0x00000000u
 #define VIDEO_TZ_CP_SIZE                0x25800000u
 #define VIDEO_TZ_NONPIXEL_START         0x01000000u
@@ -153,17 +161,30 @@ extern lck_mtx_t darwin_smmu_lock;      /* board/soc.c: shared apps_smmu match &
 #define VIDEO_SMMU_SCTLR_ON             (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 8 | 1u << 12)
 #define VIDEO_SMMU_PTE_NC               (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)
 
-/* RPMh nominal level for the dedicated SM8350 multimedia rail (mmcx.lvl). */
+/* RPMh nominal level for the shared SM8350 multimedia rail (mmcx.lvl). */
 #define VIDEO_RAIL_LEVEL                256u            /* NOMINAL */
 #define VIDEO_MDT_MAX_SEGMENTS          32u
 #define VIDEO_MDT_MAX_HEADER            (64u * 1024u)
 
-/* ---- Driver state ----------------------------------------------------------------------- */
+/* Session limits */
+#define VIDEO_MAX_SESSIONS              4u
+#define VIDEO_IN_SLOTS                  4u
+#define VIDEO_IN_DEFAULT_BYTES          (256u * 1024u)
+#define VIDEO_IN_MAX_BYTES              (4u * 1024u * 1024u)
+#define VIDEO_MAX_DPB_SLOTS             24u
+#define VIDEO_MAX_OUT_SLOTS             24u
+#define VIDEO_READY_FIFO_CAP            32u
+#define VIDEO_CMD_TIMEOUT_MS            2000u
+
+/* ---- Driver & session state ------------------------------------------------------------- */
 
 static LCK_GRP_DECLARE(video_lck_grp, "darwin-video");
 static LCK_MTX_DECLARE(video_lock, &video_lck_grp);
+static LCK_MTX_DECLARE(video_tx_lock, &video_lck_grp);
+static LCK_MTX_DECLARE(video_sess_lock, &video_lck_grp);
+static LCK_MTX_DECLARE(video_dev_lock, &video_lck_grp);
 
-static int32_t video_mode;                      /* boot-arg video=N: 0 off, 1 up, 2 up + teardown self-test */
+static int32_t video_mode;                      /* video=N: 0 off, 1 up, 2 teardown selftest, 3 decode selftest */
 static volatile bool video_stopping;
 static bool video_running;
 static bool video_ready;
@@ -172,6 +193,7 @@ static bool video_pas_active;
 static bool video_hwmode_on;
 static bool video_pll0_enabled;
 static bool video_rails_voted;
+static bool video_dev_made;
 
 /* MMIO mappings */
 static vm_offset_t vpu_base;
@@ -185,18 +207,19 @@ static struct darwin_cc cc_video = { .name = "videocc" };
 static struct darwin_cc_journal cc_gcc_journal;
 static struct darwin_cc_journal cc_video_journal;
 
-/* RPMh rail addresses saved so teardown can withdraw votes cleanly */
 static uint32_t rail_addrs[2];
 static unsigned rail_count;
 
-/* apps_smmu state for video non_secure_cb (SID 0x2100 / mask 0x400) */
+/* apps_smmu state for video non_secure_cb (SID 0x2100 / mask 0x400) + 256 MiB dynamic IOVA pool */
 static struct {
 	bool        found, on;
 	uint32_t    page, pages, match, context;
 	uint32_t    old_smr, old_s2cr, old_sctlr, old_cbar, old_cba2r;
 	vm_offset_t smmu_base;                  /* full 1 MiB apps_smmu MMIO aperture (16 KiB aligned) */
 	vm_offset_t smmu_global, smmu_second, smmu_cb;
-	vm_offset_t tables;                     /* 3 x 4 KiB: L1 root, L2 table, L3 table (covers 2 MiB at 0x25800000) */
+	vm_offset_t tables;                     /* L1 + L2 + 129 x L3 (4 KiB each, 33 x 16 KiB pages) */
+	uint64_t    iova_bitmap[VIDEO_IOVA_BITMAP_WORDS];
+	uint32_t    iova_used_blocks;           /* active 16 KiB blocks in dynamic arena (leak detector) */
 } vsmmu;
 
 /* Contiguous uncached DMA block holding queue table + CMD/MSG/DBG rings + SFR */
@@ -205,22 +228,27 @@ static vm_offset_t hfi_dma_wcomb;
 static uint64_t    hfi_dma_phys;
 static struct video_hfi_ring hfi_rings[VIDEO_HFI_Q_COUNT];
 
-/* IRQ & handshake diagnostics */
+/* IRQ, RX thread & system handshake state */
 static volatile uint32_t video_irq_count;
 static volatile uint32_t video_irq_seen;
 static volatile uint32_t video_wd_count;
-static bool video_sys_init_ok;
-static bool video_fw_ver_ok;
+static volatile bool video_rx_stop;
+static volatile bool video_rx_running;
+static volatile bool video_rx_exited;
+static int video_sys_event;
+static volatile bool video_sys_init_done;
+static volatile bool video_sys_init_ok;
+static volatile bool video_fw_ver_ok;
 static struct video_hfi_sys_caps video_caps;
 static char video_fw_version[VIDEO_HFI_FW_VERSION_MAX];
 static char video_status_text[160] = "off";
 
 /* Split MDT firmware cache (either zero-copy from ramdisk or heap-read from /darwin/fw) */
 struct video_fw_seg {
-	uint32_t        rel_offset;             /* offset relative to pil_video_region base */
+	uint32_t        rel_offset;
 	uint32_t        file_size;
 	uint32_t        mem_size;
-	uint64_t        alloc_size;             /* exact allocation size when owned == true */
+	uint64_t        alloc_size;
 	const uint8_t  *data;
 	bool            owned;
 };
@@ -229,10 +257,112 @@ static struct {
 	const uint8_t       *header;
 	uint64_t             header_size;
 	bool                 header_owned;
-	uint32_t             span_size;         /* 4 KiB aligned total span in pil_video_region */
+	uint32_t             span_size;
 	uint32_t             seg_count;
 	struct video_fw_seg  segs[VIDEO_MDT_MAX_SEGMENTS];
 } vfw;
+
+/* Scatter-gather SMMU-mapped DMA buffer backed by standard XNU kmem_alloc() pages */
+struct video_sg_buf {
+	vm_offset_t va;
+	uint32_t    iova;
+	uint32_t    alloc_size;                 /* 16 KiB-aligned kernel & IOVA allocation size */
+	uint32_t    req_size;                   /* logical HFI buffer size advertised to VPU */
+};
+
+struct video_in_slot {
+	struct video_sg_buf buf;
+	bool                queued;
+};
+
+struct video_dpb_slot {
+	struct video_sg_buf buf;
+	bool                queued;
+};
+
+struct video_out_slot {
+	struct video_sg_buf buf;
+	bool                queued;
+	bool                ready;
+	uint64_t            pts;
+	uint32_t            filled_len;
+	uint32_t            offset;
+	uint32_t            frame_width;
+	uint32_t            frame_height;
+	uint32_t            pic_type;
+	uint32_t            flags;
+};
+
+struct darwin_video_session {
+	lck_mtx_t                   lock;
+	bool                        in_use;
+	uint32_t                    session_id;
+	uint32_t                    codec_api;          /* DARWIN_VIDEO_CODEC_* */
+	uint32_t                    codec_hfi;          /* VIDEO_HFI_CODEC_* */
+	uint32_t                    width;
+	uint32_t                    height;
+	uint32_t                    crop_left;
+	uint32_t                    crop_top;
+	uint32_t                    crop_width;
+	uint32_t                    crop_height;
+	struct video_vpu2_nv12_geom nv12;
+	uint32_t                    qc08c_bytes;
+
+	bool                        hfi_opened;
+	bool                        resources_loaded;
+	bool                        started;
+	bool                        first_drc_done;
+	volatile bool               stopping;
+	volatile bool               flushing;
+	volatile bool               eos_sent;
+	volatile bool               eos_reached;
+	volatile uint32_t           fatal_err;
+
+	/* Synchronous command completion tracking */
+	uint32_t                    cmd_seq;
+	uint32_t                    last_cmd_msg;
+	uint32_t                    last_cmd_err;
+	uint32_t                    flush_seq;
+	uint32_t                    flush_err;
+
+	/* Pending Dynamic Resolution Change parsed by RX thread */
+	bool                        drc_pending;
+	uint32_t                    drc_event_data1;
+	struct video_hfi_seq_info   pending_seq;
+
+	/* Internal HFI buffers */
+	struct video_sg_buf         persist_buf;
+	struct video_sg_buf         bin_buf;
+	struct video_sg_buf         scratch1_buf;
+	bool                        persist_set;
+	bool                        bin_set;
+	bool                        scratch1_set;
+
+	/* Input, internal DPB (UBWC), and linear NV12 output pools */
+	struct video_in_slot        in_slots[VIDEO_IN_SLOTS];
+	struct video_dpb_slot       dpb_slots[VIDEO_MAX_DPB_SLOTS];
+	uint32_t                    dpb_count;
+	struct video_out_slot       out_slots[VIDEO_MAX_OUT_SLOTS];
+	uint32_t                    out_count;
+
+	/* FIFO of decoded NV12 output slot indices ready for caller pop */
+	uint32_t                    ready_fifo[VIDEO_READY_FIFO_CAP];
+	uint32_t                    ready_head;
+	uint32_t                    ready_tail;
+	uint32_t                    etb_done_count;
+	uint32_t                    ftb_done_count;
+};
+
+static struct darwin_video_session video_sessions[VIDEO_MAX_SESSIONS];
+static uint32_t video_next_session_id = 0x101u;
+static struct darwin_video_session *video_dev_session;
+static bool video_dev_opened;
+
+/* ---- Forward declarations --------------------------------------------------------------- */
+
+static bool video_hfi_send(const void *pkt, uint32_t size);
+static void video_dev_register(void);
+static void video_run_decode_selftest(void);
 
 /* ---- Helpers ---------------------------------------------------------------------------- */
 
@@ -266,6 +396,17 @@ poll_reg(vm_offset_t addr, uint32_t mask, uint32_t expect, uint32_t step_us, uin
 			return false;
 		}
 		delay_for_interval(step_us, NSEC_PER_USEC);
+	}
+}
+
+static uint32_t
+video_codec_to_hfi(uint32_t codec_api)
+{
+	switch (codec_api) {
+	case DARWIN_VIDEO_CODEC_H264: return VIDEO_HFI_CODEC_H264;
+	case DARWIN_VIDEO_CODEC_HEVC: return VIDEO_HFI_CODEC_HEVC;
+	case DARWIN_VIDEO_CODEC_VP9:  return VIDEO_HFI_CODEC_VP9;
+	default:                      return 0;
 	}
 }
 
@@ -364,7 +505,6 @@ video_fw_prepare(void)
 		goto fail;
 	}
 
-	/* First pass: determine address bounds and whether the image is relocatable. */
 	for (uint32_t i = 0; i < count; i++) {
 		struct elf_segment seg;
 		mdt_segment(vfw.header, i, &seg);
@@ -395,7 +535,6 @@ video_fw_prepare(void)
 	}
 	vfw.span_size = (uint32_t)span;
 
-	/* Second pass: validate bounds, non-overlap, and read each non-empty .bNN segment. */
 	for (uint32_t i = 0; i < count; i++) {
 		struct elf_segment seg;
 		mdt_segment(vfw.header, i, &seg);
@@ -493,7 +632,6 @@ video_rails_set(bool on, bool leaving)
 	}
 
 	if (!on) {
-		/* Keep shared MMCX powered for active MDSS/display; VPU power is cut via GDSCs & clocks. */
 		video_rails_voted = false;
 		return true;
 	}
@@ -520,7 +658,226 @@ video_rails_set(bool on, bool leaving)
 	return true;
 }
 
-/* ---- apps_smmu 4 KiB Stage-1 mapping for video non_secure_cb --------------------------- */
+/* ---- apps_smmu 4 KiB Stage-1 mapping & 256 MiB dynamic IOVA allocator ------------------- */
+
+static inline uint64_t *
+video_smmu_l3_table(uint32_t l3_index)
+{
+	return (uint64_t *)(vsmmu.tables + (2u + l3_index) * 4096u);
+}
+
+/* Caller holds darwin_smmu_lock. */
+static void
+video_smmu_tlb_flush_locked(void)
+{
+	wr(vsmmu.smmu_cb + SMMU_CB_TLBIASID, vsmmu.context);
+	wr(vsmmu.smmu_cb + SMMU_CB_TLBSYNC, 1u);
+	(void)poll_reg(vsmmu.smmu_cb + SMMU_CB_TLBSTATUS, 1u, 0u, 10u, 20000u, NULL);
+}
+
+/* Caller holds darwin_smmu_lock. Returns starting 16 KiB block index, or ~0u if full. */
+static uint32_t
+video_iova_alloc_blocks_locked(uint32_t blocks)
+{
+	uint32_t run = 0, start = 0;
+
+	if (blocks == 0 || blocks > VIDEO_IOVA_DYN_BLOCKS) {
+		return ~0u;
+	}
+	for (uint32_t i = 0; i < VIDEO_IOVA_DYN_BLOCKS; i++) {
+		bool busy = ((vsmmu.iova_bitmap[i >> 6] >> (i & 63u)) & 1ull) != 0;
+		if (!busy) {
+			if (run == 0) {
+				start = i;
+			}
+			run++;
+			if (run == blocks) {
+				for (uint32_t j = start; j < start + blocks; j++) {
+					vsmmu.iova_bitmap[j >> 6] |= (1ull << (j & 63u));
+				}
+				vsmmu.iova_used_blocks += blocks;
+				return start;
+			}
+		} else {
+			run = 0;
+		}
+	}
+	return ~0u;
+}
+
+static void
+video_iova_free_blocks_locked(uint32_t start, uint32_t blocks)
+{
+	for (uint32_t j = start; j < start + blocks; j++) {
+		vsmmu.iova_bitmap[j >> 6] &= ~(1ull << (j & 63u));
+	}
+	vsmmu.iova_used_blocks -= blocks;
+}
+
+/* Map a scatter-gather array of 4 KiB physical pages into the dynamic VPU IOVA arena (for P3 MiniIOSurface). */
+static bool __attribute__((unused))
+video_iova_map_phys4k(const uint64_t *phys_4k, uint32_t num_4k_pages, uint32_t *iova_out)
+{
+	uint32_t blocks = (num_4k_pages + 3u) / 4u;
+	uint32_t start_blk;
+
+	if (!vsmmu.on || phys_4k == NULL || num_4k_pages == 0 || iova_out == NULL) {
+		return false;
+	}
+	lck_mtx_lock(&darwin_smmu_lock);
+	if (!vsmmu.on) {
+		lck_mtx_unlock(&darwin_smmu_lock);
+		return false;
+	}
+	start_blk = video_iova_alloc_blocks_locked(blocks);
+	if (start_blk == ~0u) {
+		lck_mtx_unlock(&darwin_smmu_lock);
+		say("video: dynamic IOVA arena exhausted (need %u blocks, used %u/%u)\n",
+		    blocks, vsmmu.iova_used_blocks, VIDEO_IOVA_DYN_BLOCKS);
+		return false;
+	}
+
+	uint32_t base_4k = start_blk * 4u;
+	uint32_t first_l3 = 1u + (base_4k / 512u);
+	uint32_t last_l3 = 1u + ((base_4k + blocks * 4u - 1u) / 512u);
+	for (uint32_t p = 0; p < blocks * 4u; p++) {
+		uint32_t idx = base_4k + p;
+		uint64_t *l3 = video_smmu_l3_table(1u + (idx / 512u));
+		l3[idx % 512u] = (p < num_4k_pages) ? ((phys_4k[p] & ~0xfffull) | VIDEO_SMMU_PTE_NC) : 0ull;
+	}
+	darwin_cache_clean((uintptr_t)video_smmu_l3_table(first_l3),
+	    (uintptr_t)video_smmu_l3_table(last_l3) + 4096u);
+	video_smmu_tlb_flush_locked();
+	lck_mtx_unlock(&darwin_smmu_lock);
+
+	*iova_out = VIDEO_IOVA_DYN_BASE + start_blk * VIDEO_IOVA_GRANULE;
+	return true;
+}
+
+/* Map a wired kernel allocation (16 KiB-aligned size) as contiguous VPU IOVA using 4 KiB PTEs. */
+static bool
+video_iova_map_kva(vm_offset_t kva, uint32_t size, uint32_t *iova_out)
+{
+	uint32_t blocks = (size + VIDEO_IOVA_GRANULE - 1u) / VIDEO_IOVA_GRANULE;
+	uint32_t start_blk;
+
+	if (!vsmmu.on || kva == 0 || size == 0 || iova_out == NULL) {
+		return false;
+	}
+	lck_mtx_lock(&darwin_smmu_lock);
+	if (!vsmmu.on) {
+		lck_mtx_unlock(&darwin_smmu_lock);
+		return false;
+	}
+	start_blk = video_iova_alloc_blocks_locked(blocks);
+	if (start_blk == ~0u) {
+		lck_mtx_unlock(&darwin_smmu_lock);
+		say("video: dynamic IOVA arena exhausted (need %u blocks, used %u/%u)\n",
+		    blocks, vsmmu.iova_used_blocks, VIDEO_IOVA_DYN_BLOCKS);
+		return false;
+	}
+
+	uint32_t base_4k = start_blk * 4u;
+	uint32_t first_l3 = 1u + (base_4k / 512u);
+	uint32_t last_l3 = 1u + ((base_4k + blocks * 4u - 1u) / 512u);
+	for (uint32_t b = 0; b < blocks; b++) {
+		uint64_t pa = kvtophys(kva + (vm_offset_t)b * VIDEO_IOVA_GRANULE);
+		if (pa == 0) {
+			/* Roll back on impossible physical lookup failure. */
+			for (uint32_t r = 0; r < b * 4u; r++) {
+				uint32_t idx = base_4k + r;
+				video_smmu_l3_table(1u + (idx / 512u))[idx % 512u] = 0ull;
+			}
+			video_iova_free_blocks_locked(start_blk, blocks);
+			lck_mtx_unlock(&darwin_smmu_lock);
+			return false;
+		}
+		for (uint32_t sub = 0; sub < 4u; sub++) {
+			uint32_t idx = base_4k + b * 4u + sub;
+			video_smmu_l3_table(1u + (idx / 512u))[idx % 512u] =
+			    ((pa + (uint64_t)sub * 4096ull) & ~0xfffull) | VIDEO_SMMU_PTE_NC;
+		}
+	}
+	darwin_cache_clean((uintptr_t)video_smmu_l3_table(first_l3),
+	    (uintptr_t)video_smmu_l3_table(last_l3) + 4096u);
+	video_smmu_tlb_flush_locked();
+	lck_mtx_unlock(&darwin_smmu_lock);
+
+	*iova_out = VIDEO_IOVA_DYN_BASE + start_blk * VIDEO_IOVA_GRANULE;
+	return true;
+}
+
+static void
+video_iova_unmap(uint32_t iova, uint32_t size)
+{
+	uint32_t blocks = (size + VIDEO_IOVA_GRANULE - 1u) / VIDEO_IOVA_GRANULE;
+	uint32_t start_blk;
+
+	if (iova < VIDEO_IOVA_DYN_BASE || iova >= VIDEO_IOVA_DYN_BASE + VIDEO_IOVA_DYN_BYTES || blocks == 0) {
+		return;
+	}
+	start_blk = (iova - VIDEO_IOVA_DYN_BASE) / VIDEO_IOVA_GRANULE;
+	if (start_blk + blocks > VIDEO_IOVA_DYN_BLOCKS) {
+		return;
+	}
+
+	lck_mtx_lock(&darwin_smmu_lock);
+	uint32_t base_4k = start_blk * 4u;
+	uint32_t first_l3 = 1u + (base_4k / 512u);
+	uint32_t last_l3 = 1u + ((base_4k + blocks * 4u - 1u) / 512u);
+	for (uint32_t p = 0; p < blocks * 4u; p++) {
+		uint32_t idx = base_4k + p;
+		video_smmu_l3_table(1u + (idx / 512u))[idx % 512u] = 0ull;
+	}
+	if (vsmmu.on && vsmmu.smmu_cb != 0) {
+		darwin_cache_clean((uintptr_t)video_smmu_l3_table(first_l3),
+		    (uintptr_t)video_smmu_l3_table(last_l3) + 4096u);
+		video_smmu_tlb_flush_locked();
+	}
+	video_iova_free_blocks_locked(start_blk, blocks);
+	lck_mtx_unlock(&darwin_smmu_lock);
+}
+
+/* Allocate a scatter-gather SMMU-mapped DMA buffer backed by non-contiguous XNU pages. */
+static bool
+video_sg_alloc(struct video_sg_buf *buf, uint32_t req_size)
+{
+	uint32_t alloc_size;
+	vm_offset_t va = 0;
+
+	bzero(buf, sizeof(*buf));
+	if (req_size == 0) {
+		return false;
+	}
+	alloc_size = (req_size + (uint32_t)PAGE_SIZE - 1u) & ~((uint32_t)PAGE_SIZE - 1u);
+	if (kmem_alloc(kernel_map, &va, alloc_size, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		say("video: kmem_alloc(%u bytes) failed\n", alloc_size);
+		return false;
+	}
+	/* Flush zeroed pages to RAM so no stale dirty lines can evict over VPU DMA writes. */
+	darwin_cache_flush(va, va + alloc_size);
+
+	if (!video_iova_map_kva(va, alloc_size, &buf->iova)) {
+		kmem_free(kernel_map, va, alloc_size);
+		return false;
+	}
+	buf->va = va;
+	buf->alloc_size = alloc_size;
+	buf->req_size = req_size;
+	return true;
+}
+
+static void
+video_sg_free(struct video_sg_buf *buf)
+{
+	if (buf == NULL || buf->va == 0) {
+		return;
+	}
+	video_iova_unmap(buf->iova, buf->alloc_size);
+	kmem_free(kernel_map, buf->va, buf->alloc_size);
+	bzero(buf, sizeof(*buf));
+}
 
 static bool
 video_smmu_setup(void)
@@ -530,7 +887,7 @@ video_smmu_setup(void)
 	uint16_t mask = b->smmu.video_stream[1];
 	bool used[256] = { false };
 	uint32_t scr0, idr0, idr1, matches, contexts;
-	uint64_t *l1, *l2, *l3, ttbr0;
+	uint64_t *l1, *l2, *l3_hfi, ttbr0;
 	uint32_t sees;
 	bool ok = false;
 
@@ -547,7 +904,6 @@ video_smmu_setup(void)
 			    VIDEO_HFI_DMA_TOTAL_BYTES / 1024u);
 			return false;
 		}
-		/* Flush cached alias once and never touch hfi_dma_cached again; all runtime I/O uses hfi_dma_wcomb. */
 		darwin_cache_flush(hfi_dma_cached, hfi_dma_cached + VIDEO_HFI_DMA_TOTAL_BYTES);
 		hfi_dma_phys = kvtophys(hfi_dma_cached);
 		hfi_dma_wcomb = ml_io_map_wcomb(hfi_dma_phys, VIDEO_HFI_DMA_TOTAL_BYTES);
@@ -559,7 +915,6 @@ video_smmu_setup(void)
 		}
 	}
 
-	/* Initialize the HFI queue table, three rings, and SFR marker before exposing IOVA to VPU. */
 	video_hfi_rings_init((volatile uint8_t *)hfi_dma_wcomb, VIDEO_IOVA_BASE, hfi_rings);
 
 	lck_mtx_lock(&darwin_smmu_lock);
@@ -633,26 +988,37 @@ video_smmu_setup(void)
 		goto out_unlock;
 	}
 
-	/* Allocate 3 x 4 KiB pages for L1/L2/L3 4 KiB-granule page tables (covers 2 MiB at 0x25800000). */
+	/*
+	 * Pre-allocate L1 + L2 + 129 x L3 (4 KiB tables = 524 KiB, rounded to 33 x 16 KiB pages):
+	 *   - L3[0]      covers 0x25800000..0x259fffff (2 MiB fixed HFI queue + ring + SFR window)
+	 *   - L3[1..128] covers 0x25a00000..0x359fffff (256 MiB dynamic scatter-gather IOVA arena)
+	 */
 	if (vsmmu.tables == 0) {
-		if (kmem_alloc_contig(kernel_map, &vsmmu.tables, PAGE_SIZE, PAGE_MASK, 0, 0,
+		if (kmem_alloc_contig(kernel_map, &vsmmu.tables, VIDEO_SMMU_TABLES_BYTES, PAGE_MASK, 0, 0,
 		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-			say("video: failed to allocate apps_smmu page tables\n");
+			say("video: failed to allocate %u KiB apps_smmu page tables\n",
+			    VIDEO_SMMU_TABLES_BYTES / 1024u);
 			goto out_unlock;
 		}
 	}
-	bzero((void *)vsmmu.tables, 3u * 4096u);
+	bzero((void *)vsmmu.tables, VIDEO_SMMU_TABLES_BYTES);
+	bzero(vsmmu.iova_bitmap, sizeof(vsmmu.iova_bitmap));
+	vsmmu.iova_used_blocks = 0;
+
 	l1 = (uint64_t *)(vsmmu.tables + 0x0000u);
 	l2 = (uint64_t *)(vsmmu.tables + 0x1000u);
-	l3 = (uint64_t *)(vsmmu.tables + 0x2000u);
-
 	l1[(VIDEO_IOVA_BASE >> 30) & 0x1ffu] = kvtophys((vm_offset_t)l2) | 3ull;
-	l2[(VIDEO_IOVA_BASE >> 21) & 0x1ffu] = kvtophys((vm_offset_t)l3) | 3ull;
+
+	uint32_t l2_start = (VIDEO_IOVA_BASE >> 21) & 0x1ffu;
+	for (uint32_t k = 0; k < VIDEO_IOVA_TOTAL_L3_COUNT; k++) {
+		l2[l2_start + k] = kvtophys((vm_offset_t)video_smmu_l3_table(k)) | 3ull;
+	}
+	l3_hfi = video_smmu_l3_table(0);
 	for (uint32_t pg = 0; pg < VIDEO_HFI_DMA_TOTAL_BYTES / 4096u; pg++) {
 		uint32_t idx = ((VIDEO_IOVA_BASE >> 12) & 0x1ffu) + pg;
-		l3[idx] = (hfi_dma_phys + (uint64_t)pg * 4096ull) | VIDEO_SMMU_PTE_NC;
+		l3_hfi[idx] = (hfi_dma_phys + (uint64_t)pg * 4096ull) | VIDEO_SMMU_PTE_NC;
 	}
-	darwin_cache_flush(vsmmu.tables, vsmmu.tables + 3u * 4096u);
+	darwin_cache_flush(vsmmu.tables, vsmmu.tables + VIDEO_SMMU_TABLES_BYTES);
 
 	ttbr0 = kvtophys(vsmmu.tables) | ((uint64_t)vsmmu.context << 48);
 	sees = (1u << 31) | ((uint32_t)mask << 16) | sid;
@@ -693,22 +1059,23 @@ video_smmu_setup(void)
 	vsmmu.found = true;
 	vsmmu.on = true;
 	ok = true;
-	say("video: apps_smmu SMR[%u] sid=%#x mask=%#x -> CB%u (IOVA %#x..%#x -> PA %#llx)\n",
+	say("video: apps_smmu SMR[%u] sid=%#x mask=%#x -> CB%u (HFI %#x, dyn %#x..%#x [%u MiB])\n",
 	    vsmmu.match, sid, mask, vsmmu.context, VIDEO_IOVA_BASE,
-	    VIDEO_IOVA_BASE + VIDEO_HFI_DMA_TOTAL_BYTES - 1u, hfi_dma_phys);
+	    VIDEO_IOVA_DYN_BASE, VIDEO_IOVA_DYN_BASE + VIDEO_IOVA_DYN_BYTES - 1u,
+	    VIDEO_IOVA_DYN_BYTES >> 20);
 
 out_unlock:
 	lck_mtx_unlock(&darwin_smmu_lock);
 	return ok;
 }
 
-static void
+static bool
 video_smmu_check_faults(const char *tag)
 {
 	uint32_t fsr, sgfsr;
 
 	if (!vsmmu.on || vsmmu.smmu_cb == 0) {
-		return;
+		return true;
 	}
 	fsr = rd(vsmmu.smmu_cb + SMMU_CB_FSR);
 	sgfsr = rd(vsmmu.smmu_global + SMMU_SGFSR);
@@ -718,9 +1085,11 @@ video_smmu_check_faults(const char *tag)
 		say("video: SMMU FAULT (%s): CB%u fsr=%#x far=%#llx fsynr0=%#x sgfsr=%#x sgfsynr1=%#x\n",
 		    tag, vsmmu.context, fsr, far, rd(vsmmu.smmu_cb + SMMU_CB_FSYNR0),
 		    sgfsr, rd(vsmmu.smmu_global + SMMU_SGFSYNR1));
-	} else {
-		say("video: SMMU clean (%s): CB%u fsr=%#x sgfsr=0\n", tag, vsmmu.context, fsr);
+		return false;
 	}
+	say("video: SMMU clean (%s): CB%u fsr=%#x sgfsr=0 dyn_used=%u\n",
+	    tag, vsmmu.context, fsr, vsmmu.iova_used_blocks);
+	return true;
 }
 
 static void
@@ -732,7 +1101,7 @@ video_smmu_teardown(bool leaving)
 		lck_mtx_lock(&darwin_smmu_lock);
 	}
 	if (vsmmu.on && vsmmu.smmu_global != 0 && vsmmu.smmu_cb != 0) {
-		video_smmu_check_faults("teardown");
+		(void)video_smmu_check_faults("teardown");
 		wr(vsmmu.smmu_global + SMMU_SMR(vsmmu.match), vsmmu.old_smr);
 		wr(vsmmu.smmu_global + SMMU_S2CR(vsmmu.match), vsmmu.old_s2cr);
 		wr(vsmmu.smmu_cb + SMMU_CB_SCTLR, 0);
@@ -779,14 +1148,12 @@ video_pll0_up(void)
 	wr(pll + VCC_PLL_USER_CTL_U, 0x00000805u);
 	wr(pll + VCC_PLL_USER_CTL_U1, 0x00000000u);
 
-	/* Lucid 5LPE configure: update bypass, outputs off, standby, out of reset. */
 	wr(pll + VCC_PLL_MODE, rd(pll + VCC_PLL_MODE) | (1u << 23));
 	wr(pll + VCC_PLL_MODE, rd(pll + VCC_PLL_MODE) & ~1u);
 	wr(pll + VCC_PLL_OPMODE, 0u);
 	wr(pll + VCC_PLL_MODE, rd(pll + VCC_PLL_MODE) | (1u << 2));
 	video_pll0_enabled = true;
 
-	/* Enable: RUN -> wait LOCK_DET -> enable PLLOUT_MAIN -> OUTCTRL. */
 	wr(pll + VCC_PLL_OPMODE, 1u);
 	if (!poll_reg(pll + VCC_PLL_MODE, 1u << 31, 1u << 31, 10u, 2000u, &mode)) {
 		say("video: video_pll0 failed to lock (mode=%#x status=%#x)\n", mode, rd(pll + VCC_PLL_STATUS));
@@ -826,7 +1193,6 @@ video_gdsc_on(uint32_t offset, const char *name)
 		say("video: %s already on (%#x)\n", name, val);
 		return true;
 	}
-	/* Clear HW_CTL so software holds the rail on during firmware boot; keep RETAIN_FF set. */
 	val = (val | CC_GDSC_RETAIN_FF) & ~(CC_GDSC_SW_COLLAPSE | CC_GDSC_HW_CTL);
 	wr(videocc_base + offset, val);
 	if (!poll_reg(videocc_base + offset, CC_GDSC_PWR_ON, CC_GDSC_PWR_ON, 10u, 5000u, &val)) {
@@ -860,11 +1226,7 @@ video_pulse_ares(vm_offset_t base, uint32_t offset, uint32_t delay_us)
 	darwin_barrier();
 }
 
-/*
- * Volatile byte/64-bit zero and copy helpers for VM_WIMG_WCOMB (Normal Non-Cacheable / Device)
- * mappings. XNU's bzero() emits `dc zva`, which faults with ESR=0x96000061 (Alignment fault)
- * on non-cacheable memory, and memcpy() may emit unaligned multi-register stores.
- */
+/* Volatile aligned helpers for VM_WIMG_WCOMB mappings (avoids dc zva alignment faults). */
 static void
 video_wcomb_zero(vm_offset_t dst_va, uint32_t bytes)
 {
@@ -910,7 +1272,7 @@ video_power_clocks_on(void)
 {
 	const struct darwin_board *b = darwin_board();
 	struct darwin_cc_rcg rcg_tcxo = { .source = 0, .halves = 0, .m = 0, .n = 0 };
-	struct darwin_cc_rcg rcg_mvs0 = { .source = 1, .halves = 0, .m = 0, .n = 0 }; /* PLL0_OUT_MAIN / 1 = 720 MHz */
+	struct darwin_cc_rcg rcg_mvs0 = { .source = 1, .halves = 0, .m = 0, .n = 0 };
 	uint32_t v;
 
 	bzero(&cc_gcc_journal, sizeof(cc_gcc_journal));
@@ -931,19 +1293,16 @@ video_power_clocks_on(void)
 	cc_gcc.base = gcc_base;
 	cc_video.base = videocc_base;
 
-	/* Step 1: RPMh mmcx.lvl rail must be powered before touching VIDEOCC. */
 	if (!video_rails_set(true, false)) {
 		return false;
 	}
 
-	/* Step 2: Enable GCC AHB / XO clocks so VIDEOCC registers are accessible without SError. */
 	if (!darwin_cc_branch_on(&cc_gcc_journal, &cc_gcc, GCC_VIDEO_AHB_CBCR, "gcc_video_ahb") ||
 	    !darwin_cc_branch_on(&cc_gcc_journal, &cc_gcc, GCC_VIDEO_XO_CBCR, "gcc_video_xo")) {
 		say("video: GCC video AHB/XO clock enable failed\n");
 		return false;
 	}
 
-	/* Step 3: Enable VIDEOCC critical AHB/XO/SLEEP branches and lock video_pll0 (720 MHz). */
 	(void)darwin_cc_rcg_set(&cc_video_journal, &cc_video, VCC_AHB_CLK_SRC, &rcg_tcxo, 0, "video_cc_ahb_src");
 	(void)darwin_cc_rcg_set(&cc_video_journal, &cc_video, VCC_XO_CLK_SRC, &rcg_tcxo, 0, "video_cc_xo_src");
 	if (!darwin_cc_branch_on(&cc_video_journal, &cc_video, VCC_AHB_CBCR, "video_cc_ahb") ||
@@ -963,18 +1322,15 @@ video_power_clocks_on(void)
 	say("video: videocc dividers: mvs0c_div2=%#x mvs0_div=%#x\n",
 	    rd(videocc_base + VCC_MVS0C_DIV2_REG), rd(videocc_base + VCC_MVS0_DIV_REG));
 
-	/* Step 4: Controller power domain (mvs0c_gdsc), reset pulse, AXI0 & mvs0c clocks. */
 	if (!video_gdsc_on(VCC_MVS0C_GDSCR, "mvs0c_gdsc")) {
 		return false;
 	}
-	/* Pulse bus/core ARES cleanly while branches are off, matching iris_vpu_power_on_controller(). */
 	if ((rd(gcc_base + GCC_VIDEO_AXI0_CBCR) & CC_CBCR_ENABLE) == 0) {
 		video_pulse_ares(gcc_base, GCC_VIDEO_AXI0_CBCR, 400u);
 	}
 	if ((rd(videocc_base + VCC_MVS0C_CBCR) & CC_CBCR_ENABLE) == 0) {
 		video_pulse_ares(videocc_base, VCC_MVS0C_CBCR, 400u);
 	}
-	/* gcc_video_axi0_clk is an external clock (BRANCH_HALT_SKIP): set ENABLE without waiting on CLK_OFF. */
 	v = rd(gcc_base + GCC_VIDEO_AXI0_CBCR);
 	wr(gcc_base + GCC_VIDEO_AXI0_CBCR, v | CC_CBCR_ENABLE);
 	darwin_barrier();
@@ -984,7 +1340,6 @@ video_power_clocks_on(void)
 		return false;
 	}
 
-	/* Step 5: VCODEC core power domain (mvs0_gdsc) and mvs0_clk. */
 	if (!video_gdsc_on(VCC_MVS0_GDSCR, "mvs0_gdsc")) {
 		return false;
 	}
@@ -993,7 +1348,6 @@ video_power_clocks_on(void)
 		return false;
 	}
 
-	/* Step 6: VPU preset register (CORE_CLK_RUN) and interrupt mask init. */
 	wr(vpu_base + VPU_WRAPPER_CORE_CLK_CONFIG, 0u);
 	v = rd(vpu_base + VPU_WRAPPER_INTR_MASK);
 	wr(vpu_base + VPU_WRAPPER_INTR_MASK, v & ~(VPU_INTR_WD | VPU_INTR_A2H));
@@ -1008,18 +1362,12 @@ video_pas_shutdown(void)
 {
 	uint32_t v;
 
-	/* Mask VPU wrapper interrupts before asking TrustZone to shut down the VPU core. */
 	if (vpu_base != 0 && video_pas_active) {
 		v = rd(vpu_base + VPU_WRAPPER_INTR_MASK);
 		wr(vpu_base + VPU_WRAPPER_INTR_MASK, v | VPU_INTR_WD | VPU_INTR_A2H);
 		darwin_barrier();
 	}
 
-	/*
-	 * Call SCM_PAS_SHUTDOWN(9) FIRST while controller clocks and GDSCs are still active
-	 * (matching iris_core_deinit): TrustZone itself halts and resets the Xtensa core and
-	 * TZ-protected wrapper registers. HLOS must not touch WRAPPER_TZ_CTL_AXI_CLK_CFG on SM8350.
-	 */
 	if (video_pas_active) {
 		const struct darwin_board *b = darwin_board();
 		uint64_t ans = ~0ull;
@@ -1033,14 +1381,6 @@ video_pas_shutdown(void)
 static void
 video_power_clocks_off(bool leaving)
 {
-	/*
-	 * Strict reverse power-down order (after PAS_SHUTDOWN and SMMU teardown):
-	 *   1. Disable mvs0_clk & collapse mvs0_gdsc (clearing HW_CTL and setting SW_COLLAPSE atomically).
-	 *   2. Gate mvs0c_clk & gcc_video_axi0_clk, then collapse mvs0c_gdsc.
-	 *   3. Power down video_pll0 and undo remaining VIDEOCC clocks/RCGs while GCC_VIDEO_AHB is STILL ON.
-	 *   4. Undo GCC_VIDEO_XO and GCC_VIDEO_AHB LAST so no VIDEOCC MMIO ever happens with AHB off.
-	 *   5. Release our logical MMCX tracking (leaving the shared display MMCX rail intact).
-	 */
 	if (videocc_base != 0) {
 		video_hwmode_on = false;
 		(void)darwin_cc_branch_off(&cc_video, VCC_MVS0_CBCR, "video_cc_mvs0");
@@ -1072,7 +1412,6 @@ video_pas_load_and_auth(void)
 	uint64_t ans = ~0ull;
 	int rc;
 
-	/* Step 1: Pass MDT header + hash segment to TrustZone via SCM_PAS_INIT_IMAGE. */
 	hdr_alloc = ((vm_size_t)vfw.header_size + PAGE_SIZE - 1u) & ~(vm_size_t)(PAGE_SIZE - 1u);
 	if (kmem_alloc(kernel_map, &hdr_page, hdr_alloc, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
@@ -1090,7 +1429,6 @@ video_pas_load_and_auth(void)
 	}
 	say("video: SCM_PAS_INIT_IMAGE(%u) accepted\n", b->video.pas_id);
 
-	/* Step 2: Tell TrustZone the reserved PIL physical region & span. */
 	ans = ~0ull;
 	rc = darwin_scm_call(SCM_PAS_MEM_SETUP | SCM_64 | SCM_SIP, SCM_THREE_VALUES,
 	    b->video.pas_id, b->video.memory, vfw.span_size, &ans);
@@ -1100,7 +1438,6 @@ video_pas_load_and_auth(void)
 		return false;
 	}
 
-	/* Step 3: Zero pil_video_region and copy relocated ELF load segments into it (avoid dc zva on WCOMB). */
 	pil_va = ml_io_map_unmappable(b->video.memory, b->video.memory_size, VM_WIMG_WCOMB);
 	if (pil_va == 0) {
 		say("video: failed to map pil_video_region %#llx (%#x)\n", b->video.memory, b->video.memory_size);
@@ -1116,7 +1453,6 @@ video_pas_load_and_auth(void)
 	darwin_barrier();
 	ml_io_unmap(pil_va, b->video.memory_size);
 
-	/* Step 4: Authenticate signatures & release VPU out of TrustZone reset. */
 	ans = ~0ull;
 	rc = darwin_scm_call(SCM_PAS_AUTH_AND_RESET | SCM_64 | SCM_SIP, SCM_ONE_VALUE,
 	    b->video.pas_id, 0, 0, &ans);
@@ -1127,7 +1463,6 @@ video_pas_load_and_auth(void)
 	video_pas_active = true;
 	say("video: SCM_PAS_AUTH_AND_RESET(%u) OK\n", b->video.pas_id);
 
-	/* Step 5: Configure TrustZone secure vs non-secure video IOVA split for VPU 2.0. */
 	ans = ~0ull;
 	rc = darwin_scm_call4(SCM_MP_VIDEO_VAR | SCM_64 | SCM_SIP, SCM_FOUR_VALUES,
 	    VIDEO_TZ_CP_START, VIDEO_TZ_CP_SIZE, VIDEO_TZ_NONPIXEL_START, VIDEO_TZ_NONPIXEL_SIZE, &ans);
@@ -1139,20 +1474,18 @@ video_pas_load_and_auth(void)
 	return true;
 }
 
-/* ---- VPU interrupt handler, firmware boot, and HFI Gen1 handshake ----------------------- */
+/* ---- VPU interrupt handler, SFR/debug drain, and persistent HFI RX dispatcher ----------- */
 
 static void
 video_irq_handler(__unused void *context, uint32_t intid)
 {
 	uint32_t st;
 
-	/* Mask level-triggered SPI first to guarantee we can never storm on an unhandled bit. */
 	gic_v3_spi_mask(intid);
 	if (vpu_base == 0) {
 		return;
 	}
 	st = rd(vpu_base + VPU_WRAPPER_INTR_STATUS);
-	/* Acknowledge Xtensa->host interrupt so A2H line deasserts. */
 	wr(vpu_base + VPU_CPU_CS_A2HSOFTINTCLR, 1u);
 	darwin_barrier();
 
@@ -1211,7 +1544,6 @@ video_drain_debug_queue(void)
 		}
 		memcpy(line, dbg_pkt + sizeof(struct video_hfi_msg_debug_hdr), mlen);
 		line[mlen] = '\0';
-		/* Trim trailing newline for clean kernel logs. */
 		while (mlen > 0 && (line[mlen - 1u] == '\n' || line[mlen - 1u] == '\r')) {
 			line[--mlen] = '\0';
 		}
@@ -1222,11 +1554,310 @@ video_drain_debug_queue(void)
 }
 
 static bool
+video_hfi_send(const void *pkt, uint32_t size)
+{
+	bool ok;
+
+	lck_mtx_lock(&video_tx_lock);
+	ok = video_hfi_ring_push(&hfi_rings[VIDEO_HFI_Q_CMD], pkt, size);
+	if (ok && vpu_base != 0) {
+		wr(vpu_base + VPU_CPU_IC_SOFTINT, 1u);
+		darwin_barrier();
+	}
+	lck_mtx_unlock(&video_tx_lock);
+	if (!ok) {
+		say("video: HFI CMDQ push failed (size=%u)\n", size);
+	}
+	return ok;
+}
+
+static struct darwin_video_session *
+video_find_session_locked(uint32_t session_id)
+{
+	for (uint32_t i = 0; i < VIDEO_MAX_SESSIONS; i++) {
+		if (video_sessions[i].in_use && video_sessions[i].session_id == session_id) {
+			return &video_sessions[i];
+		}
+	}
+	return NULL;
+}
+
+static void
+video_dispatch_session_msg(struct darwin_video_session *s, const uint8_t *pkt, uint32_t len, uint32_t pkt_type)
+{
+	lck_mtx_lock(&s->lock);
+
+	if (pkt_type == VIDEO_HFI_MSG_EVENT_NOTIFY && len >= sizeof(struct video_hfi_msg_event_hdr)) {
+		struct video_hfi_msg_event_hdr ev;
+		memcpy(&ev, pkt, sizeof(ev));
+		if (ev.event_id == VIDEO_HFI_EVENT_SESSION_SEQ_CHANGED) {
+			struct video_hfi_seq_info si;
+			if (video_hfi_parse_seq_changed(pkt, len, &si)) {
+				s->pending_seq = si;
+				s->drc_event_data1 = ev.event_data1;
+				s->drc_pending = true;
+				say("video: sess %#x SEQ_CHANGED: %ux%u (crop %u,%u %ux%u) dpb_min=%u bit_depth=%u data1=%#x\n",
+				    s->session_id, si.width, si.height, si.crop_left, si.crop_top,
+				    si.crop_width, si.crop_height, si.fw_min_count, si.bit_depth, ev.event_data1);
+			} else {
+				say("video: sess %#x malformed SEQ_CHANGED (len=%u data2=%u)\n",
+				    s->session_id, len, ev.event_data2);
+				s->fatal_err = 0xdead0001u;
+			}
+		} else if (ev.event_id == VIDEO_HFI_EVENT_SESSION_ERROR) {
+			say("video: sess %#x SESSION_ERROR data1=%#x data2=%#x\n",
+			    s->session_id, ev.event_data1, ev.event_data2);
+			if (ev.event_data1 != VIDEO_HFI_ERR_UNSUPPORTED_SETTING) {
+				s->fatal_err = ev.event_data1 ? ev.event_data1 : 0xdead0002u;
+			}
+		} else {
+			say("video: sess %#x EVENT id=%#x data1=%#x data2=%#x\n",
+			    s->session_id, ev.event_id, ev.event_data1, ev.event_data2);
+		}
+		thread_wakeup((event_t)s);
+	} else if (pkt_type == VIDEO_HFI_MSG_SESSION_EMPTY_BUFFER && len >= sizeof(struct video_hfi_msg_etb_done)) {
+		struct video_hfi_msg_etb_done etb;
+		memcpy(&etb, pkt, sizeof(etb));
+		if (etb.shdr.error_type == VIDEO_HFI_ERR_UNSUPPORTED_STREAM) {
+			say("video: sess %#x ETB unsupported stream\n", s->session_id);
+			s->fatal_err = etb.shdr.error_type;
+		}
+		if (etb.packet_buffer != VIDEO_HFI_DRAIN_DUMMY_ADDR && etb.input_tag < VIDEO_IN_SLOTS) {
+			s->in_slots[etb.input_tag].queued = false;
+			s->etb_done_count++;
+		}
+		thread_wakeup((event_t)s);
+	} else if (pkt_type == VIDEO_HFI_MSG_SESSION_FILL_BUFFER && len >= sizeof(struct video_hfi_msg_ftb_uncomp_done)) {
+		struct video_hfi_msg_ftb_uncomp_done ftb;
+		memcpy(&ftb, pkt, sizeof(ftb));
+		if (ftb.stream_id == 0u) {
+			/* Internal UBWC DPB buffer: immediately recycle back to VPU while active. */
+			if (ftb.output_tag < s->dpb_count) {
+				struct video_dpb_slot *ds = &s->dpb_slots[ftb.output_tag];
+				ds->queued = false;
+				if (!s->stopping && !s->flushing && !s->drc_pending && s->fatal_err == 0 &&
+				    ds->buf.iova != 0) {
+					struct video_hfi_session_ftb_pkt rq;
+					video_hfi_build_session_ftb(&rq, s->session_id, 0u,
+					    ds->buf.iova, ds->buf.req_size, ftb.output_tag);
+					if (video_hfi_send(&rq, sizeof(rq))) {
+						ds->queued = true;
+					}
+				}
+			}
+		} else {
+			/* Linear NV12 output buffer (stream_id == 1 / HFI_BUFFER_OUTPUT2). */
+			if ((ftb.flags & VIDEO_HFI_BUF_FLAG_EOS) && ftb.filled_len == 0) {
+				s->eos_reached = true;
+			}
+			if (ftb.output_tag < s->out_count) {
+				struct video_out_slot *os = &s->out_slots[ftb.output_tag];
+				os->queued = false;
+				if (ftb.filled_len > 0 && ftb.error_type == VIDEO_HFI_ERR_NONE) {
+					os->ready = true;
+					os->pts = ((uint64_t)ftb.time_stamp_hi << 32) | ftb.time_stamp_lo;
+					os->filled_len = ftb.filled_len;
+					os->offset = ftb.offset;
+					os->frame_width = ftb.frame_width ? ftb.frame_width : s->width;
+					os->frame_height = ftb.frame_height ? ftb.frame_height : s->height;
+					os->pic_type = ftb.picture_type;
+					os->flags = ftb.flags;
+					uint32_t next_tail = (s->ready_tail + 1u) % VIDEO_READY_FIFO_CAP;
+					if (next_tail != s->ready_head) {
+						s->ready_fifo[s->ready_tail] = ftb.output_tag;
+						s->ready_tail = next_tail;
+					}
+					s->ftb_done_count++;
+					if (ftb.flags & VIDEO_HFI_BUF_FLAG_EOS) {
+						s->eos_reached = true;
+					}
+				} else {
+					if (ftb.error_type != VIDEO_HFI_ERR_NONE) {
+						say("video: sess %#x FTB(out) err=%#x flags=%#x len=%u\n",
+						    s->session_id, ftb.error_type, ftb.flags, ftb.filled_len);
+					}
+					if (!s->stopping && !s->flushing && !s->drc_pending &&
+					    !s->eos_reached && s->fatal_err == 0 && os->buf.iova != 0) {
+						struct video_hfi_session_ftb_pkt rq;
+						video_hfi_build_session_ftb(&rq, s->session_id, 1u,
+						    os->buf.iova, os->buf.req_size, ftb.output_tag);
+						if (video_hfi_send(&rq, sizeof(rq))) {
+							os->queued = true;
+						}
+					}
+				}
+			}
+		}
+		thread_wakeup((event_t)s);
+	} else if (pkt_type == VIDEO_HFI_MSG_SESSION_FLUSH && len >= sizeof(struct video_hfi_msg_session_flush_done)) {
+		struct video_hfi_msg_session_flush_done fl;
+		memcpy(&fl, pkt, sizeof(fl));
+		s->flush_err = fl.shdr.error_type;
+		s->flush_seq++;
+		thread_wakeup((event_t)s);
+	} else if (len >= sizeof(struct video_hfi_msg_session_hdr)) {
+		struct video_hfi_msg_session_hdr sh;
+		memcpy(&sh, pkt, sizeof(sh));
+		s->last_cmd_msg = pkt_type;
+		s->last_cmd_err = sh.error_type;
+		s->cmd_seq++;
+		if (sh.error_type != VIDEO_HFI_ERR_NONE) {
+			say("video: sess %#x msg %#x returned err=%#x\n",
+			    s->session_id, pkt_type, sh.error_type);
+		}
+		thread_wakeup((event_t)s);
+	}
+
+	lck_mtx_unlock(&s->lock);
+}
+
+static void
+video_process_msg(const uint8_t *pkt, uint32_t len)
+{
+	struct video_hfi_pkt_hdr hdr;
+
+	if (len < sizeof(hdr)) {
+		return;
+	}
+	memcpy(&hdr, pkt, sizeof(hdr));
+
+	if (hdr.pkt_type == VIDEO_HFI_MSG_SYS_INIT) {
+		if (video_hfi_parse_sys_init_done(pkt, len, &video_caps)) {
+			video_sys_init_ok = (video_caps.error_type == VIDEO_HFI_ERR_NONE);
+			say("video: HFI_MSG_SYS_INIT_DONE: err=%#x props=%u dec=%#x(%s%s%s%s) enc=%#x\n",
+			    video_caps.error_type, video_caps.num_properties,
+			    video_caps.dec_codecs,
+			    (video_caps.dec_codecs & VIDEO_HFI_CODEC_H264) ? "H264 " : "",
+			    (video_caps.dec_codecs & VIDEO_HFI_CODEC_HEVC) ? "HEVC " : "",
+			    (video_caps.dec_codecs & VIDEO_HFI_CODEC_VP9)  ? "VP9 "  : "",
+			    (video_caps.dec_codecs & VIDEO_HFI_CODEC_VP8)  ? "VP8"   : "",
+			    video_caps.enc_codecs);
+		} else {
+			say("video: malformed HFI_MSG_SYS_INIT_DONE (len=%u)\n", len);
+		}
+		video_sys_init_done = true;
+		thread_wakeup((event_t)&video_sys_event);
+		return;
+	}
+
+	if (hdr.pkt_type == VIDEO_HFI_MSG_SYS_PROPERTY_INFO) {
+		if (video_hfi_parse_image_version(pkt, len, video_fw_version, sizeof(video_fw_version))) {
+			video_fw_ver_ok = true;
+			say("video: HFI_PROPERTY_SYS_IMAGE_VERSION: %s\n", video_fw_version);
+		}
+		thread_wakeup((event_t)&video_sys_event);
+		return;
+	}
+
+	if (hdr.pkt_type == VIDEO_HFI_MSG_EVENT_NOTIFY && len >= sizeof(struct video_hfi_msg_event_hdr)) {
+		struct video_hfi_msg_event_hdr ev;
+		memcpy(&ev, pkt, sizeof(ev));
+		if (ev.event_id == VIDEO_HFI_EVENT_SYS_ERROR) {
+			say("video: HFI_EVENT_SYS_ERROR sess=%#x data1=%#x data2=%#x\n",
+			    ev.session_id, ev.event_data1, ev.event_data2);
+			video_dump_sfr();
+			lck_mtx_lock(&video_sess_lock);
+			for (uint32_t i = 0; i < VIDEO_MAX_SESSIONS; i++) {
+				if (video_sessions[i].in_use) {
+					video_sessions[i].fatal_err = 0xdeadffffu;
+					thread_wakeup((event_t)&video_sessions[i]);
+				}
+			}
+			lck_mtx_unlock(&video_sess_lock);
+			return;
+		}
+	}
+
+	if (len >= sizeof(struct video_hfi_session_hdr)) {
+		struct video_hfi_session_hdr sh;
+		memcpy(&sh, pkt, sizeof(sh));
+		lck_mtx_lock(&video_sess_lock);
+		struct darwin_video_session *s = video_find_session_locked(sh.session_id);
+		if (s != NULL) {
+			video_dispatch_session_msg(s, pkt, len, hdr.pkt_type);
+		} else {
+			say("video: orphan HFI msg %#x for unknown session %#x (len=%u)\n",
+			    hdr.pkt_type, sh.session_id, len);
+		}
+		lck_mtx_unlock(&video_sess_lock);
+	}
+}
+
+static void
+video_rx_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	static uint8_t rx_pkt[VIDEO_HFI_MAX_PKT_BYTES];
+
+	thread_set_thread_name(current_thread(), "darwin-video-rx");
+	video_rx_running = true;
+
+	while (!video_rx_stop && !video_stopping) {
+		int n;
+		bool got_any = false;
+
+		while ((n = video_hfi_ring_pop(&hfi_rings[VIDEO_HFI_Q_MSG], rx_pkt, sizeof(rx_pkt))) > 0) {
+			video_process_msg(rx_pkt, (uint32_t)n);
+			got_any = true;
+		}
+		video_drain_debug_queue();
+
+		if (video_wd_count != 0) {
+			say("video: VPU watchdog interrupt fired (wd=%u)\n", video_wd_count);
+			video_dump_sfr();
+			(void)video_smmu_check_faults("watchdog");
+			break;
+		}
+
+		if (!got_any) {
+			uint64_t nap;
+			if (video_irq_attached && !video_rx_stop) {
+				gic_v3_spi_unmask(32u + darwin_board()->video.irq);
+			}
+			clock_interval_to_deadline(25u, NSEC_PER_MSEC, &nap);
+			assert_wait_deadline((event_t)&video_irq_count, THREAD_UNINT, nap);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+	}
+
+	video_rx_running = false;
+	video_rx_exited = true;
+	thread_wakeup((event_t)&video_rx_exited);
+}
+
+static bool
+video_rx_start(void)
+{
+	thread_t th = THREAD_NULL;
+
+	video_rx_stop = false;
+	video_rx_exited = false;
+	if (kernel_thread_start(video_rx_thread, NULL, &th) != KERN_SUCCESS) {
+		say("video: failed to start HFI RX thread\n");
+		return false;
+	}
+	thread_deallocate(th);
+	return true;
+}
+
+static void
+video_rx_shutdown(void)
+{
+	if (!video_rx_running && video_rx_exited) {
+		return;
+	}
+	video_rx_stop = true;
+	thread_wakeup((event_t)&video_irq_count);
+	for (unsigned i = 0; i < 100 && !video_rx_exited; i++) {
+		delay_for_interval(5u, NSEC_PER_MSEC);
+		thread_wakeup((event_t)&video_irq_count);
+	}
+}
+
+static bool
 video_boot_xtensa(void)
 {
 	uint32_t ctrl = 0;
 
-	/* Program UC region, queue table, and SFR IOVAs (Gen1 core_arch = 0). */
 	wr(vpu_base + VPU_CPU_CS_UC_REGION_ADDR, VIDEO_IOVA_BASE);
 	wr(vpu_base + VPU_CPU_CS_UC_REGION_SIZE, VIDEO_HFI_UC_REGION_SIZE);
 	wr(vpu_base + VPU_CPU_CS_QTBL_ADDR, VIDEO_IOVA_BASE);
@@ -1234,7 +1865,6 @@ video_boot_xtensa(void)
 	wr(vpu_base + VPU_CPU_CS_SFR_ADDR, VIDEO_IOVA_BASE + VIDEO_HFI_OFF_SFR);
 	darwin_barrier();
 
-	/* Release Xtensa control init and wait for CTRL_STATUS to become non-zero. */
 	wr(vpu_base + VPU_CPU_CS_CTRL_INIT, 1u);
 	wr(vpu_base + VPU_CPU_CS_SCIACMDARG3, 1u);
 	darwin_barrier();
@@ -1250,14 +1880,13 @@ video_boot_xtensa(void)
 		say("video: Xtensa boot failed (CTRL_STATUS=%#x, TZ_CPU_STATUS=%#x)\n",
 		    ctrl, rd(vpu_base + VPU_WRAPPER_TZ_CPU_STATUS));
 		video_dump_sfr();
-		video_smmu_check_faults("xtensa-boot");
+		(void)video_smmu_check_faults("xtensa-boot");
 		return false;
 	}
 
 	wr(vpu_base + VPU_CPU_CS_H2XSOFTINTEN, 1u);
 	wr(vpu_base + VPU_CPU_CS_X2RPMH, 0u);
 
-	/* Switch VCODEC bridge & mvs0_gdsc into hardware-controlled power mode (iris_vpu_set_hwmode). */
 	wr(vpu_base + VPU_CPU_CS_AHB_BRIDGE_RESET, 3u);
 	wr(vpu_base + VPU_CPU_CS_AHB_BRIDGE_RESET, 2u);
 	wr(vpu_base + VPU_CPU_CS_AHB_BRIDGE_RESET, 0u);
@@ -1271,71 +1900,18 @@ video_boot_xtensa(void)
 }
 
 static bool
-video_hfi_send(const void *pkt, uint32_t size)
-{
-	if (!video_hfi_ring_push(&hfi_rings[VIDEO_HFI_Q_CMD], pkt, size)) {
-		say("video: HFI CMDQ push failed (size=%u)\n", size);
-		return false;
-	}
-	wr(vpu_base + VPU_CPU_IC_SOFTINT, 1u);
-	darwin_barrier();
-	return true;
-}
-
-static void
-video_process_msg(const uint8_t *pkt, uint32_t len)
-{
-	struct video_hfi_pkt_hdr hdr;
-
-	memcpy(&hdr, pkt, sizeof(hdr));
-	if (hdr.pkt_type == VIDEO_HFI_MSG_SYS_INIT) {
-		if (video_hfi_parse_sys_init_done(pkt, len, &video_caps)) {
-			video_sys_init_ok = (video_caps.error_type == VIDEO_HFI_ERR_NONE);
-			say("video: HFI_MSG_SYS_INIT_DONE: err=%#x props=%u dec=%#x(%s%s%s%s) enc=%#x\n",
-			    video_caps.error_type, video_caps.num_properties,
-			    video_caps.dec_codecs,
-			    (video_caps.dec_codecs & VIDEO_HFI_CODEC_H264) ? "H264 " : "",
-			    (video_caps.dec_codecs & VIDEO_HFI_CODEC_HEVC) ? "HEVC " : "",
-			    (video_caps.dec_codecs & VIDEO_HFI_CODEC_VP9)  ? "VP9 "  : "",
-			    (video_caps.dec_codecs & VIDEO_HFI_CODEC_VP8)  ? "VP8"   : "",
-			    video_caps.enc_codecs);
-			if (video_caps.have_max_sessions) {
-				say("video: HFI max_sessions=%u\n", video_caps.max_sessions);
-			}
-		} else {
-			say("video: malformed HFI_MSG_SYS_INIT_DONE (len=%u)\n", len);
-		}
-	} else if (hdr.pkt_type == VIDEO_HFI_MSG_SYS_PROPERTY_INFO) {
-		if (video_hfi_parse_image_version(pkt, len, video_fw_version, sizeof(video_fw_version))) {
-			video_fw_ver_ok = true;
-			say("video: HFI_PROPERTY_SYS_IMAGE_VERSION: %s\n", video_fw_version);
-		} else {
-			say("video: HFI_MSG_SYS_PROPERTY_INFO (len=%u)\n", len);
-		}
-	} else if (hdr.pkt_type == VIDEO_HFI_MSG_EVENT_NOTIFY && len >= sizeof(struct video_hfi_msg_event_hdr)) {
-		struct video_hfi_msg_event_hdr ev;
-		memcpy(&ev, pkt, sizeof(ev));
-		say("video: HFI_MSG_EVENT_NOTIFY: sess=%#x event=%#x data1=%#x data2=%#x\n",
-		    ev.session_id, ev.event_id, ev.event_data1, ev.event_data2);
-	} else {
-		say("video: HFI_MSG pkt_type=%#x size=%u\n", hdr.pkt_type, hdr.size);
-	}
-}
-
-static bool
 video_hfi_handshake(void)
 {
-	static uint8_t rx_pkt[VIDEO_HFI_MAX_PKT_BYTES];
 	struct video_hfi_sys_init_pkt init_pkt;
 	struct video_hfi_sys_get_prop_pkt ver_pkt;
 	struct video_hfi_sys_set_u32_prop_pkt pwr_pkt;
 	uint64_t deadline;
 
+	video_sys_init_done = false;
 	video_sys_init_ok = false;
 	video_fw_ver_ok = false;
 	video_fw_version[0] = '\0';
 
-	/* 1. Send HFI_CMD_SYS_INIT + HFI_CMD_SYS_GET_PROPERTY(IMAGE_VERSION) + POWER_PLANE_CTRL. */
 	video_hfi_build_sys_init(&init_pkt);
 	if (!video_hfi_send(&init_pkt, sizeof(init_pkt))) {
 		return false;
@@ -1349,43 +1925,23 @@ video_hfi_handshake(void)
 		return false;
 	}
 
-	/* 2. Wait up to 2000 ms for both SYS_INIT_DONE and IMAGE_VERSION responses. */
 	clock_interval_to_deadline(2000u, NSEC_PER_MSEC, &deadline);
-	while (!(video_sys_init_ok && video_fw_ver_ok) && !video_stopping) {
-		int n;
-		bool got_any = false;
-
-		while ((n = video_hfi_ring_pop(&hfi_rings[VIDEO_HFI_Q_MSG], rx_pkt, sizeof(rx_pkt))) > 0) {
-			video_process_msg(rx_pkt, (uint32_t)n);
-			got_any = true;
-		}
-		video_drain_debug_queue();
-		if (video_sys_init_ok && video_fw_ver_ok) {
+	while (!(video_sys_init_done && video_fw_ver_ok) && !video_stopping && video_wd_count == 0) {
+		if (mach_absolute_time() >= deadline) {
 			break;
 		}
-		if (mach_absolute_time() >= deadline || video_wd_count != 0) {
-			break;
-		}
-		if (!got_any) {
-			uint64_t nap;
-			if (video_irq_attached) {
-				gic_v3_spi_unmask(32u + darwin_board()->video.irq);
-			}
-			clock_interval_to_deadline(20u, NSEC_PER_MSEC, &nap);
-			assert_wait_deadline((event_t)&video_irq_count, THREAD_UNINT, nap);
-			thread_block(THREAD_CONTINUE_NULL);
-		}
+		uint64_t nap;
+		clock_interval_to_deadline(20u, NSEC_PER_MSEC, &nap);
+		assert_wait_deadline((event_t)&video_sys_event, THREAD_UNINT, nap);
+		thread_block(THREAD_CONTINUE_NULL);
 	}
 
-	video_drain_debug_queue();
 	if (!video_sys_init_ok) {
-		say("video: HFI SYS_INIT timed out or failed (irqs=%u seen=%#x wd=%u ctrl=%#x msg_r=%u msg_w=%u cmd_r=%u cmd_w=%u)\n",
+		say("video: HFI SYS_INIT timed out or failed (irqs=%u seen=%#x wd=%u ctrl=%#x)\n",
 		    video_irq_count, video_irq_seen, video_wd_count,
-		    rd(vpu_base + VPU_CPU_CS_CTRL_STATUS),
-		    hfi_rings[VIDEO_HFI_Q_MSG].qhdr->read_idx, hfi_rings[VIDEO_HFI_Q_MSG].qhdr->write_idx,
-		    hfi_rings[VIDEO_HFI_Q_CMD].qhdr->read_idx, hfi_rings[VIDEO_HFI_Q_CMD].qhdr->write_idx);
+		    rd(vpu_base + VPU_CPU_CS_CTRL_STATUS));
 		video_dump_sfr();
-		video_smmu_check_faults("hfi-timeout");
+		(void)video_smmu_check_faults("hfi-timeout");
 		return false;
 	}
 
@@ -1394,13 +1950,1082 @@ video_hfi_handshake(void)
 	return true;
 }
 
+/* ---- Phase 2: HFI Gen1 hardware decode session engine ----------------------------------- */
+
+/* Wait for s->cmd_seq to advance past old_seq (s->lock MUST be held on entry and exit). */
+static int
+video_sess_wait_cmd_locked(struct darwin_video_session *s, uint32_t old_seq, uint32_t expect_msg, uint32_t timeout_ms)
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+	while (s->cmd_seq == old_seq && s->fatal_err == 0 && !video_stopping) {
+		if (mach_absolute_time() >= deadline) {
+			say("video: sess %#x cmd wait %#x timed out (%u ms)\n", s->session_id, expect_msg, timeout_ms);
+			return ETIMEDOUT;
+		}
+		lck_mtx_sleep_deadline(&s->lock, LCK_SLEEP_DEFAULT, (event_t)s, THREAD_UNINT, deadline);
+	}
+	if (s->fatal_err != 0) {
+		return EIO;
+	}
+	if (s->cmd_seq == old_seq) {
+		return ECANCELED;
+	}
+	if (s->last_cmd_msg != expect_msg || s->last_cmd_err != VIDEO_HFI_ERR_NONE) {
+		say("video: sess %#x expected msg %#x, got %#x err=%#x\n",
+		    s->session_id, expect_msg, s->last_cmd_msg, s->last_cmd_err);
+		return EIO;
+	}
+	return 0;
+}
+
+static int
+video_sess_wait_flush_locked(struct darwin_video_session *s, uint32_t old_fseq, uint32_t timeout_ms)
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+	while (s->flush_seq == old_fseq && s->fatal_err == 0 && !video_stopping) {
+		if (mach_absolute_time() >= deadline) {
+			say("video: sess %#x FLUSH timed out\n", s->session_id);
+			return ETIMEDOUT;
+		}
+		lck_mtx_sleep_deadline(&s->lock, LCK_SLEEP_DEFAULT, (event_t)s, THREAD_UNINT, deadline);
+	}
+	if (s->fatal_err != 0 || s->flush_err != VIDEO_HFI_ERR_NONE) {
+		return EIO;
+	}
+	return 0;
+}
+
+static inline uint32_t
+video_sess_default_dpb_count(uint32_t width, uint32_t height)
+{
+	/* 20 covers worst-case H.264/HEVC DPB up to 1080p; cap 4K initial hint at 10 to bound COMV memory. */
+	return ((uint64_t)width * (uint64_t)height > 1920ull * 1088ull) ? 10u : 20u;
+}
+
+/* Send split-mode decoder properties (UBWC DPB on OUTPUT + linear NV12 on OUTPUT2). */
+static bool
+video_sess_send_config_props(struct darwin_video_session *s, bool include_input)
+{
+	struct video_hfi_session_set_u32_pkt u32p;
+	struct video_hfi_session_set_uncomp_fmt_pkt fmtp;
+	struct video_hfi_session_set_constraints_pkt conp;
+	struct video_hfi_session_set_buf_count_pkt cntp;
+	struct video_hfi_session_set_multistream_pkt msp;
+	struct video_hfi_session_set_framesize_pkt fsp;
+	struct video_hfi_session_set_buf_size_pkt szp;
+	uint32_t def_dpb = video_sess_default_dpb_count(s->width, s->height);
+	uint32_t dpb_cnt = s->dpb_count ? s->dpb_count : def_dpb;
+	uint32_t out_cnt = s->out_count ? s->out_count : def_dpb;
+	uint32_t al_w = video_align_up(s->width, 128u);
+	uint32_t al_h = video_align_up(s->height, 32u);
+
+	if (include_input) {
+		video_hfi_build_session_set_u32(&u32p, s->session_id,
+		    VIDEO_HFI_PROP_PARAM_WORK_ROUTE, VIDEO_HFI_SM8350_VPP_PIPES);
+		if (!video_hfi_send(&u32p, sizeof(u32p))) return false;
+
+		video_hfi_build_session_set_u32(&u32p, s->session_id,
+		    VIDEO_HFI_PROP_PARAM_WORK_MODE, VIDEO_HFI_WORK_MODE_STAGE_2);
+		if (!video_hfi_send(&u32p, sizeof(u32p))) return false;
+
+		video_hfi_build_session_set_u32(&u32p, s->session_id,
+		    VIDEO_HFI_PROP_CONFIG_VIDEOCORES_USAGE, VIDEO_HFI_CORE_ID_1);
+		if (!video_hfi_send(&u32p, sizeof(u32p))) return false;
+	}
+
+	/* Split-mode color formats: OUTPUT = NV12_UBWC (internal DPB), OUTPUT2 = NV12 (linear host output) */
+	video_hfi_build_session_set_uncomp_fmt(&fmtp, s->session_id, VIDEO_HFI_BUF_OUTPUT, VIDEO_HFI_FMT_NV12_UBWC);
+	if (!video_hfi_send(&fmtp, sizeof(fmtp))) return false;
+	video_hfi_build_session_set_uncomp_fmt(&fmtp, s->session_id, VIDEO_HFI_BUF_OUTPUT2, VIDEO_HFI_FMT_NV12);
+	if (!video_hfi_send(&fmtp, sizeof(fmtp))) return false;
+
+	video_hfi_build_session_set_nv12_constraints(&conp, s->session_id);
+	if (!video_hfi_send(&conp, sizeof(conp))) return false;
+
+	video_hfi_build_session_set_buf_count(&cntp, s->session_id, VIDEO_HFI_BUF_INPUT, 32u, 32u);
+	if (!video_hfi_send(&cntp, sizeof(cntp))) return false;
+	video_hfi_build_session_set_buf_count(&cntp, s->session_id, VIDEO_HFI_BUF_OUTPUT, dpb_cnt, dpb_cnt);
+	if (!video_hfi_send(&cntp, sizeof(cntp))) return false;
+	video_hfi_build_session_set_buf_count(&cntp, s->session_id, VIDEO_HFI_BUF_OUTPUT2,
+	    video_u32_max(dpb_cnt, out_cnt), dpb_cnt);
+	if (!video_hfi_send(&cntp, sizeof(cntp))) return false;
+
+	/* Split mode multistream: disable primary OUTPUT delivery, enable secondary OUTPUT2 (linear NV12) */
+	video_hfi_build_session_set_multistream(&msp, s->session_id, VIDEO_HFI_BUF_OUTPUT, false);
+	if (!video_hfi_send(&msp, sizeof(msp))) return false;
+	video_hfi_build_session_set_multistream(&msp, s->session_id, VIDEO_HFI_BUF_OUTPUT2, true);
+	if (!video_hfi_send(&msp, sizeof(msp))) return false;
+
+	if (include_input) {
+		video_hfi_build_session_set_framesize(&fsp, s->session_id, VIDEO_HFI_BUF_INPUT, s->width, s->height);
+		if (!video_hfi_send(&fsp, sizeof(fsp))) return false;
+	}
+	video_hfi_build_session_set_framesize(&fsp, s->session_id, VIDEO_HFI_BUF_OUTPUT2, al_w, al_h);
+	if (!video_hfi_send(&fsp, sizeof(fsp))) return false;
+
+	video_hfi_build_session_set_buf_size(&szp, s->session_id, VIDEO_HFI_BUF_OUTPUT, s->qc08c_bytes);
+	if (!video_hfi_send(&szp, sizeof(szp))) return false;
+	video_hfi_build_session_set_buf_size(&szp, s->session_id, VIDEO_HFI_BUF_OUTPUT2, s->nv12.total_bytes);
+	if (!video_hfi_send(&szp, sizeof(szp))) return false;
+
+	return true;
+}
+
+static int
+video_sess_release_internal_locked(struct darwin_video_session *s, struct video_sg_buf *buf,
+    bool *is_set, uint32_t buf_type)
+{
+	int rc = 0;
+
+	if (*is_set && buf->iova != 0) {
+		struct video_hfi_session_rel_buf1_pkt rp;
+		uint32_t seq = s->cmd_seq;
+		video_hfi_build_session_rel_buf1(&rp, s->session_id, buf_type, buf->req_size, buf->iova, true);
+		if (video_hfi_send(&rp, sizeof(rp))) {
+			rc = video_sess_wait_cmd_locked(s, seq, VIDEO_HFI_MSG_SESSION_RELEASE_BUFFERS, VIDEO_CMD_TIMEOUT_MS);
+		}
+		*is_set = false;
+	}
+	video_sg_free(buf);
+	return rc;
+}
+
+static bool
+video_sess_ensure_internal_locked(struct darwin_video_session *s, bool force_rebind)
+{
+	struct video_hfi_session_set_buf1_pkt sp;
+	uint32_t persist_sz = video_vpu2_persist_size(s->codec_hfi);
+	uint32_t bin_sz = video_vpu2_bin_size(s->codec_hfi, s->width, s->height, VIDEO_HFI_SM8350_VPP_PIPES);
+	uint32_t def_dpb = video_sess_default_dpb_count(s->width, s->height);
+	uint32_t comv_cnt = (s->dpb_count ? s->dpb_count : def_dpb) + 4u;
+	uint32_t scr1_sz = video_vpu2_scratch1_size(s->codec_hfi, s->width, s->height,
+	    comv_cnt, VIDEO_HFI_SM8350_VPP_PIPES);
+
+	if (!s->persist_set && persist_sz > 0) {
+		if (!video_sg_alloc(&s->persist_buf, persist_sz)) {
+			return false;
+		}
+		video_hfi_build_session_set_buf1(&sp, s->session_id, VIDEO_HFI_BUF_INTERNAL_PERSIST_1,
+		    s->persist_buf.req_size, s->persist_buf.iova);
+		if (!video_hfi_send(&sp, sizeof(sp))) {
+			video_sg_free(&s->persist_buf);
+			return false;
+		}
+		s->persist_set = true;
+	}
+
+	if (s->bin_set && (force_rebind || s->bin_buf.req_size < bin_sz)) {
+		(void)video_sess_release_internal_locked(s, &s->bin_buf, &s->bin_set, VIDEO_HFI_BUF_INTERNAL_SCRATCH);
+	}
+	if (!s->bin_set && bin_sz > 0) {
+		if (!video_sg_alloc(&s->bin_buf, bin_sz)) {
+			return false;
+		}
+		video_hfi_build_session_set_buf1(&sp, s->session_id, VIDEO_HFI_BUF_INTERNAL_SCRATCH,
+		    s->bin_buf.req_size, s->bin_buf.iova);
+		if (!video_hfi_send(&sp, sizeof(sp))) {
+			video_sg_free(&s->bin_buf);
+			return false;
+		}
+		s->bin_set = true;
+	}
+
+	if (s->scratch1_set && (force_rebind || s->scratch1_buf.req_size < scr1_sz)) {
+		(void)video_sess_release_internal_locked(s, &s->scratch1_buf, &s->scratch1_set,
+		    VIDEO_HFI_BUF_INTERNAL_SCRATCH_1);
+	}
+	if (!s->scratch1_set && scr1_sz > 0) {
+		if (!video_sg_alloc(&s->scratch1_buf, scr1_sz)) {
+			return false;
+		}
+		video_hfi_build_session_set_buf1(&sp, s->session_id, VIDEO_HFI_BUF_INTERNAL_SCRATCH_1,
+		    s->scratch1_buf.req_size, s->scratch1_buf.iova);
+		if (!video_hfi_send(&sp, sizeof(sp))) {
+			video_sg_free(&s->scratch1_buf);
+			return false;
+		}
+		s->scratch1_set = true;
+	}
+
+	return true;
+}
+
+static void
+video_sess_free_output_pools_locked(struct darwin_video_session *s)
+{
+	for (uint32_t i = 0; i < VIDEO_MAX_DPB_SLOTS; i++) {
+		video_sg_free(&s->dpb_slots[i].buf);
+		s->dpb_slots[i].queued = false;
+	}
+	s->dpb_count = 0;
+	for (uint32_t i = 0; i < VIDEO_MAX_OUT_SLOTS; i++) {
+		video_sg_free(&s->out_slots[i].buf);
+		s->out_slots[i].queued = false;
+		s->out_slots[i].ready = false;
+	}
+	s->out_count = 0;
+	s->ready_head = 0;
+	s->ready_tail = 0;
+}
+
+/*
+ * Handle HFI_EVENT_SESSION_SEQUENCE_CHANGED (both initial port settings change and mid-stream DRC).
+ * Must be called with s->lock held; never called from video_rx_thread.
+ */
+static int
+video_sess_handle_drc_locked(struct darwin_video_session *s)
+{
+	struct video_hfi_seq_info si = s->pending_seq;
+	struct video_hfi_session_cmd_pkt cont_pkt;
+	struct video_hfi_session_ftb_pkt ftb_pkt;
+	uint32_t want_dpb, want_out;
+
+	if (!s->drc_pending) {
+		return 0;
+	}
+	if (si.bit_depth != 0) {
+		say("video: sess %#x unsupported bit_depth=%u (Phase 2 supports 8-bit NV12)\n",
+		    s->session_id, si.bit_depth);
+		s->fatal_err = 0xdead0010u;
+		s->drc_pending = false;
+		return ENOTSUP;
+	}
+
+	/* On a mid-stream resolution change (after initial DRC), flush output buffers first. */
+	if (s->first_drc_done) {
+		struct video_hfi_session_flush_pkt fp;
+		uint32_t fseq = s->flush_seq;
+		s->flushing = true;
+		video_hfi_build_session_flush(&fp, s->session_id, VIDEO_HFI_FLUSH_OUTPUT);
+		if (video_hfi_send(&fp, sizeof(fp))) {
+			(void)video_sess_wait_flush_locked(s, fseq, VIDEO_CMD_TIMEOUT_MS);
+		}
+		s->flushing = false;
+		video_sess_free_output_pools_locked(s);
+	}
+
+	s->width = si.width;
+	s->height = si.height;
+	s->crop_left = si.crop_left;
+	s->crop_top = si.crop_top;
+	s->crop_width = si.crop_width ? si.crop_width : si.width;
+	s->crop_height = si.crop_height ? si.crop_height : si.height;
+	video_vpu2_nv12_layout(s->width, s->height, &s->nv12);
+	s->qc08c_bytes = video_vpu2_qc08c_size(s->width, s->height);
+
+	want_dpb = video_u32_max(si.fw_min_count, 6u);
+	if (want_dpb > VIDEO_MAX_DPB_SLOTS) {
+		want_dpb = VIDEO_MAX_DPB_SLOTS;
+	}
+	want_out = video_u32_max(want_dpb + 2u, 6u);
+	if (want_out > VIDEO_MAX_OUT_SLOTS) {
+		want_out = VIDEO_MAX_OUT_SLOTS;
+	}
+	s->dpb_count = want_dpb;
+	s->out_count = want_out;
+
+	bool insufficient = (s->drc_event_data1 == VIDEO_HFI_EVENT_SEQ_INSUFFICIENT);
+	if (!video_sess_send_config_props(s, insufficient)) {
+		s->fatal_err = 0xdead0011u;
+		return EIO;
+	}
+	if (!video_sess_ensure_internal_locked(s, insufficient)) {
+		s->fatal_err = 0xdead0012u;
+		return ENOMEM;
+	}
+
+	/* Re-assert STAGE_2 work mode and 4 VPP pipes before SESSION_CONTINUE (matches VPU 2.0 DRC order). */
+	{
+		struct video_hfi_session_set_u32_pkt u32p;
+		video_hfi_build_session_set_u32(&u32p, s->session_id,
+		    VIDEO_HFI_PROP_PARAM_WORK_MODE, VIDEO_HFI_WORK_MODE_STAGE_2);
+		if (!video_hfi_send(&u32p, sizeof(u32p))) {
+			s->fatal_err = 0xdead0012u;
+			return EIO;
+		}
+		video_hfi_build_session_set_u32(&u32p, s->session_id,
+		    VIDEO_HFI_PROP_PARAM_WORK_ROUTE, VIDEO_HFI_SM8350_VPP_PIPES);
+		if (!video_hfi_send(&u32p, sizeof(u32p))) {
+			s->fatal_err = 0xdead0012u;
+			return EIO;
+		}
+	}
+
+	for (uint32_t i = 0; i < s->dpb_count; i++) {
+		if (!video_sg_alloc(&s->dpb_slots[i].buf, s->qc08c_bytes)) {
+			s->dpb_count = i;
+			s->fatal_err = 0xdead0013u;
+			return ENOMEM;
+		}
+	}
+	for (uint32_t i = 0; i < s->out_count; i++) {
+		if (!video_sg_alloc(&s->out_slots[i].buf, s->nv12.total_bytes)) {
+			s->out_count = i;
+			s->fatal_err = 0xdead0014u;
+			return ENOMEM;
+		}
+	}
+
+	/*
+	 * Clear drc_pending and send HFI_CMD_SESSION_CONTINUE FIRST so firmware exits the
+	 * port-settings-changed pause state, then queue DPB (stream_id 0) and linear NV12
+	 * OUTPUT2 (stream_id 1) buffers.
+	 */
+	s->drc_pending = false;
+	s->first_drc_done = true;
+
+	video_hfi_build_session_cmd(&cont_pkt, s->session_id, VIDEO_HFI_CMD_SESSION_CONTINUE);
+	if (!video_hfi_send(&cont_pkt, sizeof(cont_pkt))) {
+		s->fatal_err = 0xdead0017u;
+		return EIO;
+	}
+
+	for (uint32_t i = 0; i < s->dpb_count; i++) {
+		video_hfi_build_session_ftb(&ftb_pkt, s->session_id, 0u,
+		    s->dpb_slots[i].buf.iova, s->dpb_slots[i].buf.req_size, i);
+		if (!video_hfi_send(&ftb_pkt, sizeof(ftb_pkt))) {
+			s->fatal_err = 0xdead0015u;
+			return EIO;
+		}
+		s->dpb_slots[i].queued = true;
+	}
+	for (uint32_t i = 0; i < s->out_count; i++) {
+		video_hfi_build_session_ftb(&ftb_pkt, s->session_id, 1u,
+		    s->out_slots[i].buf.iova, s->out_slots[i].buf.req_size, i);
+		if (!video_hfi_send(&ftb_pkt, sizeof(ftb_pkt))) {
+			s->fatal_err = 0xdead0016u;
+			return EIO;
+		}
+		s->out_slots[i].queued = true;
+	}
+
+	say("video: sess %#x DRC ready: %ux%u NV12(stride=%u scan=%u sz=%u) CONTINUE -> DPB=%ux%u OUT=%u\n",
+	    s->session_id, s->width, s->height, s->nv12.y_stride, s->nv12.y_scanlines,
+	    s->nv12.total_bytes, s->dpb_count, s->qc08c_bytes, s->out_count);
+	return 0;
+}
+
+bool
+darwin_video_is_ready(void)
+{
+	return video_ready && !video_stopping;
+}
+
+void
+darwin_video_get_info(struct darwin_video_info *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	bzero(out, sizeof(*out));
+	out->ready = darwin_video_is_ready() ? 1u : 0u;
+	out->dec_codecs = video_caps.dec_codecs;
+	out->enc_codecs = video_caps.enc_codecs;
+	out->max_sessions = VIDEO_MAX_SESSIONS;
+	strlcpy(out->fw_version, video_fw_version, sizeof(out->fw_version));
+}
+
+struct darwin_video_session *
+darwin_video_session_open(uint32_t codec, uint32_t width, uint32_t height)
+{
+	struct darwin_video_session *s = NULL;
+	struct video_hfi_session_open_pkt op;
+	struct video_hfi_session_cmd_pkt cp;
+	uint32_t codec_hfi = video_codec_to_hfi(codec);
+	uint32_t seq;
+
+	if (!darwin_video_is_ready() || codec_hfi == 0) {
+		return NULL;
+	}
+	if ((video_caps.dec_codecs & codec_hfi) == 0) {
+		say("video: codec %u (hfi %#x) not supported by firmware (dec=%#x)\n",
+		    codec, codec_hfi, video_caps.dec_codecs);
+		return NULL;
+	}
+	if (width < 128u) width = 320u;
+	if (height < 128u) height = 240u;
+	if (width > 8192u || height > 8192u) {
+		return NULL;
+	}
+
+	lck_mtx_lock(&video_sess_lock);
+	for (uint32_t i = 0; i < VIDEO_MAX_SESSIONS; i++) {
+		if (!video_sessions[i].in_use) {
+			s = &video_sessions[i];
+			bzero(s, sizeof(*s));
+			lck_mtx_init(&s->lock, &video_lck_grp, LCK_ATTR_NULL);
+			s->in_use = true;
+			s->session_id = video_next_session_id++;
+			if (video_next_session_id > 0xffffu) {
+				video_next_session_id = 0x101u;
+			}
+			s->codec_api = codec;
+			s->codec_hfi = codec_hfi;
+			s->width = width;
+			s->height = height;
+			s->crop_width = width;
+			s->crop_height = height;
+			video_vpu2_nv12_layout(width, height, &s->nv12);
+			s->qc08c_bytes = video_vpu2_qc08c_size(width, height);
+			break;
+		}
+	}
+	lck_mtx_unlock(&video_sess_lock);
+	if (s == NULL) {
+		say("video: all %u decode session slots busy\n", VIDEO_MAX_SESSIONS);
+		return NULL;
+	}
+
+	lck_mtx_lock(&s->lock);
+
+	/* 1. HFI_CMD_SYS_SESSION_INIT */
+	seq = s->cmd_seq;
+	video_hfi_build_session_open(&op, s->session_id, s->codec_hfi);
+	if (!video_hfi_send(&op, sizeof(op)) ||
+	    video_sess_wait_cmd_locked(s, seq, VIDEO_HFI_MSG_SYS_SESSION_INIT, VIDEO_CMD_TIMEOUT_MS) != 0) {
+		lck_mtx_unlock(&s->lock);
+		darwin_video_session_close(s);
+		return NULL;
+	}
+	s->hfi_opened = true;
+
+	/* 2. Pre-stream split-mode decoder properties + internal PERSIST/BIN/SCRATCH_1 buffers */
+	if (!video_sess_send_config_props(s, true) || !video_sess_ensure_internal_locked(s, false)) {
+		lck_mtx_unlock(&s->lock);
+		darwin_video_session_close(s);
+		return NULL;
+	}
+
+	/* 3. Allocate initial compressed input buffer slots (256 KiB each, grown on demand) */
+	for (uint32_t i = 0; i < VIDEO_IN_SLOTS; i++) {
+		if (!video_sg_alloc(&s->in_slots[i].buf, VIDEO_IN_DEFAULT_BYTES)) {
+			lck_mtx_unlock(&s->lock);
+			darwin_video_session_close(s);
+			return NULL;
+		}
+	}
+
+	/* 4. LOAD_RESOURCES -> START */
+	seq = s->cmd_seq;
+	video_hfi_build_session_cmd(&cp, s->session_id, VIDEO_HFI_CMD_SESSION_LOAD_RESOURCES);
+	if (!video_hfi_send(&cp, sizeof(cp)) ||
+	    video_sess_wait_cmd_locked(s, seq, VIDEO_HFI_MSG_SESSION_LOAD_RESOURCES, VIDEO_CMD_TIMEOUT_MS) != 0) {
+		lck_mtx_unlock(&s->lock);
+		darwin_video_session_close(s);
+		return NULL;
+	}
+	s->resources_loaded = true;
+
+	seq = s->cmd_seq;
+	video_hfi_build_session_cmd(&cp, s->session_id, VIDEO_HFI_CMD_SESSION_START);
+	if (!video_hfi_send(&cp, sizeof(cp)) ||
+	    video_sess_wait_cmd_locked(s, seq, VIDEO_HFI_MSG_SESSION_START, VIDEO_CMD_TIMEOUT_MS) != 0) {
+		lck_mtx_unlock(&s->lock);
+		darwin_video_session_close(s);
+		return NULL;
+	}
+	s->started = true;
+
+	lck_mtx_unlock(&s->lock);
+	return s;
+}
+
+int
+darwin_video_session_decode(struct darwin_video_session *s, const uint8_t *data, uint32_t len,
+    uint64_t pts, uint32_t flags)
+{
+	struct video_hfi_session_etb_pkt etb;
+	uint64_t deadline;
+	uint32_t slot = ~0u;
+	int rc = 0;
+
+	if (s == NULL || data == NULL || len == 0 || len > VIDEO_IN_MAX_BYTES) {
+		return EINVAL;
+	}
+
+	lck_mtx_lock(&s->lock);
+	if (!s->started || s->stopping || s->fatal_err != 0) {
+		lck_mtx_unlock(&s->lock);
+		return EIO;
+	}
+
+	clock_interval_to_deadline(VIDEO_CMD_TIMEOUT_MS, NSEC_PER_MSEC, &deadline);
+	for (;;) {
+		if (s->drc_pending) {
+			rc = video_sess_handle_drc_locked(s);
+			if (rc != 0) {
+				lck_mtx_unlock(&s->lock);
+				return rc;
+			}
+		}
+		for (uint32_t i = 0; i < VIDEO_IN_SLOTS; i++) {
+			if (!s->in_slots[i].queued) {
+				slot = i;
+				break;
+			}
+		}
+		if (slot != ~0u || s->fatal_err != 0 || s->stopping || video_stopping) {
+			break;
+		}
+		if (mach_absolute_time() >= deadline) {
+			lck_mtx_unlock(&s->lock);
+			return ETIMEDOUT;
+		}
+		lck_mtx_sleep_deadline(&s->lock, LCK_SLEEP_DEFAULT, (event_t)s, THREAD_UNINT, deadline);
+	}
+
+	if (slot == ~0u || s->fatal_err != 0 || s->stopping) {
+		lck_mtx_unlock(&s->lock);
+		return EIO;
+	}
+
+	/* Grow input slot dynamically if AU exceeds current slot size (e.g. large 4K IDR). */
+	if (s->in_slots[slot].buf.alloc_size < len) {
+		video_sg_free(&s->in_slots[slot].buf);
+		if (!video_sg_alloc(&s->in_slots[slot].buf, len)) {
+			lck_mtx_unlock(&s->lock);
+			return ENOMEM;
+		}
+	}
+
+	memcpy((void *)s->in_slots[slot].buf.va, data, len);
+	darwin_cache_clean(s->in_slots[slot].buf.va,
+	    s->in_slots[slot].buf.va + video_align_up(len, DARWIN_CACHE_LINE));
+
+	video_hfi_build_session_etb(&etb, s->session_id, s->in_slots[slot].buf.iova,
+	    s->in_slots[slot].buf.alloc_size, len, slot, pts, flags);
+	if (!video_hfi_send(&etb, sizeof(etb))) {
+		lck_mtx_unlock(&s->lock);
+		return EIO;
+	}
+	s->in_slots[slot].queued = true;
+	lck_mtx_unlock(&s->lock);
+	return 0;
+}
+
+int
+darwin_video_session_drain(struct darwin_video_session *s)
+{
+	struct video_hfi_session_etb_pkt dp;
+	uint64_t deadline;
+
+	if (s == NULL) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&s->lock);
+	if (!s->started || s->stopping || s->fatal_err != 0) {
+		lck_mtx_unlock(&s->lock);
+		return EIO;
+	}
+
+	/*
+	 * Wait briefly for initial SEQ_CHANGED (FIRST_IPSC) before queuing EOS drain so
+	 * output/DPB pools and SESSION_CONTINUE are active before firmware sees EOS.
+	 */
+	if (!s->first_drc_done) {
+		clock_interval_to_deadline(1000u, NSEC_PER_MSEC, &deadline);
+		while (!s->drc_pending && !s->first_drc_done && s->fatal_err == 0 && !s->stopping && !video_stopping) {
+			if (mach_absolute_time() >= deadline) {
+				break;
+			}
+			lck_mtx_sleep_deadline(&s->lock, LCK_SLEEP_DEFAULT, (event_t)s, THREAD_UNINT, deadline);
+		}
+	}
+	if (s->drc_pending) {
+		int rc = video_sess_handle_drc_locked(s);
+		if (rc != 0) {
+			lck_mtx_unlock(&s->lock);
+			return rc;
+		}
+	}
+	if (!s->eos_sent) {
+		video_hfi_build_session_drain(&dp, s->session_id);
+		if (!video_hfi_send(&dp, sizeof(dp))) {
+			lck_mtx_unlock(&s->lock);
+			return EIO;
+		}
+		s->eos_sent = true;
+	}
+	lck_mtx_unlock(&s->lock);
+	return 0;
+}
+
+/*
+ * Dequeue one decoded linear NV12 frame into dst_nv12 (if non-NULL).
+ * Returns:
+ *   1  : decoded frame copied & metadata written to info_out
+ *   0  : EOS reached (no more frames)
+ *  <0  : negative errno (-ETIMEDOUT, -EIO, -EINVAL)
+ */
+int
+darwin_video_session_pop_frame(struct darwin_video_session *s, uint8_t *dst_nv12, uint32_t dst_cap,
+    struct darwin_video_frame_info *info_out, uint32_t timeout_ms)
+{
+	uint64_t deadline;
+
+	if (s == NULL || info_out == NULL) {
+		return -EINVAL;
+	}
+	bzero(info_out, sizeof(*info_out));
+
+	lck_mtx_lock(&s->lock);
+	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+
+	for (;;) {
+		if (s->drc_pending) {
+			int drc_rc = video_sess_handle_drc_locked(s);
+			if (drc_rc != 0) {
+				lck_mtx_unlock(&s->lock);
+				return -drc_rc;
+			}
+		}
+		if (s->ready_head != s->ready_tail) {
+			uint32_t tag = s->ready_fifo[s->ready_head];
+			s->ready_head = (s->ready_head + 1u) % VIDEO_READY_FIFO_CAP;
+			struct video_out_slot *os = &s->out_slots[tag];
+
+			darwin_cache_invalidate(os->buf.va, os->buf.va + os->buf.alloc_size);
+
+			info_out->width = s->width;
+			info_out->height = s->height;
+			info_out->y_stride = s->nv12.y_stride;
+			info_out->y_scanlines = s->nv12.y_scanlines;
+			info_out->uv_stride = s->nv12.uv_stride;
+			info_out->uv_scanlines = s->nv12.uv_scanlines;
+			info_out->crop_left = s->crop_left;
+			info_out->crop_top = s->crop_top;
+			info_out->crop_width = s->crop_width;
+			info_out->crop_height = s->crop_height;
+			info_out->filled_len = os->filled_len;
+			info_out->pic_type = os->pic_type;
+			info_out->flags = os->flags;
+			info_out->pts = os->pts;
+
+			if (dst_nv12 != NULL && dst_cap > 0 && os->offset < os->buf.alloc_size) {
+				uint32_t avail = os->buf.alloc_size - os->offset;
+				uint32_t copy_n = video_u32_min(os->filled_len, video_u32_min(dst_cap, avail));
+				memcpy(dst_nv12, (const void *)(os->buf.va + os->offset), copy_n);
+			}
+			os->ready = false;
+
+			/* Re-queue output slot back to VPU immediately for continuous decoding. */
+			if (!s->stopping && !s->flushing && !s->eos_reached && s->fatal_err == 0 && os->buf.iova != 0) {
+				struct video_hfi_session_ftb_pkt rq;
+				darwin_cache_flush(os->buf.va, os->buf.va + os->buf.alloc_size);
+				video_hfi_build_session_ftb(&rq, s->session_id, 1u,
+				    os->buf.iova, os->buf.req_size, tag);
+				if (video_hfi_send(&rq, sizeof(rq))) {
+					os->queued = true;
+				}
+			}
+			lck_mtx_unlock(&s->lock);
+			return 1;
+		}
+		if (s->eos_reached) {
+			info_out->flags = DARWIN_VIDEO_FLAG_EOS;
+			lck_mtx_unlock(&s->lock);
+			return 0;
+		}
+		if (s->fatal_err != 0 || s->stopping || video_stopping) {
+			lck_mtx_unlock(&s->lock);
+			return -EIO;
+		}
+		if (timeout_ms == 0 || mach_absolute_time() >= deadline) {
+			if (timeout_ms > 0) {
+				say("video: sess %#x pop_frame timeout: etb=%u ftb=%u drc=%d first_drc=%d eos=%d fatal=%#x irqs=%u\n",
+				    s->session_id, s->etb_done_count, s->ftb_done_count,
+				    s->drc_pending, s->first_drc_done, s->eos_reached, s->fatal_err, video_irq_count);
+			}
+			lck_mtx_unlock(&s->lock);
+			return -ETIMEDOUT;
+		}
+		lck_mtx_sleep_deadline(&s->lock, LCK_SLEEP_DEFAULT, (event_t)s, THREAD_UNINT, deadline);
+	}
+}
+
+void
+darwin_video_session_close(struct darwin_video_session *s)
+{
+	struct video_hfi_session_cmd_pkt cp;
+	struct video_hfi_session_flush_pkt fp;
+	uint32_t seq;
+
+	if (s == NULL) {
+		return;
+	}
+	lck_mtx_lock(&s->lock);
+	s->stopping = true;
+
+	if (s->started && s->fatal_err == 0 && !video_stopping && video_rx_running) {
+		s->flushing = true;
+		seq = s->flush_seq;
+		video_hfi_build_session_flush(&fp, s->session_id, VIDEO_HFI_FLUSH_ALL);
+		if (video_hfi_send(&fp, sizeof(fp))) {
+			(void)video_sess_wait_flush_locked(s, seq, VIDEO_CMD_TIMEOUT_MS);
+		}
+		s->flushing = false;
+
+		seq = s->cmd_seq;
+		video_hfi_build_session_cmd(&cp, s->session_id, VIDEO_HFI_CMD_SESSION_STOP);
+		if (video_hfi_send(&cp, sizeof(cp))) {
+			(void)video_sess_wait_cmd_locked(s, seq, VIDEO_HFI_MSG_SESSION_STOP, VIDEO_CMD_TIMEOUT_MS);
+		}
+	}
+	s->started = false;
+
+	if (s->fatal_err == 0 && !video_stopping && video_rx_running) {
+		(void)video_sess_release_internal_locked(s, &s->bin_buf, &s->bin_set, VIDEO_HFI_BUF_INTERNAL_SCRATCH);
+		(void)video_sess_release_internal_locked(s, &s->scratch1_buf, &s->scratch1_set,
+		    VIDEO_HFI_BUF_INTERNAL_SCRATCH_1);
+		(void)video_sess_release_internal_locked(s, &s->persist_buf, &s->persist_set,
+		    VIDEO_HFI_BUF_INTERNAL_PERSIST_1);
+	} else {
+		video_sg_free(&s->bin_buf);
+		video_sg_free(&s->scratch1_buf);
+		video_sg_free(&s->persist_buf);
+		s->bin_set = s->scratch1_set = s->persist_set = false;
+	}
+
+	if (s->resources_loaded && s->fatal_err == 0 && !video_stopping && video_rx_running) {
+		seq = s->cmd_seq;
+		video_hfi_build_session_cmd(&cp, s->session_id, VIDEO_HFI_CMD_SESSION_RELEASE_RESOURCES);
+		if (video_hfi_send(&cp, sizeof(cp))) {
+			(void)video_sess_wait_cmd_locked(s, seq, VIDEO_HFI_MSG_SESSION_RELEASE_RESOURCES, VIDEO_CMD_TIMEOUT_MS);
+		}
+	}
+	s->resources_loaded = false;
+
+	if (s->hfi_opened && s->fatal_err == 0 && !video_stopping && video_rx_running) {
+		seq = s->cmd_seq;
+		video_hfi_build_session_cmd(&cp, s->session_id, VIDEO_HFI_CMD_SYS_SESSION_END);
+		if (video_hfi_send(&cp, sizeof(cp))) {
+			(void)video_sess_wait_cmd_locked(s, seq, VIDEO_HFI_MSG_SYS_SESSION_END, VIDEO_CMD_TIMEOUT_MS);
+		}
+	}
+	s->hfi_opened = false;
+
+	for (uint32_t i = 0; i < VIDEO_IN_SLOTS; i++) {
+		video_sg_free(&s->in_slots[i].buf);
+		s->in_slots[i].queued = false;
+	}
+	video_sess_free_output_pools_locked(s);
+
+	lck_mtx_unlock(&s->lock);
+
+	lck_mtx_lock(&video_sess_lock);
+	s->in_use = false;
+	lck_mtx_destroy(&s->lock, &video_lck_grp);
+	lck_mtx_unlock(&video_sess_lock);
+}
+
+/* ---- /dev/darwin-video character device (for Phase 2 CLI tools) ------------------------- */
+
+static int
+video_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	if (!darwin_video_is_ready()) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&video_lock);
+	if (video_dev_opened) {
+		lck_mtx_unlock(&video_lock);
+		return EBUSY;
+	}
+	video_dev_opened = true;
+	lck_mtx_unlock(&video_lock);
+	return 0;
+}
+
+static int
+video_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	struct darwin_video_session *s;
+
+	lck_mtx_lock(&video_dev_lock);
+	s = video_dev_session;
+	video_dev_session = NULL;
+	lck_mtx_unlock(&video_dev_lock);
+
+	lck_mtx_lock(&video_lock);
+	video_dev_opened = false;
+	lck_mtx_unlock(&video_lock);
+
+	if (s != NULL) {
+		darwin_video_session_close(s);
+	}
+	return 0;
+}
+
+static int
+video_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
+{
+	int err = 0;
+
+	if (cmd == DARWIN_VIDEO_IOC_INFO) {
+		darwin_video_get_info((struct darwin_video_info *)(void *)data);
+		return 0;
+	}
+
+	lck_mtx_lock(&video_dev_lock);
+	switch (cmd) {
+	case DARWIN_VIDEO_IOC_OPEN: {
+		struct darwin_video_open_req *req = (struct darwin_video_open_req *)(void *)data;
+		if (video_dev_session != NULL) {
+			darwin_video_session_close(video_dev_session);
+			video_dev_session = NULL;
+		}
+		video_dev_session = darwin_video_session_open(req->codec, req->width, req->height);
+		err = (video_dev_session != NULL) ? 0 : EIO;
+		break;
+	}
+
+	case DARWIN_VIDEO_IOC_DECODE: {
+		struct darwin_video_decode_req *req = (struct darwin_video_decode_req *)(void *)data;
+		if (video_dev_session == NULL) {
+			err = ENXIO;
+			break;
+		}
+		if (req->data_len == 0 || req->data_len > VIDEO_IN_MAX_BYTES || req->data_ptr == 0) {
+			err = EINVAL;
+			break;
+		}
+		uint8_t *kbuf = (uint8_t *)kalloc_data(req->data_len, Z_WAITOK);
+		if (kbuf == NULL) {
+			err = ENOMEM;
+			break;
+		}
+		err = copyin((user_addr_t)req->data_ptr, kbuf, req->data_len);
+		if (err == 0) {
+			err = darwin_video_session_decode(video_dev_session, kbuf, req->data_len, req->pts, req->flags);
+		}
+		kfree_data(kbuf, req->data_len);
+		break;
+	}
+
+	case DARWIN_VIDEO_IOC_DRAIN:
+		if (video_dev_session == NULL) {
+			err = ENXIO;
+			break;
+		}
+		err = darwin_video_session_drain(video_dev_session);
+		break;
+
+	case DARWIN_VIDEO_IOC_GET_FRAME: {
+		struct darwin_video_frame_req *req = (struct darwin_video_frame_req *)(void *)data;
+		uint8_t *kbuf = NULL;
+		uint32_t kcap = 0;
+
+		if (video_dev_session == NULL) {
+			err = ENXIO;
+			break;
+		}
+		if (req->dst_ptr != 0 && req->dst_cap > 0) {
+			kcap = video_u32_min(req->dst_cap, 32u * 1024u * 1024u);
+			kbuf = (uint8_t *)kalloc_data(kcap, Z_WAITOK);
+			if (kbuf == NULL) {
+				err = ENOMEM;
+				break;
+			}
+		}
+		int rc = darwin_video_session_pop_frame(video_dev_session, kbuf, kcap, &req->info, req->timeout_ms);
+		if (rc == 1 && kbuf != NULL) {
+			uint32_t copy_n = video_u32_min(req->info.filled_len, kcap);
+			err = copyout(kbuf, (user_addr_t)req->dst_ptr, copy_n);
+		} else if (rc < 0) {
+			err = -rc;
+		}
+		if (kbuf != NULL) {
+			kfree_data(kbuf, kcap);
+		}
+		break;
+	}
+
+	case DARWIN_VIDEO_IOC_CLOSE:
+		if (video_dev_session != NULL) {
+			darwin_video_session_close(video_dev_session);
+			video_dev_session = NULL;
+		}
+		break;
+
+	default:
+		err = ENOTTY;
+		break;
+	}
+	lck_mtx_unlock(&video_dev_lock);
+	return err;
+}
+
+static const struct cdevsw video_cdevsw = {
+	.d_open = video_dev_open, .d_close = video_dev_close, .d_read = eno_rdwrt, .d_write = eno_rdwrt,
+	.d_ioctl = video_dev_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+static void
+video_dev_register(void)
+{
+	if (video_dev_made) {
+		return;
+	}
+	int major = cdevsw_add(-1, &video_cdevsw);
+	if (major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "darwin-video") != NULL) {
+		video_dev_made = true;
+		say("video: /dev/darwin-video ready (major %d)\n", major);
+	}
+}
+
+/* ---- Phase 2 built-in hardware decode self-test (video=3) ------------------------------- */
+
+static void
+video_run_decode_selftest(void)
+{
+	const uint32_t w = 256u, h = 128u;
+	struct video_vpu2_nv12_geom g;
+	uint8_t *bs = NULL, *nv12 = NULL;
+	uint32_t bs_cap = 96u * 1024u;
+	bool passed = true;
+
+	video_vpu2_nv12_layout(w, h, &g);
+	bs = (uint8_t *)kalloc_data(bs_cap, Z_WAITOK);
+	nv12 = (uint8_t *)kalloc_data(g.total_bytes, Z_WAITOK);
+	if (bs == NULL || nv12 == NULL) {
+		say("video: selftest alloc failed\n");
+		goto out;
+	}
+
+	say("video: Phase 2 decode self-test starting (H.264 I_PCM %ux%u bit-exact + 10x session stress)\n", w, h);
+
+	/* Test 1: 2-frame H.264 Baseline I_PCM bit-exact hardware decode verification */
+	struct darwin_video_session *s = darwin_video_session_open(DARWIN_VIDEO_CODEC_H264, w, h);
+	if (s == NULL) {
+		say("video: selftest[H264-IPCM]: open FAILED\n");
+		passed = false;
+		goto out;
+	}
+
+	for (uint32_t fi = 0; fi < 2u; fi++) {
+		uint32_t len = video_h264_build_ipcm_frame(bs, bs_cap, w, h, fi);
+		int rc = darwin_video_session_decode(s, bs, len, (uint64_t)(fi + 1u) * 1000ull, 0u);
+		if (rc != 0) {
+			say("video: selftest[H264-IPCM]: decode frame %u FAILED (rc=%d)\n", fi, rc);
+			passed = false;
+			break;
+		}
+	}
+	if (passed && darwin_video_session_drain(s) != 0) {
+		say("video: selftest[H264-IPCM]: drain FAILED\n");
+		passed = false;
+	}
+
+	uint32_t got_frames = 0;
+	while (passed) {
+		struct darwin_video_frame_info info;
+		int rc = darwin_video_session_pop_frame(s, nv12, g.total_bytes, &info, 2000u);
+		if (rc == 0) {
+			break;
+		}
+		if (rc < 0) {
+			say("video: selftest[H264-IPCM]: pop_frame FAILED (rc=%d, got=%u)\n", rc, got_frames);
+			passed = false;
+			break;
+		}
+		uint32_t bad = video_h264_verify_ipcm_nv12(nv12, w, h,
+		    info.y_stride, info.y_scanlines, info.uv_stride, got_frames);
+		say("video: selftest[H264-IPCM]: frame[%u] %ux%u stride=%u/%u pts=%llu filled=%u mismatches=%u\n",
+		    got_frames, info.width, info.height, info.y_stride, info.y_scanlines,
+		    info.pts, info.filled_len, bad);
+		if (bad != 0 || info.width != w || info.height != h) {
+			passed = false;
+		}
+		got_frames++;
+	}
+	darwin_video_session_close(s);
+
+	if (!passed || got_frames != 2u || vsmmu.iova_used_blocks != 0) {
+		say("video: selftest[H264-IPCM]: FAILED (passed=%d frames=%u dyn_used=%u)\n",
+		    passed, got_frames, vsmmu.iova_used_blocks);
+		passed = false;
+	} else {
+		say("video: selftest[H264-IPCM]: BIT-EXACT PASSED (2/2 frames, 0 pixel mismatches, 0 IOVA leaks)\n");
+	}
+
+	/* Test 2: 10x consecutive open -> decode -> drain -> close stress loop (0 SMMU faults, 0 IOVA leaks) */
+	if (passed) {
+		uint32_t len0 = video_h264_build_ipcm_frame(bs, bs_cap, w, h, 0u);
+		uint32_t stress_ok = 0;
+		for (uint32_t iter = 0; iter < 10u; iter++) {
+			struct darwin_video_session *ts = darwin_video_session_open(DARWIN_VIDEO_CODEC_H264, w, h);
+			if (ts == NULL) {
+				say("video: selftest[stress]: iter %u open FAILED\n", iter);
+				passed = false;
+				break;
+			}
+			struct darwin_video_frame_info info;
+			int rc = darwin_video_session_decode(ts, bs, len0, (uint64_t)(iter + 1u) * 1000ull, 0u);
+			if (rc == 0) rc = darwin_video_session_drain(ts);
+			if (rc == 0) {
+				int prc = darwin_video_session_pop_frame(ts, nv12, g.total_bytes, &info, 2000u);
+				if (prc == 1 && video_h264_verify_ipcm_nv12(nv12, w, h,
+				    info.y_stride, info.y_scanlines, info.uv_stride, 0u) == 0) {
+					(void)darwin_video_session_pop_frame(ts, NULL, 0u, &info, 1000u);
+					stress_ok++;
+				} else {
+					say("video: selftest[stress]: iter %u decode/verify FAILED (prc=%d)\n", iter, prc);
+					passed = false;
+				}
+			} else {
+				passed = false;
+			}
+			darwin_video_session_close(ts);
+			if (!passed) {
+				break;
+			}
+		}
+
+		bool smmu_ok = video_smmu_check_faults("selftest-p2");
+		if (passed && stress_ok == 10u && smmu_ok && vsmmu.iova_used_blocks == 0) {
+			say("video: Phase 2 decode self-test PASSED (10/10 stress sessions, 0 SMMU faults, 0 IOVA leaks)\n");
+			video_set_status("p2-pass:%s", video_fw_ver_ok ? video_fw_version : "ok");
+		} else {
+			say("video: Phase 2 decode self-test FAILED (stress=%u/10 smmu_ok=%d dyn_used=%u)\n",
+			    stress_ok, smmu_ok, vsmmu.iova_used_blocks);
+			video_set_status("p2-fail");
+		}
+	} else {
+		video_set_status("p2-fail");
+	}
+
+out:
+	if (nv12 != NULL) kfree_data(nv12, g.total_bytes);
+	if (bs != NULL) kfree_data(bs, bs_cap);
+}
+
 /* ---- Bringup & teardown orchestration --------------------------------------------------- */
+
+static void
+video_close_all_sessions(void)
+{
+	for (uint32_t i = 0; i < VIDEO_MAX_SESSIONS; i++) {
+		if (video_sessions[i].in_use) {
+			darwin_video_session_close(&video_sessions[i]);
+		}
+	}
+}
 
 static void
 video_teardown_locked(bool leaving)
 {
 	const struct darwin_board *b = darwin_board();
 
+	video_ready = false;
+	if (!leaving) {
+		video_close_all_sessions();
+	}
+	video_rx_shutdown();
 	if (video_irq_attached && b != NULL && b->video.irq != 0) {
 		gic_v3_spi_mask(32u + b->video.irq);
 		gic_v3_spi_detach(32u + b->video.irq);
@@ -1412,7 +3037,6 @@ video_teardown_locked(bool leaving)
 	if (!leaving) {
 		video_fw_release();
 	}
-	video_ready = false;
 	video_running = false;
 }
 
@@ -1455,14 +3079,19 @@ video_bringup_locked(void)
 		video_set_status("fail:boot");
 		goto fail;
 	}
+	if (!video_rx_start()) {
+		video_set_status("fail:rx");
+		goto fail;
+	}
 	if (!video_hfi_handshake()) {
 		video_set_status("fail:hfi");
 		goto fail;
 	}
 
-	video_smmu_check_faults("ready");
+	(void)video_smmu_check_faults("ready");
 	video_ready = true;
 	video_running = true;
+	video_dev_register();
 	video_set_status("ready:%s", video_fw_ver_ok ? video_fw_version : "ok");
 	return true;
 
@@ -1491,6 +3120,11 @@ video_worker(void *arg __unused, wait_result_t wr __unused)
 		say("video: self-test teardown PASSED (clean PAS_SHUTDOWN + clocks + SMMU)\n");
 	}
 	lck_mtx_unlock(&video_lock);
+
+	/* Run Phase 2 decode self-test without holding video_lock so /dev/darwin-video & stop stay responsive. */
+	if (ok && video_mode == 3 && !video_stopping) {
+		video_run_decode_selftest();
+	}
 }
 
 /* ---- Sysctl status & driver entry points ------------------------------------------------ */
@@ -1510,8 +3144,9 @@ SYSCTL_PROC(_hw_video, OID_AUTO, fw_version, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
 
 /*
  * Boot-arg video=N: Qualcomm Venus / Iris2 VPU 2.0 video accelerator (board feature "video-vpu2").
- * video=1 powers clocks/SMMU, authenticates vpu20_4v via PAS 9, and runs the HFI Gen1 SYS_INIT handshake;
- * video=2 additionally runs an immediate clean teardown self-test.
+ *   video=1 : bring up VPU 2.0, register /dev/darwin-video, stay ready for hardware decode sessions
+ *   video=2 : bring up VPU 2.0 + immediate clean teardown self-test
+ *   video=3 : bring up VPU 2.0 + run Phase 2 H.264/HEVC NV12 decode & 10x session stress self-test
  */
 void
 darwin_video_init(void)
@@ -1547,6 +3182,13 @@ darwin_video_stop(void)
 
 	video_stopping = true;
 	thread_wakeup((event_t)&video_irq_count);
+	thread_wakeup((event_t)&video_sys_event);
+	for (uint32_t i = 0; i < VIDEO_MAX_SESSIONS; i++) {
+		if (video_sessions[i].in_use) {
+			video_sessions[i].stopping = true;
+			thread_wakeup((event_t)&video_sessions[i]);
+		}
+	}
 
 	if (!leaving) {
 		lck_mtx_lock(&video_lock);
