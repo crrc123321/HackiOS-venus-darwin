@@ -3764,6 +3764,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         if ((fetched & deadNow) != 0) queue_.noteRead(open_->kind, open_->ordinal, fetched & deadNow);
         gmemWhy = "a draw into attachments " + std::to_string(wanted & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
     }
+    // Materialize any memoryless texture bound for shader sampling/storage before encoding descriptors.
+    for (const Bindings* b : {vsb, fsb}) {
+        for (const Texture* t : b->textures) {
+            if (t != nullptr && t->buffer()->isMemoryless() && !t->buffer()->materialize(&why)) {
+                return fail(why);
+            }
+        }
+    }
     if (joins && open_->dual && !tileable) {
         // (recorded both ways: the pass goes on in sysmem, what it has so far onto the stream)
         gmemWhy_ = gmemWhy;
@@ -3886,6 +3894,39 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             gmem = queue_.preferGmem(tuneKey);
             tunedChoice = true;
         }
+        if (gmem && dual) {
+            // Avoid speculative dual sysmem recording when the pass uses an unbacked memoryless attachment:
+            // committing straight to GMEM keeps the memoryless target purely on-chip with zero DRAM allocation.
+            bool unbackedMemoryless = (pass.depth != nullptr && pass.depth->buffer()->isMemoryless()) ||
+                                      (pass.stencil != nullptr && pass.stencil->buffer()->isMemoryless()) ||
+                                      (pass.color0 != nullptr && pass.color0->buffer()->isMemoryless());
+            for (uint32_t i = 0; !unbackedMemoryless && i < kMaxColorOutputs - 1; i++) {
+                if (pass.more[i].texture != nullptr && pass.more[i].texture->buffer()->isMemoryless()) {
+                    unbackedMemoryless = true;
+                }
+            }
+            if (unbackedMemoryless) {
+                dual = false;
+            }
+        }
+        // Any pass that will emit sysmem instructions (!gmem or dual) needs real DRAM backing for
+        // every attachment that sysmem may clear, draw into, fetch, or write depth/stencil to.
+        if (!gmem || dual) {
+            for (const Texture* t : {pass.color0, pass.depth, pass.stencil}) {
+                if (t != nullptr && t->buffer()->isMemoryless()) {
+                    if (!t->buffer()->materialize(&why)) return fail(why);
+                    use(*t->buffer(), true);
+                }
+            }
+            for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
+                const ColorAttachment& a = pass.more[i];
+                if (a.texture != nullptr && a.texture->buffer()->isMemoryless() &&
+                    (a.load == LoadAction::kClear || ((needs >> (i + 1)) & 1) != 0)) {
+                    if (!a.texture->buffer()->materialize(&why)) return fail(why);
+                    use(*a.texture->buffer(), true);
+                }
+            }
+        }
         // GMEM shared among the attachments the pass's like has touched lately, and those this draw needs and the pass
         // clears, rather than among all it has (gmemPlan's LIKELY): CoreAnimation's main pass in 38 bins, not 56.
         // Not a pass with a depth or stencil: those live in the bins alone (gmemPlan), and a draw into an attachment its
@@ -3918,6 +3959,16 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             if ((attached & ~likely) != 0 && render::gmemPlan(pass, &narrow, nullptr, likely, (gmemOff_ & kGmemSquareBins) != 0)) {
                 narrow.dead = dead & narrow.unplanned;
                 plan = narrow;
+            }
+        }
+    }
+    if (joins && (!open_->gmem || open_->dual)) {
+        // Subsequent draws in a sysmem pass may touch a previously-untouched memoryless MRT: materialize lazily.
+        for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
+            const ColorAttachment& a = pass.more[i];
+            if (a.texture != nullptr && a.texture->buffer()->isMemoryless() && ((needs >> (i + 1)) & 1) != 0) {
+                if (!a.texture->buffer()->materialize(&why)) return fail(why);
+                use(*a.texture->buffer(), true);
             }
         }
     }
@@ -4343,6 +4394,12 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
         return blit(src, srcLevel, s, *t, 0, render::BlitRect{0, 0, s.w, s.h}, false, options) &&
                blit(*t, 0, render::BlitRect{0, 0, s.w, s.h}, dst, dstLevel, d, linear, options);
     }
+    if (src.buffer()->isMemoryless() && !src.buffer()->materialize(&why)) {
+        return fail(why);
+    }
+    if (dst.buffer()->isMemoryless() && !dst.buffer()->materialize(&why)) {
+        return fail(why);
+    }
     Piece table;
     if (!piece(render::kTableBytes, &table, &why)) {
         return fail(std::string("no memory for the copy's table: ") + why);
@@ -4584,6 +4641,17 @@ void CommandBuffer::closePass(bool flushCache) {
         static thread_local std::vector<std::pair<uint64_t, uint32_t>> bodies;
         bodies.clear();
         for (const auto& [first, words] : pm4::ibRuns(w)) bodies.emplace_back(ib.gpuAddress() + 4ull * first, words);
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+            const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
+            if (t != nullptr && ((load | store) & (1u << i)) != 0 && t->buffer()->isMemoryless()) {
+                if (!t->buffer()->materialize(&why)) {
+                    retirePass();
+                    fail(why);
+                    return;
+                }
+                use(*t->buffer(), ((store >> i) & 1) != 0);
+            }
+        }
         render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, tileOptions, load, store, open_->read != 0,
                            open_->clears, open_->clearWords, vsc, resolving);
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
@@ -4741,6 +4809,40 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     }
     closePass(true);
     std::string why;
+    // Skip clearing unbacked memoryless DontCare attachments in a draw-less pass (dead work),
+    // and lazily materialize any remaining attachment that truly clears into DRAM.
+    RenderPass cp = pass;
+    if (cp.color0 != nullptr && cp.load == LoadAction::kClear && cp.store == StoreAction::kDontCare && cp.color0->buffer()->isMemoryless()) {
+        cp.load = LoadAction::kDontCare;
+    }
+    for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
+        if (cp.more[i].texture != nullptr && cp.more[i].load == LoadAction::kClear && cp.more[i].store == StoreAction::kDontCare &&
+            cp.more[i].texture->buffer()->isMemoryless()) {
+            cp.more[i].load = LoadAction::kDontCare;
+        }
+    }
+    if (cp.depth != nullptr && cp.depthLoad == LoadAction::kClear && cp.depthStore == StoreAction::kDontCare && cp.depth->buffer()->isMemoryless()) {
+        cp.depthLoad = LoadAction::kDontCare;
+    }
+    if (cp.stencil != nullptr && cp.stencilLoad == LoadAction::kClear && cp.stencilStore == StoreAction::kDontCare && cp.stencil->buffer()->isMemoryless()) {
+        cp.stencilLoad = LoadAction::kDontCare;
+    }
+    bool anyLeft = (cp.color0 != nullptr && cp.load == LoadAction::kClear) ||
+                   (cp.depth != nullptr && cp.depthLoad == LoadAction::kClear) ||
+                   (cp.stencil != nullptr && cp.stencilLoad == LoadAction::kClear);
+    for (uint32_t i = 0; !anyLeft && i < kMaxColorOutputs - 1; i++) {
+        if (cp.more[i].texture != nullptr && cp.more[i].load == LoadAction::kClear) anyLeft = true;
+    }
+    if (!anyLeft) {
+        return true;
+    }
+    if (cp.color0 != nullptr && cp.load == LoadAction::kClear && cp.color0->buffer()->isMemoryless() && !cp.color0->buffer()->materialize(&why)) return fail(why);
+    for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
+        if (cp.more[i].texture != nullptr && cp.more[i].load == LoadAction::kClear && cp.more[i].texture->buffer()->isMemoryless() &&
+            !cp.more[i].texture->buffer()->materialize(&why)) return fail(why);
+    }
+    if (cp.depth != nullptr && (cp.depthLoad == LoadAction::kClear || cp.stencilLoad == LoadAction::kClear) && cp.depth->buffer()->isMemoryless() &&
+        !cp.depth->buffer()->materialize(&why)) return fail(why);
     Piece table;
     if (!piece(render::kTableBytes, &table, &why)) {
         return fail(std::string("no memory for the pass's table: ") + why);
@@ -4750,7 +4852,7 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     render::Options passOpts = options;
     if (hwInited_) passOpts.batchQuick = true;
     if (ccuSysmem_) passOpts.ccuCntl = false;
-    if (!render::encodeClear(added, pass, table.gpuAddress(), table.contents(), &why, passOpts)) {
+    if (!render::encodeClear(added, cp, table.gpuAddress(), table.contents(), &why, passOpts)) {
         return refuseWork(why);
     }
     hwInited_ = true;

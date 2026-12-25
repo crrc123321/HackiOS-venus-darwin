@@ -686,6 +686,11 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     }
     if (!freshen(bindings)) return false;
     std::string why;
+    for (const Texture* t : bindings.textures) {
+        if (t != nullptr && t->buffer()->isMemoryless() && !t->buffer()->materialize(&why)) {
+            return fail(why);
+        }
+    }
     const uint64_t program = programAddress(k, &why);
     if (program == 0) {
         return fail(std::string("no memory for the program: ") + why);

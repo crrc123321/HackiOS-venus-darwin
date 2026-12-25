@@ -473,6 +473,21 @@ const Sampler* samplerById(uint64_t id) {
     return it != gSamplers.end() ? &it->second : nullptr;   // (an unordered_map's elements stay where they are)
 }
 
+namespace {
+thread_local bool gMakeMemoryless = false;
+}  // namespace
+
+std::shared_ptr<Texture> makeMemorylessTexture(Gpu& gpu, const TextureDesc& desc, std::string* why) {
+    struct Guard {
+        bool prev;
+        explicit Guard(bool next) : prev(gMakeMemoryless) { gMakeMemoryless = next; }
+        ~Guard() { gMakeMemoryless = prev; }
+    } guard(true);
+    TextureDesc d = desc;
+    d.compressed = false;
+    return Texture::make(gpu, d, why);
+}
+
 std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::string* why) {
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;
@@ -549,7 +564,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         return nullptr;
 #endif
     }
-    std::shared_ptr<Buffer> buffer = newBuffer(gpu, bytes, why);
+    std::shared_ptr<Buffer> buffer = gMakeMemoryless ? newMemorylessBuffer(gpu, bytes) : newBuffer(gpu, bytes, why);
     if (buffer == nullptr) {
         return nullptr;
     }
@@ -747,6 +762,9 @@ bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32
     if (info_->twoPlane) {
         return refuse(why, std::string("a ") + info_->name + " texture is two planes of different sizes: write the surface's planes through the surface");
     }
+    if (buffer_->isMemoryless() && !buffer_->materialize(why)) {
+        return false;
+    }
     if (contents() == nullptr) {
         return refuse(why, "IOSurface " + n(surface_) + "'s memory is mapped nowhere in this process by the driver: write it through the surface");
     }
@@ -776,6 +794,9 @@ bool Texture::read(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t 
     }
     if (info_->twoPlane) {
         return refuse(why, std::string("a ") + info_->name + " texture is two planes of different sizes: read the surface's planes through the surface");
+    }
+    if (buffer_->isMemoryless() && !buffer_->materialize(why)) {
+        return false;
     }
     if (contents() == nullptr) {
         return refuse(why, "IOSurface " + n(surface_) + "'s memory is mapped nowhere in this process by the driver: read it through the surface");
@@ -826,6 +847,7 @@ bool slicesFit(const Texture& t, uint32_t x, uint32_t y, uint32_t z, uint32_t w,
 
 bool Texture::replaceSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, const void* bytes,
                             uint64_t bytesPerRow, uint64_t bytesPerImage, std::string* why) {
+    if (buffer_->isMemoryless() && !buffer_->materialize(why)) return false;
     if (!slicesFit(*this, x, y, z, w, h, d, bytesPerRow, bytesPerImage, why) || !regionFits(*this, level, x, y, w, h, bytesPerRow, why)) return false;
     const TextureLevel L = this->level(level);
     const uint64_t row = uint64_t(w) * info_->bytesPerPixel;
@@ -862,6 +884,7 @@ bool Texture::sourceBytes(uint32_t w, uint32_t h, uint32_t d, uint64_t bytesPerR
 
 bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, void* bytes, uint64_t bytesPerRow,
                          uint64_t bytesPerImage, std::string* why) const {
+    if (buffer_->isMemoryless() && !buffer_->materialize(why)) return false;
     if (!slicesFit(*this, x, y, z, w, h, d, bytesPerRow, bytesPerImage, why) || !regionFits(*this, level, x, y, w, h, bytesPerRow, why)) return false;
     const TextureLevel L = this->level(level);
     const uint64_t row = uint64_t(w) * info_->bytesPerPixel;

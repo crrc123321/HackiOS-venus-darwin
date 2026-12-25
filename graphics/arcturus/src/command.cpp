@@ -83,6 +83,42 @@ std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, b
     return addressed(new Buffer(std::move(bo), length));
 }
 
+std::shared_ptr<Buffer> newMemorylessBuffer(Gpu& gpu, uint64_t length) {
+    return std::make_shared<Buffer>(gpu, length);
+}
+
+bool Buffer::materialize(std::string* why) const {
+    if (materialized_.load(std::memory_order_acquire)) {
+        return bo_ != nullptr;
+    }
+    std::lock_guard<std::mutex> g(lazyLock_);
+    if (materialized_.load(std::memory_order_relaxed)) {
+        return bo_ != nullptr;
+    }
+    if (lazyGpu_ == nullptr) {
+        if (why != nullptr) *why = "memoryless buffer has no owning GPU";
+        return false;
+    }
+    int error = 0;
+    bool reused = false;
+    std::unique_ptr<Bo> bo = lazyGpu_->newBo(length_, kBoWriteCombined, &error, false, &reused);
+    if (bo == nullptr) {
+        if (why != nullptr) {
+            *why = "the driver gave no backing buffer of " + std::to_string(length_) + " bytes for a memoryless target: " + strerror(error);
+        }
+        return false;
+    }
+    if (reused) {
+        gBuffersReused++;
+    } else {
+        gBuffersMade++;
+        gBytesMade += length_;
+    }
+    bo_ = std::move(bo);
+    materialized_.store(true, std::memory_order_release);
+    return true;
+}
+
 namespace {
 // One slab is 32 draw tables. Pieces are cut at 256 bytes, which is more than anything in them wants (128 for a
 // program's preload and the border colour, 64 for a texture descriptor), and a piece of a page or more starts on a

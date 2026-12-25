@@ -41,6 +41,10 @@ extern std::mutex staticMismatchLock;
 extern std::string staticMismatchFirst;
 }  // namespace arcturus::engine::drawstats
 
+namespace arcturus::engine {
+std::shared_ptr<Texture> makeMemorylessTexture(Gpu& gpu, const TextureDesc& desc, std::string* why);
+}
+
 using namespace arcturus::engine;
 
 namespace {
@@ -843,6 +847,31 @@ uint64_t arcturus_engine_texture_resource_id(arcturus_engine_texture* t) { retur
 uint64_t arcturus_engine_sampler_resource_id(arcturus_engine_sampler* s) { return s->sampler.id; }
 
 void arcturus_engine_texture_free(arcturus_engine_texture* t) { delete t; }
+arcturus_engine_texture* arcturus_engine_texture_new_memoryless(arcturus_engine_device* d, unsigned type, unsigned pixelFormat, unsigned width, unsigned height,
+                                                                unsigned levels, unsigned samples, unsigned usage) {
+    TextureDesc desc;
+    desc.type = TextureType(type);
+    desc.format = PixelFormat(pixelFormat);
+    desc.width = width;
+    desc.height = height;
+    desc.mipLevels = levels;
+    desc.samples = samples;
+    desc.usage = usage;
+    std::string why;
+    std::shared_ptr<Texture> t = makeMemorylessTexture(*d->gpu, desc, &why);
+    if (t == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new arcturus_engine_texture;
+    r->texture = std::move(t);
+    return r;
+}
+
+int arcturus_engine_texture_is_backed(arcturus_engine_texture* t) {
+    return (t != nullptr && t->texture != nullptr && !t->texture->buffer()->isMemoryless()) ? 1 : 0;
+}
+
 void arcturus_engine_texture_set_gpu_only(arcturus_engine_texture* t, int on) { t->texture->buffer()->setGpuOnly(on != 0); }
 void* arcturus_engine_texture_contents(arcturus_engine_texture* t) { return t->texture->contents(); }
 uint64_t arcturus_engine_texture_bytes_per_row(arcturus_engine_texture* t) { return t->texture->bytesPerRow(); }
@@ -1671,6 +1700,7 @@ static RenderPass passOf(const struct arcturus_engine_render_pass* pass) {
 
 // the pass's texture objects, alive until the GPU is done with them, whatever the caller frees meanwhile
 static void keepPassAlive(arcturus_engine_cb* cb, const struct arcturus_engine_render_pass* pass) {
+    if (pass == nullptr) return;
     if (pass->color0 != nullptr) cb->cb->keepAlive(pass->color0->texture);
     for (const auto& m : pass->more) {
         if (m.texture != nullptr) cb->cb->keepAlive(m.texture->texture);

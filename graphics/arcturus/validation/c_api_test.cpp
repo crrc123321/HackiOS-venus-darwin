@@ -1106,3 +1106,53 @@ TEST(c_api_the_device_counts_what_it_has_allocated) {
     CHECK_EQ(arcturus_engine_device_allocated_bytes(d), before);
     arcturus_engine_close(d);
 }
+
+TEST(c_api_memoryless_texture_is_zero_dram_until_materialized) {
+    arcturus_engine_device* d = arcturus_engine_open_fake();
+    CHECK(d != nullptr);
+    if (d == nullptr) return;
+    const uint64_t before = arcturus_engine_device_allocated_bytes(d);
+    /* 1242x2688 RGBA16Float + 4x MSAA BGRA8: ~40+ MB logical, 0 bytes allocated when memoryless */
+    arcturus_engine_texture* col = arcturus_engine_texture_new_memoryless(d, 2, 115, 1242, 2688, 1, 1, ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET);
+    arcturus_engine_texture* ms = arcturus_engine_texture_new_memoryless(d, 4, 80, 512, 512, 1, 4, ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET);
+    arcturus_engine_texture* ds = arcturus_engine_texture_new_memoryless(d, 2, 260, 512, 512, 1, 1, ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET);
+    CHECK(col != nullptr && ms != nullptr && ds != nullptr);
+    CHECK_EQ(arcturus_engine_texture_is_backed(col), 0);
+    CHECK_EQ(arcturus_engine_texture_is_backed(ms), 0);
+    CHECK_EQ(arcturus_engine_texture_is_backed(ds), 0);
+    CHECK_EQ(arcturus_engine_device_allocated_bytes(d), before);
+
+    /* A draw-less clear of a DontCare memoryless target stays zero-DRAM. */
+    arcturus_engine_queue* q = arcturus_engine_queue_new(d);
+    arcturus_engine_cb* cb = arcturus_engine_cb_new(q);
+    struct arcturus_engine_render_pass pass{};
+    pass.color0 = col;
+    pass.load_action = 2;  /* Clear */
+    pass.store_action = 0; /* DontCare */
+    CHECK_EQ(arcturus_engine_cb_clear(cb, &pass), 0);
+    arcturus_engine_cb_commit(cb, nullptr, nullptr);
+    arcturus_engine_cb_wait(cb);
+    CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+    CHECK_EQ(arcturus_engine_texture_is_backed(col), 0);
+    const uint64_t afterClear = arcturus_engine_device_allocated_bytes(d);
+    /* Only the queue's small command stream BO (64 KB) may be allocated, never the 1242x2688 RGBA16Float target (~26 MB). */
+    CHECK(afterClear - before <= 128 * 1024ull);
+    arcturus_engine_cb_free(cb);
+
+    /* Explicit CPU replace materializes backing lazily on demand. */
+    arcturus_engine_texture* small = arcturus_engine_texture_new_memoryless(d, 2, 70, 8, 8, 1, 1, 1 | ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET);
+    CHECK(small != nullptr);
+    CHECK_EQ(arcturus_engine_texture_is_backed(small), 0);
+    uint8_t px[8 * 8 * 4] = {};
+    CHECK_EQ(arcturus_engine_texture_replace(small, 0, 0, 8, 8, px, 8 * 4), 0);
+    CHECK_EQ(arcturus_engine_texture_is_backed(small), 1);
+    CHECK(arcturus_engine_device_allocated_bytes(d) > afterClear);
+
+    arcturus_engine_texture_free(small);
+    arcturus_engine_texture_free(ds);
+    arcturus_engine_texture_free(ms);
+    arcturus_engine_texture_free(col);
+    arcturus_engine_queue_free(q);
+    CHECK(arcturus_engine_device_allocated_bytes(d) <= afterClear);
+    arcturus_engine_close(d);
+}

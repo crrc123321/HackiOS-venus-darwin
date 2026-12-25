@@ -231,6 +231,12 @@ void arcturus_engine_texture_free(arcturus_engine_texture *texture);
 /* TEXTURE's memory is the GPU's alone (MTLStorageModePrivate or Memoryless): no processor reads or writes it, so what a
  * pass leaves undefined in it (a pass in tiles that does not store it) is not loaded by the next (Buffer::setGpuOnly) */
 void arcturus_engine_texture_set_gpu_only(arcturus_engine_texture *texture, int on);
+/* A memoryless texture (MTLStorageModeMemoryless): allocates zero kernel DRAM until a sysmem fallback or explicit
+ * load/store materializes it on demand; pure GMEM render passes keep it entirely in on-chip GMEM. */
+arcturus_engine_texture *arcturus_engine_texture_new_memoryless(arcturus_engine_device *device, unsigned type,
+    unsigned pixel_format, unsigned width, unsigned height, unsigned levels, unsigned samples, unsigned usage);
+/* 1 if TEXTURE currently holds a kernel DRAM backing buffer, 0 if it is still pure zero-DRAM memoryless. */
+int arcturus_engine_texture_is_backed(arcturus_engine_texture *texture);
 void *arcturus_engine_texture_contents(arcturus_engine_texture *texture);        /* the GPU's rows, write-combined */
 uint64_t arcturus_engine_texture_bytes_per_row(arcturus_engine_texture *texture); /* the GPU's pitch (MTLTexture.bufferBytesPerRow) */
 uint64_t arcturus_engine_texture_gpu_address(arcturus_engine_texture *texture);

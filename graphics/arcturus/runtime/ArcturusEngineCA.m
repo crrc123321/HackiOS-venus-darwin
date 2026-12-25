@@ -109,6 +109,9 @@
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <unistd.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "arcturus-engine/arcturus_engine.h"
 #include "ca_paths.h"
@@ -3422,7 +3425,11 @@ hm_shared_cache_parent(const char *dir)
 	}
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
-	_name = [[NSString alloc] initWithFormat:@"Adreno 642L (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
+	{
+		uint64_t chipId = arcturus_engine_gpu_id(_gpu);
+		const char *gpuName = (chipId == 0x06060001ULL) ? "Adreno 660" : "Adreno 642L";
+		_name = [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#llx)", gpuName, (unsigned long long)chipId];
+	}
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
 	 * the object because the pointer is handed out for as long as the device lives. */
@@ -5170,8 +5177,8 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	 * is one of the things undefined allows. CoreAnimation asks for these for its blur and backdrop passes, and a refusal
 	 * here was a pass with no texture and a layer drawn from nothing. */
 	if ([descriptor storageMode] == MTLStorageModeMemoryless) {
-		HM_ONCE("a texture was asked for with memoryless storage; this GPU has no tile memory to keep it in, so it is given "
-			"memory as any other texture is\n");
+		HM_ONCE("a texture was asked for with memoryless storage; kept in on-chip GMEM with zero kernel DRAM unless a "
+			"pass falls back to sysmem\n");
 	}
 	if ([descriptor storageMode] == MTLStorageModePrivate) {
 		HM_ONCE("a texture was asked for with private storage; every texture here is shared memory, and that is what is "
@@ -5188,9 +5195,10 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 							    "alpha 5) is served: the descriptor's own swizzle field carries the format's channel "
 							    "order", swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha]);
 	}
-	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
+	/* (a memoryless texture of one 1D, 2D or 2DMultisample slice: zero kernel DRAM until a sysmem fallback materializes it) */
 	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) &&
-				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
+				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D ||
+				 [descriptor textureType] == MTLTextureType2DMultisample);
 	/* (metal_ubwc_rt=1 with metal_fps: a large render target left linear says what of it hm_compress turned down, the first 12) */
 	static unsigned linearSaid;
 	if (hm_compress_rt_ok() && hm_fps_on() && linearSaid < 12 && ([descriptor usage] & MTLTextureUsageRenderTarget) != 0 &&
@@ -5208,9 +5216,15 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	if ([descriptor textureType] == MTLTextureType2DMultisample) {
 		/* drawn into and resolved, never read or written by a shader here: the shader bits Metal's Unknown default
 		 * gives are dropped rather than refused */
-		texture = arcturus_engine_texture_new_multisample(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
-							       (unsigned)[descriptor height], (unsigned)hm_target_samples([descriptor sampleCount]),
-							       (unsigned)(usage & ~(MTLTextureUsage)MTLTextureUsageShaderWrite));
+		const unsigned msUsage = (unsigned)(usage & ~(MTLTextureUsage)MTLTextureUsageShaderWrite);
+		const unsigned msSamples = (unsigned)hm_target_samples([descriptor sampleCount]);
+		if (memoryless) {
+			texture = arcturus_engine_texture_new_memoryless(_gpu, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
+									 (unsigned)[descriptor width], (unsigned)[descriptor height], 1, msSamples, msUsage);
+		} else {
+			texture = arcturus_engine_texture_new_multisample(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+									  (unsigned)[descriptor height], msSamples, msUsage);
+		}
 	} else if ([descriptor textureType] == MTLTextureType1DArray || [descriptor textureType] == MTLTextureTypeCubeArray ||
 		   [descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureType2DArray) {
 		/* the layered types, with their mip levels (each layer the chain of them). A cube's and a cube array's slices
@@ -5256,8 +5270,18 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 			/* CoreAnimation's downsample_4_frag_lph in PosterBoard samples a render-target texture made
 			 * without ShaderRead; linear color textures share the exact same layout for both. */
 			if (memoryless) {
-				texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4],
-							     usage | MTLTextureUsageShaderRead);
+				if (hm_memoryless_bytes != 0) {
+					texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4],
+								     usage | MTLTextureUsageShaderRead);
+				}
+				if (texture == NULL) {
+					texture = arcturus_engine_texture_new_memoryless(_gpu, (unsigned)[descriptor textureType],
+											 (unsigned)[descriptor pixelFormat],
+											 (unsigned)[descriptor width],
+											 (unsigned)[descriptor height],
+											 (unsigned)[descriptor mipmapLevelCount], 1,
+											 (unsigned)(usage | MTLTextureUsageShaderRead));
+				}
 			}
 			if (texture == NULL) {
 				texture = arcturus_engine_texture_new_levels(_gpu, (unsigned)[descriptor textureType],
@@ -5272,7 +5296,14 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 			}
 		}
 		if (memoryless && texture == NULL) {
-			texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage);
+			if (hm_memoryless_bytes != 0) {
+				texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage);
+			}
+			if (texture == NULL) {
+				texture = arcturus_engine_texture_new_memoryless(_gpu, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
+										 (unsigned)[descriptor width], (unsigned)[descriptor height],
+										 (unsigned)[descriptor mipmapLevelCount], 1, (unsigned)usage);
+			}
 		}
 		if (texture == NULL) {
 			texture = arcturus_engine_texture_new_levels(_gpu, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
@@ -5289,7 +5320,7 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	/* (private and memoryless memory is the GPU's alone: what a pass in tiles leaves undefined there is not loaded again) */
 	arcturus_engine_texture_set_gpu_only(texture, [descriptor storageMode] == MTLStorageModePrivate || memoryless);
 	ArcturusTexture *made = [[ArcturusTexture alloc] initWithDarwinDevice:self texture:texture descriptor:descriptor usage:usage];
-	if (memoryless && made != nil) [made darwinKeepMemoryAs:shape];
+	if (memoryless && made != nil && [descriptor textureType] != MTLTextureType2DMultisample) [made darwinKeepMemoryAs:shape];
 	if (made != nil && [descriptor textureType] == MTLTextureType2DMultisample && hm_target_samples([descriptor sampleCount]) != [descriptor sampleCount]) {
 		[made darwinAskedSamples:[descriptor sampleCount]];
 	}
@@ -5963,10 +5994,10 @@ HM_REFUSES_OUT_LOUD
 
 - (void)dealloc
 {
-	if (_texture != NULL && _parent == nil && _poolable && _iosurface == NULL) {
+	if (_texture != NULL && _parent == nil && _poolable && _iosurface == NULL && arcturus_engine_texture_is_backed(_texture)) {
 		hm_memoryless_give(_texture, _shape[0], _shape[1], _shape[2], _shape[3], _shape[4], _usage);
 	} else if (_texture != NULL && (_parent == nil || _ownsView)) {
-		arcturus_engine_texture_free(_texture);   /* a command buffer still using it keeps its memory */
+		arcturus_engine_texture_free(_texture);   /* unbacked memoryless frees zero DRAM; command buffers retain their own */
 	}
 	if (_iosurface != NULL) {
 		CFRelease(_iosurface);
@@ -6223,15 +6254,32 @@ hm_clamp8_int(int32_t v)
 	if (_ycbcrFormat == (MTLPixelFormat)540) {
 		for (size_t j = 0; j < h; j++) {
 			const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j >> 1, ch - 1) * chromaRow;
-			uint32_t *out = (uint32_t *)(rows + j * w * 4);
+			uint8_t *out8 = rows + j * w * 4;
+			size_t i = 0;
 
-			for (size_t i = 0; i < pairEnd; i += 2) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+			const uint8x16_t a255 = vdupq_n_u8(255);
+			for (; i + 16 <= pairEnd; i += 16) {
+				const uint8x16_t yv = vld1q_u8(yl + i);
+				const uint8x8x2_t uv = vld2_u8(cl + i);
+				const uint8x16_t cbv = vcombine_u8(vzip1_u8(uv.val[0], uv.val[0]), vzip2_u8(uv.val[0], uv.val[0]));
+				const uint8x16_t crv = vcombine_u8(vzip1_u8(uv.val[1], uv.val[1]), vzip2_u8(uv.val[1], uv.val[1]));
+				uint8x16x4_t rgba;
+				rgba.val[0] = crv;
+				rgba.val[1] = yv;
+				rgba.val[2] = cbv;
+				rgba.val[3] = a255;
+				vst4q_u8(out8 + 4 * i, rgba);
+			}
+#endif
+			uint32_t *out = (uint32_t *)out8;
+			for (; i < pairEnd; i += 2) {
 				const uint32_t cb = cl[i], cr = cl[i + 1];
 				const uint32_t c_base = 0xff000000u | (cb << 16) | cr;
 				out[i] = c_base | ((uint32_t)yl[i] << 8);
 				out[i + 1] = c_base | ((uint32_t)yl[i + 1] << 8);
 			}
-			for (size_t i = pairEnd; i < w; i++) {
+			for (; i < w; i++) {
 				const size_t c = (cw - 1) * 2;
 				out[i] = 0xff000000u | ((uint32_t)cl[c] << 16) | ((uint32_t)yl[i] << 8) | cl[c + 1];
 			}
@@ -6245,11 +6293,66 @@ hm_clamp8_int(int32_t v)
 		const int32_t cr_g = _ycbcr == 2 ? (_ycbcrFull ? -479 : -545) : (_ycbcrFull ? -731 : -833);
 		const int32_t cb_b = _ycbcr == 2 ? (_ycbcrFull ? 1900 : 2163) : (_ycbcrFull ? 1815 : 2066);
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+		const int16x8_t v_yo = vdupq_n_s16((int16_t)yo);
+		const int16x8_t v_128 = vdupq_n_s16(128);
+		const int16x4_t v_cy = vdup_n_s16((int16_t)cy);
+		const int16x4_t v_cr_r = vdup_n_s16((int16_t)cr_r);
+		const int16x4_t v_cb_g = vdup_n_s16((int16_t)cb_g);
+		const int16x4_t v_cr_g = vdup_n_s16((int16_t)cr_g);
+		const int16x4_t v_cb_b = vdup_n_s16((int16_t)cb_b);
+		const int32x4_t v_rnd = vdupq_n_s32(512);
+		const uint8x16_t v_a255 = vdupq_n_u8(255);
+#endif
 		for (size_t j = 0; j < h; j++) {
 			const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j >> 1, ch - 1) * chromaRow;
 			uint8_t *out = rows + j * w * 4;
+			size_t i = 0;
 
-			for (size_t i = 0; i < pairEnd; i += 2) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+			for (; i + 16 <= pairEnd; i += 16) {
+				const uint8x16_t y8 = vld1q_u8(yl + i);
+				const uint8x8x2_t uv = vld2_u8(cl + i);
+				const uint8x16_t cb8 = vcombine_u8(vzip1_u8(uv.val[0], uv.val[0]), vzip2_u8(uv.val[0], uv.val[0]));
+				const uint8x16_t cr8 = vcombine_u8(vzip1_u8(uv.val[1], uv.val[1]), vzip2_u8(uv.val[1], uv.val[1]));
+
+				const int16x8_t y_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y8))), v_yo);
+				const int16x8_t y_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y8))), v_yo);
+				const int16x8_t cb_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(cb8))), v_128);
+				const int16x8_t cb_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(cb8))), v_128);
+				const int16x8_t cr_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(cr8))), v_128);
+				const int16x8_t cr_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(cr8))), v_128);
+
+				/* 4 lanes x 4 quarters = 16 pixels, exact Q10 rounding matching scalar path bit-for-bit */
+				const int32x4_t y0 = vmlal_s16(v_rnd, vget_low_s16(y_lo), v_cy);
+				const int32x4_t y1 = vmlal_s16(v_rnd, vget_high_s16(y_lo), v_cy);
+				const int32x4_t y2 = vmlal_s16(v_rnd, vget_low_s16(y_hi), v_cy);
+				const int32x4_t y3 = vmlal_s16(v_rnd, vget_high_s16(y_hi), v_cy);
+
+				const int16x4_t r0 = vshrn_n_s32(vmlal_s16(y0, vget_low_s16(cr_lo), v_cr_r), 10);
+				const int16x4_t r1 = vshrn_n_s32(vmlal_s16(y1, vget_high_s16(cr_lo), v_cr_r), 10);
+				const int16x4_t r2 = vshrn_n_s32(vmlal_s16(y2, vget_low_s16(cr_hi), v_cr_r), 10);
+				const int16x4_t r3 = vshrn_n_s32(vmlal_s16(y3, vget_high_s16(cr_hi), v_cr_r), 10);
+
+				const int16x4_t g0 = vshrn_n_s32(vmlal_s16(vmlal_s16(y0, vget_low_s16(cb_lo), v_cb_g), vget_low_s16(cr_lo), v_cr_g), 10);
+				const int16x4_t g1 = vshrn_n_s32(vmlal_s16(vmlal_s16(y1, vget_high_s16(cb_lo), v_cb_g), vget_high_s16(cr_lo), v_cr_g), 10);
+				const int16x4_t g2 = vshrn_n_s32(vmlal_s16(vmlal_s16(y2, vget_low_s16(cb_hi), v_cb_g), vget_low_s16(cr_hi), v_cr_g), 10);
+				const int16x4_t g3 = vshrn_n_s32(vmlal_s16(vmlal_s16(y3, vget_high_s16(cb_hi), v_cb_g), vget_high_s16(cr_hi), v_cr_g), 10);
+
+				const int16x4_t b0 = vshrn_n_s32(vmlal_s16(y0, vget_low_s16(cb_lo), v_cb_b), 10);
+				const int16x4_t b1 = vshrn_n_s32(vmlal_s16(y1, vget_high_s16(cb_lo), v_cb_b), 10);
+				const int16x4_t b2 = vshrn_n_s32(vmlal_s16(y2, vget_low_s16(cb_hi), v_cb_b), 10);
+				const int16x4_t b3 = vshrn_n_s32(vmlal_s16(y3, vget_high_s16(cb_hi), v_cb_b), 10);
+
+				uint8x16x4_t rgba;
+				rgba.val[0] = vcombine_u8(vqmovun_s16(vcombine_s16(r0, r1)), vqmovun_s16(vcombine_s16(r2, r3)));
+				rgba.val[1] = vcombine_u8(vqmovun_s16(vcombine_s16(g0, g1)), vqmovun_s16(vcombine_s16(g2, g3)));
+				rgba.val[2] = vcombine_u8(vqmovun_s16(vcombine_s16(b0, b1)), vqmovun_s16(vcombine_s16(b2, b3)));
+				rgba.val[3] = v_a255;
+				vst4q_u8(out + 4 * i, rgba);
+			}
+#endif
+			for (; i < pairEnd; i += 2) {
 				const int32_t cb = (int32_t)cl[i] - 128, cr = (int32_t)cl[i + 1] - 128;
 				const int32_t dr = cr_r * cr + 512, dg = cb_g * cb + cr_g * cr + 512, db = cb_b * cb + 512;
 				const int32_t y0 = cy * ((int32_t)yl[i] - yo), y1 = cy * ((int32_t)yl[i + 1] - yo);
@@ -6263,7 +6366,7 @@ hm_clamp8_int(int32_t v)
 				out[4 * i + 6] = hm_clamp8_int((y1 + db) >> 10);
 				out[4 * i + 7] = 255;
 			}
-			for (size_t i = pairEnd; i < w; i++) {
+			for (; i < w; i++) {
 				const size_t c = (cw - 1) * 2;
 				const int32_t cb = (int32_t)cl[c] - 128, cr = (int32_t)cl[c + 1] - 128;
 				const int32_t y = cy * ((int32_t)yl[i] - yo);
