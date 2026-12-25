@@ -140,6 +140,7 @@ struct darwin_board {
 		uint32_t gpu, gmu, gpucc, cx_misc, rscc, smmu, pdc;
 		uint32_t qfprom;                /* the fuses, where the speed and gaming bins are */
 		uint32_t tsens;                 /* the TSENS controller with the GPU's two sensors; 0: not read */
+		uint32_t irq;                   /* kgsl_3d0 SPI number (GIC INTID = 32 + irq); 0: polling only */
 	} adreno;
 
 	/* the GPU (board: gpu { }) */

@@ -96,6 +96,7 @@ static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor fr
  * was not, and with its interrupts all disabled it waited for ever for its first signal (processor_cpu_reinit()).
  */
 static bool gic_cpu_up[MAX_CPUS];
+static uint64_t gic_cpu_mpidr[MAX_CPUS]; /* GICD_IROUTER affinity value per CPU (Aff3.Aff2.Aff1.Aff0) */
 
 /*
  * Acknowledged, not yet EOI'd; 0: none. The signal between processors is interrupt 0 and reads
@@ -248,15 +249,32 @@ gic_v3_spi_unmask(uint32_t intid)
 }
 
 /*
+ * Prefer the lowest online CPU (CPU 0, little cluster on SM8350 / Cluster 0 on big.LITTLE) for
+ * SPI routing so external interrupts (GPU, Wi-Fi, BT UART) do not keep waking the boot Prime core
+ * (bootcpu=7) out of deep idle. Falls back to the calling CPU if no lower CPU is online yet.
+ */
+static uint64_t
+gic_spi_default_route(void)
+{
+	for (int i = 0; i < MAX_CPUS; i++) {
+		if (os_atomic_load(&gic_cpu_up[i], acquire) && gicr_cpu_base[i] != 0) {
+			return gic_cpu_mpidr[i];
+		}
+	}
+	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
+	return (mpidr & 0xff00000000ull) | (mpidr & 0xffffffull);
+}
+
+/*
  * A driver takes an SPI: edge- or level-triggered, Group 1, the default priority, routed to the
- * processor this runs on, and enabled. The handler runs in interrupt context, with interrupts off,
- * before the interrupt is ended; for a level-triggered one it has to quiet the source or mask the
- * interrupt (gic_v3_spi_mask()). Thread context.
+ * lowest online little core (or the calling core if none yet), and enabled. The handler runs in
+ * interrupt context, with interrupts off, before the interrupt is ended; for a level-triggered
+ * one it has to quiet the source or mask the interrupt (gic_v3_spi_mask()). Thread context.
  */
 kern_return_t
 gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
 {
-	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
+	uint64_t route = gic_spi_default_route();
 	struct gic_spi *slot = NULL;
 	uint32_t config;
 
@@ -296,7 +314,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	config = gic_read32(gicd_base + GICD_ICFGR(intid / 16)) & ~(3u << (intid % 16 * 2));
 	gic_write32(gicd_base + GICD_ICFGR(intid / 16), config | (edge ? 2u : 0u) << (intid % 16 * 2));
 	/* GICD_IROUTER: Aff3 in [39:32], Aff2.Aff1.Aff0 in [23:0]; bit 31 (any processor) clear */
-	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = (mpidr & 0xff00000000ull) | (mpidr & 0xffffff);
+	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
 	simple_unlock(&gic_spi_lock);
 	gic_distributor_settle();
 	gic_v3_spi_unmask(intid);
@@ -636,7 +654,28 @@ gic_v3_irq_cpu_init(void)
 	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
 	__builtin_arm_isb(ISB_SY);
-	gic_cpu_up[cpu] = true;
+	{
+		uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
+		gic_cpu_mpidr[cpu] = (mpidr & 0xff00000000ull) | (mpidr & 0xffffffull);
+	}
+	os_atomic_store(&gic_cpu_up[cpu], true, release);
+
+	/*
+	 * When CPU 0 (little cluster) finishes bring-up after bootcpu=7, migrate any SPIs attached
+	 * earlier during boot off the Prime core so it can enter deep idle cleanly.
+	 */
+	if (cpu == 0 && gicd_base != 0) {
+		uint64_t route0 = gic_cpu_mpidr[0];
+		simple_lock(&gic_spi_lock, LCK_GRP_NULL);
+		for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+			uint32_t id = gic_spi[i].intid;
+			if (id >= GIC_INTID_SPI_MIN && id < GIC_INTID_SPURIOUS_MIN) {
+				*(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) = route0;
+			}
+		}
+		simple_unlock(&gic_spi_lock);
+		gic_distributor_settle();
+	}
 
 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
 	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
@@ -680,7 +719,7 @@ gic_v3_irq_cpu_resume(void)
 	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
 	__builtin_arm_isb(ISB_SY);
-	gic_cpu_up[cpu] = true;
+	os_atomic_store(&gic_cpu_up[cpu], true, release);
 	__atomic_add_fetch(&gic_cpu_resume_count, 1, __ATOMIC_RELAXED);
 }
 

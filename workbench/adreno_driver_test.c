@@ -202,6 +202,15 @@ test_cache_flush(uintptr_t start, uintptr_t end)
 }
 #define darwin_cache_flush test_cache_flush
 
+kern_return_t
+gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, void (*handler)(void *, uint32_t) __unused, void *context __unused)
+{
+	return KERN_SUCCESS;
+}
+
+void gic_v3_spi_mask(uint32_t intid __unused) {}
+void gic_v3_spi_detach(uint32_t intid __unused) {}
+
 static bool
 in_memory(const void *table)
 {

@@ -94,6 +94,7 @@
 #include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -765,6 +766,24 @@ static LCK_GRP_DECLARE(measure_lck_grp, "darwin-adreno-measure");
 static LCK_MTX_DECLARE(measure_lock, &measure_lck_grp);   /* one user of the debug muxes at a time: bring-up, recovery, the thermal lines */
 static LCK_MTX_DECLARE(hfi_lock, &measure_lck_grp);       /* serializes runtime GMU HFI votes against teardown */
 static uint32_t base_gpu_speed, current_gpu_speed;
+static uint32_t gpu_thermal_cap = 5;
+static uint32_t gpu_dvfs_opt = 1;       /* boot-arg gpu_dvfs=0 disables activity-driven GPU DVFS */
+static uint32_t gpu_irq_opt = 1;        /* boot-arg gpu_irq=0 falls back to polling gpuWait() */
+static uint32_t gpu_irq_intid;          /* GIC INTID = 32 + board->adreno.irq (332 on SM8350); 0: none */
+static bool     gpu_irq_attached;
+static int      gpu_fence_event;
+static uint64_t gpu_irq_count, gpu_wait_irq_wakes, gpu_wait_poll_fallbacks;
+static uint64_t gpu_dvfs_ticks;         /* accumulated in gpu_times(), consumed atomically by DVFS */
+static uint64_t gpu_last_submit_ns;
+static uint64_t gpu_dvfs_last_ns;
+static uint32_t gpu_dvfs_low_streak;
+static uint64_t gpu_dvfs_changes;
+static thread_call_t gpu_dvfs_call;
+static bool     gpu_dvfs_armed;
+
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_detach(uint32_t intid);
 
 static uint32_t measure_locked(uint32_t select);
 
@@ -2220,7 +2239,9 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	bool answered = false;
 
 	message[0] = id | words << 8 | number << 20;
-	printf("adreno: %u: about to send the GMU %s: message %u, %u words, number %u\n", step, what, id, words, number);
+	if (!quiet) {
+		printf("adreno: %u: about to send the GMU %s: message %u, %u words, number %u\n", step, what, id, words, number);
+	}
 	snprintf(last_write, sizeof(last_write), "step %u sent the GMU message %u (%s)", step, id, what);
 	hold(true);
 	for (uint32_t i = 0; i < (words + 3) / 4 * 4; i++) {
@@ -2253,7 +2274,9 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 		}
 		return false;
 	}
-	printf("adreno: %u: the GMU accepts %s\n", step, what);
+	if (!quiet) {
+		printf("adreno: %u: the GMU accepts %s\n", step, what);
+	}
 	return true;
 }
 
@@ -3390,6 +3413,9 @@ darwin_adreno_quiesce(void)
 /* and, for a core that has stopped answering (gpu_recover=1: darwin_gpu_recover() below) */
 #define RBBM_SW_RESET_CMD       GPU_WORD(0x0043)        /* a6xx.xml; 1 holds the 3D core's own half (GX) in reset */
 #define RBBM_INT_CLEAR_CMD      GPU_WORD(0x0037)        /* the bits of rbbm_int_0_status written here are forgotten */
+#define RBBM_INT_0_MASK         GPU_WORD(0x0038)        /* a6xx.xml; bits enabled to assert kgsl_3d0_irq */
+#define RBBM_INT_CP_CACHE_FLUSH_TS (1u << 20)           /* CP_EVENT_WRITE(CACHE_FLUSH_TS | IRQ) retirement */
+#define CP_EVENT_WRITE_IRQ      (1u << 31)              /* adreno_pm4.xml: CP_EVENT_WRITE_0.IRQ */
 #define GMU_PWR_COL_KEEPALIVE   GMU_WORD(0x50c3)        /* a6xx_gmu.xml; 1: the GMU keeps the core powered, whatever it makes of it */
 #define GMU_AHB_FENCE_STATUS_CLR GMU_WORD(0x9314)       /* the bits of ahb_fence_status written here are forgotten */
 #define GPU_RECOVERIES          64                      /* at most in one run: a program that hangs every submission fills no log with this */
@@ -3493,6 +3519,12 @@ static void gpu_block_stop(void);
  * next kernel's step 4 takes it down (stale_stop()). Boot-arg adreno_dirty=1 makes every ending
  * a panic's in this respect, to see that work.
  */
+static void adreno_irq_disable(void);
+static void adreno_irq_enable(void);
+static void gpu_dvfs_stop(void);
+static void gpu_dvfs_start(void);
+static void gpu_dvfs_kick_submit(uint64_t now_ns);
+
 void
 darwin_gpu_stop(void)
 {
@@ -3500,7 +3532,11 @@ darwin_gpu_stop(void)
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
+		lck_mtx_lock(&hfi_lock);
 		gpu_kept = false;                       /* (nothing more is taken) */
+		lck_mtx_unlock(&hfi_lock);
+		gpu_dvfs_stop();
+		adreno_irq_disable();
 		quiet = false;
 		/*
 		 * What the core has been given, it finishes first: told to slumber in the middle of a
@@ -3512,8 +3548,12 @@ darwin_gpu_stop(void)
 			waited++;
 		}
 		core_stuck = !darwin_gpu_done(gpu_fence);
-		printf("adreno: the run is about to end: the GPU is given back (%s after %u us)\n",
-		    core_stuck ? "STILL AT WORK" : "it had finished what it was given", 100 * waited);
+		printf("adreno: the run is about to end: the GPU is given back (%s after %u us; irqs=%llu wakes=%llu polls=%llu mhz=%u dvfs=%llu)\n",
+		    core_stuck ? "STILL AT WORK" : "it had finished what it was given", 100 * waited,
+		    __atomic_load_n(&gpu_irq_count, __ATOMIC_RELAXED),
+		    __atomic_load_n(&gpu_wait_irq_wakes, __ATOMIC_RELAXED),
+		    __atomic_load_n(&gpu_wait_poll_fallbacks, __ATOMIC_RELAXED),
+		    core_khz / 1000, __atomic_load_n(&gpu_dvfs_changes, __ATOMIC_RELAXED));
 		gpu_block_stop();
 	}
 }
@@ -3547,8 +3587,11 @@ darwin_adreno_core_mhz(void)
 	if (!gpu_kept || !core_is_on) {
 		return 0;
 	}
+	if (!clock_counter_usable) {
+		return core_khz / 1000;
+	}
 	hz = measure(GPUCC_DEBUG_GX_GFX3D);
-	return hz == MEASURE_FAILED ? 0 : (hz + 500000) / 1000000;
+	return hz == MEASURE_FAILED ? core_khz / 1000 : (hz + 500000) / 1000000;
 }
 
 /* The answers to msm's GET_PARAM (Linux's adreno_get_param for this GPU; the numbers are msm_drm.h's). */
@@ -3809,6 +3852,146 @@ sysctl_gpu_memory SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_memory, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_gpu_memory, "A",
     "what each program of the GPU holds: its own buffers, the surfaces it draws into, what it keeps; and the surfaces");
 
+static int
+sysctl_gpu_irq SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[160];
+	int n = snprintf(text, sizeof(text), "intid=%u on=%u irqs=%llu wakes=%llu polls=%llu dvfs=%u mhz=%u cap=%u changes=%llu",
+	    gpu_irq_intid, gpu_irq_attached ? 1u : 0u,
+	    __atomic_load_n(&gpu_irq_count, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gpu_wait_irq_wakes, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gpu_wait_poll_fallbacks, __ATOMIC_RELAXED),
+	    gpu_dvfs_opt, core_khz / 1000, gpu_thermal_cap,
+	    __atomic_load_n(&gpu_dvfs_changes, __ATOMIC_RELAXED));
+	return SYSCTL_OUT(req, text, (size_t)(n > 0 ? n : 0) + 1);
+}
+SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_irq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_gpu_irq, "A",
+    "Adreno GPU hardware fence IRQ and activity-driven DVFS telemetry");
+
+static void
+adreno_gpu_irq_handler(__unused void *context, uint32_t intid)
+{
+	if (!gpu_kept || gpu_gx_lost || !core_is_on || gpu.base == 0) {
+		gic_v3_spi_mask(intid);
+		return;
+	}
+	uint32_t status = rd(gpu.base + RBBM_INT_0_STATUS);
+	if (status != 0) {
+		wr(gpu.base + RBBM_INT_CLEAR_CMD, status);
+		(void)rd(gpu.base + RBBM_INT_0_STATUS); /* ensure level line drops before GIC EOI */
+	}
+	if (status & RBBM_INT_CP_CACHE_FLUSH_TS) {
+		__atomic_fetch_add(&gpu_irq_count, 1, __ATOMIC_RELAXED);
+		thread_wakeup((event_t)&gpu_fence_event);
+	}
+}
+
+static void
+adreno_irq_enable(void)
+{
+	if (gpu_irq_opt == 0 || gpu_irq_intid == 0 || gpu_irq_attached || !gpu_kept || gpu_gx_lost || !core_is_on ||
+	    gpu.base == 0) {
+		return;
+	}
+	wr(gpu.base + RBBM_INT_0_MASK, 0);
+	wr(gpu.base + RBBM_INT_CLEAR_CMD, rd(gpu.base + RBBM_INT_0_STATUS));
+	if (gic_v3_spi_attach(gpu_irq_intid, false, adreno_gpu_irq_handler, NULL) != KERN_SUCCESS) {
+		printf("adreno: gpu: SPI %u attach failed, using polling wait\n", gpu_irq_intid);
+		return;
+	}
+	wr(gpu.base + RBBM_INT_0_MASK, RBBM_INT_CP_CACHE_FLUSH_TS);
+	(void)rd(gpu.base + RBBM_INT_0_MASK);
+	gpu_irq_attached = true;
+	printf("adreno: gpu: hardware fence IRQ active on INTID %u (SPI %u)\n", gpu_irq_intid, gpu_irq_intid - 32u);
+}
+
+static void
+adreno_irq_disable(void)
+{
+	if (!gpu_irq_attached) {
+		return;
+	}
+	if (gpu.base != 0 && core_is_on && !gpu_gx_lost) {
+		wr(gpu.base + RBBM_INT_0_MASK, 0);
+		wr(gpu.base + RBBM_INT_CLEAR_CMD, rd(gpu.base + RBBM_INT_0_STATUS));
+		(void)rd(gpu.base + RBBM_INT_0_STATUS);
+	}
+	gic_v3_spi_detach(gpu_irq_intid);
+	gpu_irq_attached = false;
+	thread_wakeup((event_t)&gpu_fence_event);
+}
+
+void
+darwin_gpu_irq_stats(uint64_t *irqs, uint64_t *wakes, uint64_t *polls, uint32_t *mhz, uint64_t *changes)
+{
+	if (irqs) {
+		*irqs = __atomic_load_n(&gpu_irq_count, __ATOMIC_RELAXED);
+	}
+	if (wakes) {
+		*wakes = __atomic_load_n(&gpu_wait_irq_wakes, __ATOMIC_RELAXED);
+	}
+	if (polls) {
+		*polls = __atomic_load_n(&gpu_wait_poll_fallbacks, __ATOMIC_RELAXED);
+	}
+	if (mhz) {
+		*mhz = core_khz / 1000;
+	}
+	if (changes) {
+		*changes = __atomic_load_n(&gpu_dvfs_changes, __ATOMIC_RELAXED);
+	}
+}
+
+bool
+darwin_gpu_irq_active(void)
+{
+	return gpu_irq_attached;
+}
+
+bool
+darwin_gpu_wait_irq(uint32_t fence, uint64_t deadline_abs)
+{
+	uint64_t slice_abs;
+
+	nanoseconds_to_absolutetime(25ULL * NSEC_PER_MSEC, &slice_abs);
+	for (;;) {
+		if (darwin_gpu_done(fence)) {
+			return true;
+		}
+		if (!gpu_kept || gpu_gx_lost) {
+			return false;
+		}
+		uint64_t now = mach_absolute_time();
+		if (now >= deadline_abs) {
+			return false;
+		}
+		uint64_t rem_abs = deadline_abs - now;
+		uint64_t wait_abs = rem_abs < slice_abs ? rem_abs : slice_abs;
+		uint64_t wait_ns = 0;
+		absolutetime_to_nanoseconds(wait_abs, &wait_ns);
+		uint32_t wait_us = (uint32_t)(wait_ns / NSEC_PER_USEC);
+		if (wait_us < 50u) {
+			wait_us = 50u;
+		}
+		assert_wait_timeout((event_t)&gpu_fence_event, THREAD_UNINT, wait_us, NSEC_PER_USEC);
+		if (darwin_gpu_done(fence)) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			return true;
+		}
+		if (!gpu_kept || gpu_gx_lost) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			return false;
+		}
+		wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+		if (wr == THREAD_AWAKENED) {
+			__atomic_fetch_add(&gpu_wait_irq_wakes, 1, __ATOMIC_RELAXED);
+		} else if (darwin_gpu_done(fence)) {
+			__atomic_fetch_add(&gpu_wait_poll_fallbacks, 1, __ATOMIC_RELAXED);
+			return true;
+		}
+	}
+}
+
 /* How far the 3D core has got. */
 bool
 darwin_gpu_done(uint32_t fence)
@@ -3868,6 +4051,7 @@ gpu_times(void)
 			}
 			gpu_timed_by[by]++;
 			gpu_ticks += ticks;
+			__atomic_fetch_add(&gpu_dvfs_ticks, ticks, __ATOMIC_RELAXED);
 			gpu_timed_count++;
 		}
 	}
@@ -3989,11 +4173,16 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	ring_time(gpu_fence, 1);
 	ring_register(CP_SCRATCH_REG2, gpu_fence);
 	ring_command(CP_EVENT_WRITE, 4);
-	ring(EVENT_CACHE_FLUSH);
+	ring(EVENT_CACHE_FLUSH | (gpu_irq_attached ? CP_EVENT_WRITE_IRQ : 0u));
 	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
 	ring(0);
 	ring(gpu_fence);
 	ring_send();
+	{
+		uint64_t now_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+		gpu_dvfs_kick_submit(now_ns);
+	}
 	return gpu_fence;
 }
 
@@ -4103,6 +4292,7 @@ darwin_gpu_recover(void)
 		return false;
 	}
 	gpu_recoveries++;
+	adreno_irq_disable();
 	step = 0;                               /* (the steps are over: no line of theirs waits for the loader any more) */
 	newest_step = ~0u;
 
@@ -4169,6 +4359,7 @@ darwin_gpu_recover(void)
 	*(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT) = gpu_fence;
 	to_memory(core_scratch.memory, 4096);
 	gpu_timed = gpu_fence;
+	adreno_irq_enable();
 	printf("adreno: gpu: THE 3D CORE IS RECOVERED (%u time%s in this run); submissions up to %u are given up as done\n",
 	    gpu_recoveries, gpu_recoveries == 1 ? "" : "s", gpu_fence);
 	return true;
@@ -4236,16 +4427,197 @@ darwin_adreno_minute(void)
 }
 
 extern bool darwin_cpufreq_is_busy(void);
+static void
+gpu_apply_speed(uint32_t want)
+{
+	uint32_t vote[4] = { 0, 1, 1, HFI_NO_INDEX };
+
+	if (gpu_profile == NULL || want < 1 || want >= gpu_profile->speed_count || want == current_gpu_speed) {
+		return;
+	}
+	lck_mtx_lock(&hfi_lock);
+	if (gpu_kept && core_is_on && !gpu_gx_lost && gmu_talks && cx_is_on() && want != current_gpu_speed) {
+		vote[2] = want;
+		if (hfi_send("GPU DVFS speed", HFI_GX_BW_PERF_VOTE, vote, 4)) {
+			current_gpu_speed = want;
+			core_khz = gpu_profile->speeds[want].khz;
+			__atomic_fetch_add(&gpu_dvfs_changes, 1, __ATOMIC_RELAXED);
+		}
+	}
+	lck_mtx_unlock(&hfi_lock);
+}
+
+static void
+gpu_dvfs_arm(uint64_t delay_ms)
+{
+	if (!gpu_kept || gpu_dvfs_call == NULL || !gpu_dvfs_opt) {
+		return;
+	}
+	if (__atomic_exchange_n(&gpu_dvfs_armed, true, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	uint64_t delta = 0;
+	if (delay_ms > 0) {
+		nanoseconds_to_absolutetime(delay_ms * NSEC_PER_MSEC, &delta);
+	}
+	thread_call_enter_delayed(gpu_dvfs_call, mach_absolute_time() + delta);
+}
+
+static void
+gpu_dvfs_kick_submit(uint64_t now_ns)
+{
+	__atomic_store_n(&gpu_last_submit_ns, now_ns, __ATOMIC_RELAXED);
+	if (!gpu_dvfs_opt || gpu_dvfs_call == NULL) {
+		return;
+	}
+	/* Boost immediately off-path when waking from idle 315 MHz; otherwise schedule a 100 ms tick. */
+	gpu_dvfs_arm(current_gpu_speed <= 1 ? 0 : 100);
+}
+
+static void
+gpu_dvfs_worker(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint64_t now_ns = 0, last_sub, prev_ns, elapsed_us, ticks, busy_us;
+	uint32_t cap, cur, want;
+
+	__atomic_store_n(&gpu_dvfs_armed, false, __ATOMIC_RELEASE);
+	if (!gpu_kept || gpu_gx_lost || !core_is_on || gpu_profile == NULL || gpu_profile->speed_count <= 2) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	last_sub = __atomic_load_n(&gpu_last_submit_ns, __ATOMIC_RELAXED);
+	prev_ns = gpu_dvfs_last_ns;
+	gpu_dvfs_last_ns = now_ns;
+	ticks = __atomic_exchange_n(&gpu_dvfs_ticks, 0, __ATOMIC_RELAXED);
+	busy_us = ticks * 10 / 192;
+	elapsed_us = (prev_ns != 0 && now_ns > prev_ns) ? (now_ns - prev_ns) / 1000ULL : 100000ULL;
+	if (elapsed_us < 20000ULL) {
+		elapsed_us = 20000ULL;
+	}
+
+	cap = __atomic_load_n(&gpu_thermal_cap, __ATOMIC_RELAXED);
+	if (cap < 1) {
+		cap = 1;
+	}
+	if (cap >= gpu_profile->speed_count) {
+		cap = gpu_profile->speed_count - 1;
+	}
+	cur = current_gpu_speed;
+	want = cur;
+
+	uint64_t idle_ms = (now_ns > last_sub) ? (now_ns - last_sub) / 1000000ULL : 0;
+	if (idle_ms >= 150) {
+		/* Idle: drop to 315 MHz and stop re-arming timer (zero idle wakeups). */
+		want = 1;
+		gpu_dvfs_low_streak = 0;
+	} else if (cur <= 1 && idle_ms < 60) {
+		/* Touch/first-frame burst: start mid-high (540 MHz on venus) instead of lagging at 315 MHz. */
+		uint32_t touch_speed = gpu_profile->speed_count > 3 ? 3 : cap;
+		want = touch_speed < cap ? touch_speed : cap;
+		gpu_dvfs_low_streak = 0;
+	} else {
+		uint64_t util_pct = (busy_us * 100ULL) / elapsed_us;
+		uint32_t up_thresh = (cur >= 4) ? 80 : 55;
+		if (util_pct >= up_thresh) {
+			want = cur + 1 < cap ? cur + 1 : cap;
+			gpu_dvfs_low_streak = 0;
+		} else if (util_pct <= 18) {
+			if (++gpu_dvfs_low_streak >= 2) {
+				want = cur > 1 ? cur - 1 : 1;
+				gpu_dvfs_low_streak = 0;
+			}
+		} else {
+			gpu_dvfs_low_streak = 0;
+		}
+		if (want > cap) {
+			want = cap;
+		}
+	}
+
+	gpu_apply_speed(want);
+
+	/* Only keep the 100 ms DVFS timer running while GPU is above idle floor or recently active. */
+	if (current_gpu_speed > 1 || idle_ms < 150) {
+		gpu_dvfs_arm(100);
+	}
+}
+
+static void
+gpu_dvfs_start(void)
+{
+	if (!gpu_dvfs_opt || gpu_profile == NULL || gpu_profile->speed_count <= 2) {
+		return;
+	}
+	__atomic_store_n(&gpu_thermal_cap, gpu_profile->speed_count - 1, __ATOMIC_RELAXED);
+	gpu_dvfs_low_streak = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &gpu_dvfs_last_ns);
+	__atomic_store_n(&gpu_last_submit_ns, gpu_dvfs_last_ns, __ATOMIC_RELAXED);
+	if (gpu_dvfs_call == NULL) {
+		gpu_dvfs_call = thread_call_allocate_with_options(gpu_dvfs_worker, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
+	}
+	gpu_dvfs_arm(150);
+}
+
+static void
+gpu_dvfs_stop(void)
+{
+	if (gpu_dvfs_call != NULL) {
+		thread_call_cancel_wait(gpu_dvfs_call);
+	}
+	__atomic_store_n(&gpu_dvfs_armed, false, __ATOMIC_RELEASE);
+}
+
 void darwin_adreno_thermal_step(uint32_t th_step, uint32_t th_of);
 void
 darwin_adreno_thermal_step(uint32_t th_step, uint32_t th_of)
 {
-	uint32_t want, vote[4] = { 0, 1, 1, HFI_NO_INDEX };
+	uint32_t want;
 	int32_t tenths[2];
 
 	if (!gpu_kept || gpu_profile == NULL || base_gpu_speed <= 1) {
 		return;
 	}
+	if (gpu_dvfs_opt) {
+		uint32_t max_spd = gpu_profile->speed_count - 1;
+		uint32_t cap = max_spd;
+
+		if (adreno_gpu_temps(tenths)) {
+			int32_t hot = tenths[0] > tenths[1] ? tenths[0] : tenths[1];
+			/*
+			 * Smooth GPU-sensor thermal cap on SM8350 Adreno 660:
+			 *   <66C: 840 MHz burst allowed, <74C: 676 MHz, <78C: 540 MHz,
+			 *   <83C: 443 MHz, >=83C: 315 MHz.
+			 * When CPU thermal throttling is saturated (th_step >= th_of), cap GPU
+			 * gently at 540 MHz (index 3) instead of slamming it to 315 MHz so UI
+			 * frame times do not regress to >18 ms while the GPU die is cool.
+			 */
+			if (hot >= 830) {
+				cap = 1;
+			} else if (hot >= 780) {
+				cap = max_spd > 2 ? 2 : max_spd;
+			} else if (hot >= 740) {
+				cap = max_spd > 3 ? 3 : max_spd;
+			} else if (hot >= 660) {
+				cap = max_spd > 4 ? 4 : max_spd;
+			}
+			if (th_of != 0 && th_step >= th_of && cap > 3) {
+				cap = 3;
+			}
+		} else if (th_of != 0 && th_step != 0) {
+			uint32_t drop = (max_spd - 1) * th_step / th_of;
+			cap = drop < max_spd ? max_spd - drop : 1;
+			if (th_step >= th_of) {
+				cap = 1;
+			}
+		}
+		__atomic_store_n(&gpu_thermal_cap, cap, __ATOMIC_RELAXED);
+		if (current_gpu_speed > cap) {
+			gpu_apply_speed(cap);
+		}
+		return;
+	}
+
+	/* Legacy fixed-speed mode (gpu_dvfs=0) */
 	if (!darwin_cpufreq_is_busy()) {
 		want = 1;
 	} else if (adreno_gpu_temps(tenths)) {
@@ -4267,18 +4639,7 @@ darwin_adreno_thermal_step(uint32_t th_step, uint32_t th_of)
 
 		want = drop < base_gpu_speed ? base_gpu_speed - drop : 1;
 	}
-	if (want == current_gpu_speed) {
-		return;
-	}
-	lck_mtx_lock(&hfi_lock);
-	if (gpu_kept && core_is_on && gmu_talks && cx_ready() && want != current_gpu_speed) {
-		vote[2] = want;
-		if (hfi_send("thermal GPU speed", HFI_GX_BW_PERF_VOTE, vote, 4)) {
-			current_gpu_speed = want;
-			core_khz = gpu_profile->speeds[want].khz;
-		}
-	}
-	lck_mtx_unlock(&hfi_lock);
+	gpu_apply_speed(want);
 }
 
 /* ---- beside the steps: what the firmware left the display doing (boot-arg display_probe=1) ---------------- */
@@ -4988,6 +5349,7 @@ blocks_of_board(void)
 	smmu.phys = board->adreno.smmu;
 	pdc.phys = board->adreno.pdc;
 	tsens.phys = board->adreno.tsens;
+	gpu_irq_intid = board->adreno.irq != 0 ? 32u + board->adreno.irq : 0u;
 	return true;
 }
 
@@ -5103,7 +5465,12 @@ darwin_adreno_init(void)
 			PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
 			gpu_kept = true;
 			quiet = true;
-			printf("adreno: THE GPU STAYS ON for the system to draw with: the service DarwinGPU\n");
+			PE_parse_boot_argn("gpu_irq", &gpu_irq_opt, sizeof(gpu_irq_opt));
+			PE_parse_boot_argn("gpu_dvfs", &gpu_dvfs_opt, sizeof(gpu_dvfs_opt));
+			adreno_irq_enable();
+			gpu_dvfs_start();
+			printf("adreno: THE GPU STAYS ON for the system to draw with: the service DarwinGPU (gpu_irq=%u gpu_dvfs=%u)\n",
+			    gpu_irq_attached ? 1u : 0u, gpu_dvfs_opt);
 			if (gpu_va != 0) {
 				printf("adreno: the 3D core's addresses: %#llx..%#llx are the kernel's to give, "
 				    "%llu KB a time%s (gpu_va=%u)\n", GPU_ADDRESSES_START,

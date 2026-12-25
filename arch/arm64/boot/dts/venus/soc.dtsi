@@ -172,5 +172,6 @@
 		pdc = <0x0b290000>;
 		qfprom = <0x00780000>;
 		tsens = <0x0c263000>;
+		irq = <300>;                    // kgsl_3d0_irq: SPI 300 (0x12c, level-high -> GIC INTID 332)
 	};
 };

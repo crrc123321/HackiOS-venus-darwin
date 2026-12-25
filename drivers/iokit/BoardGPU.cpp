@@ -68,6 +68,9 @@ void darwin_gpu_to_memory(void * start, uint64_t size);
 uint32_t darwin_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
 extern uint32_t gpu_log;
 bool darwin_gpu_done(uint32_t fence);
+bool darwin_gpu_irq_active(void);
+bool darwin_gpu_wait_irq(uint32_t fence, uint64_t deadline_abs);
+void darwin_gpu_irq_stats(uint64_t * irqs, uint64_t * wakes, uint64_t * polls, uint32_t * mhz, uint64_t * changes);
 uint32_t darwin_gpu_last(void);
 void darwin_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void darwin_gpu_report(const char * why);
@@ -393,7 +396,24 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 {
 	uint64_t began = mach_absolute_time(), patience;
 
+	if (darwin_gpu_done(fence)) {
+		return true;
+	}
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
+	if (darwin_gpu_irq_active()) {
+		IOLockUnlock(gGPULock);
+		bool done = darwin_gpu_wait_irq(fence, began + patience);
+		IOLockLock(gGPULock);
+		if (done) {
+			gGPUStat.waits++;
+			gGPUStat.waiting += mach_absolute_time() - began;
+			return true;
+		}
+		if (milliseconds >= 1000 && !gGPUReported) {
+			gpuStopped("no answer");
+		}
+		return false;
+	}
 	for (uint32_t iter = 0;; iter++) {
 		if (darwin_gpu_done(fence)) {
 			if (iter != 0) {
@@ -2307,6 +2327,14 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 			IOLog("DarwinGPU: %llu submissions waited for their program's last first (gpu_fair_ms=%u), %llu us each\n",
 			    gGPUFairWaits, gGPUFairMs, gGPUFairWaits ? waited / 1000 / gGPUFairWaits : 0);
 			gGPUFairWaits = gGPUFairWaited = 0;
+		}
+		{
+			uint64_t irqs = 0, wakes = 0, polls = 0, changes = 0;
+			uint32_t mhz = 0;
+
+			darwin_gpu_irq_stats(&irqs, &wakes, &polls, &mhz, &changes);
+			IOLog("DarwinGPU: irq=%u irqs=%llu wakes=%llu polls=%llu mhz=%u dvfs_changes=%llu\n",
+			    darwin_gpu_irq_active() ? 1u : 0u, irqs, wakes, polls, mhz, changes);
 		}
 		if (gpu_va != 0) {
 			/*
