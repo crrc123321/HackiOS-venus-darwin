@@ -51,7 +51,6 @@ typedef CFStringRef (*mode_name_fn)(long long);
 static transition_fn original_transition;
 static mode_name_fn mode_name;
 static bool trace;
-static timeout_fn original_timeout;
 static SEL complete_sel;
 
 static void
@@ -164,8 +163,8 @@ transition(id self, SEL selector, long long mode, double duration, id curve_chan
 	}
 	power = power_for(mode);
 	mine = __atomic_add_fetch(&transitions, 1, __ATOMIC_SEQ_CST);
-	if (power > 0) {
-		set_power(power);               /* lit or dimmed from the start of the ramp */
+	if (power >= 0) {
+		set_power(power);               /* start smooth kernel fade immediately for on, dim, and off */
 	}
 	original_transition(self, selector, mode, duration, curve_changed);
 	/* (the object kept until its transition has been told complete: a block of C does not keep it) */
@@ -228,31 +227,6 @@ mode_name_init(void)
 	}
 }
 
-static double
-timeout(id self, SEL selector, double base)
-{
-	double t = original_timeout(self, selector, base);
-
-	return t > 0 ? t + 24 * 60 * 60 : t;
-}
-
-static void
-idle_timer_init(void)
-{
-	Class timer = objc_getClass("SBBacklightIdleTimer");
-	Method m = timer ? class_getInstanceMethod(timer, sel_registerName("_effectiveTimeoutForBaseTimeout:")) : NULL;
-	char types[32] = "?", line[160];
-
-	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "d@:d") != 0) {
-		snprintf(line, sizeof(line), "darwin: SpringBoard: no -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (%s); idle timer left alone\n", types);
-		say(line);
-		return;
-	}
-	original_timeout = (timeout_fn)method_getImplementation(m);     /* (kept before ours can be called) */
-	method_setImplementation(m, (IMP)timeout);
-	say("darwin: SpringBoard: the idle timer dims and sleeps a day later\n");
-}
-
 __attribute__((constructor)) static void
 backlight_init(void)
 {
@@ -262,7 +236,7 @@ backlight_init(void)
 	Method done;
 	char types[32] = "?", done_types[32] = "?", line[256];
 
-	idle_timer_init();
+	/* Keep native iOS Auto-Lock and Lock Screen auto-dim/sleep timers on venus (real OLED backlight). */
 	mode_name_init();
 	complete_sel = sel_registerName("didCompleteTransitionToDisplayMode:withError:");
 	done = interface ? class_getInstanceMethod(interface, complete_sel) : NULL;

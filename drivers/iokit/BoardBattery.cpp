@@ -116,6 +116,7 @@ family_code(int usb_type)
 	case 3: return 0xe0004005;      /* CDP, a computer's charging port: kIOPSFamilyCodeUSBChargingPortDownstream */
 	case 5: return 0xe0004009;      /* USB-C: kIOPSFamilyCodeUSBCTypeC */
 	case 6: case 7: case 8: return 0xe000400a;      /* USB Power Delivery: kIOPSFamilyCodeUSBCPD */
+	case 99: return 0xe000400b;     /* Wireless inductive pad: kIOPSFamilyCodeInductive */
 	default: return 0xe0004007;     /* kIOPSFamilyCodeUSBUnknown */
 	}
 }
@@ -185,7 +186,7 @@ DarwinBattery::report(const struct darwin_battery_state * b)
 				adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, n);
 				n->release();
 			}
-			adapter->setObject("IsWireless", kOSBooleanFalse);
+			adapter->setObject("IsWireless", b->usb_type == 99 ? kOSBooleanTrue : kOSBooleanFalse);
 			object(kIOPMPSAdapterDetailsKey, adapter);
 			adapter->release();
 		}

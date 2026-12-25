@@ -544,6 +544,7 @@ apply_dark(void)
 #define BL_DIMMED_MAX   150
 
 #define TICK_MS         50
+#define FADE_TICK_MS    16              /* ~60 Hz smooth fade for wake/sleep/manual transitions */
 
 static uint32_t
 bl_curve_lux(uint32_t millilux)
@@ -574,38 +575,74 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 
 		want = by_hand ? user_level : bl_auto_target(curve_lux, auto_offset);
 		if (on == 0) {
-			/* dark once the panel was told; until then tried again every tick (no use once broken) */
+			/* Smoothly fade OLED brightness down to 0 over ~220 ms before cutting to dark. */
+			if (!dark && !broken && now > (12u << 10)) {
+				uint32_t step = (now + 4) / 5;
+				if (step < (12u << 10)) {
+					step = 12u << 10;
+				}
+				now = now > step ? now - step : 0;
+				(void)apply((now + 512) >> 10);
+				assert_wait_timeout(&poke, THREAD_UNINT, FADE_TICK_MS, NSEC_PER_MSEC);
+				if (pokes != seen) {
+					clear_wait(current_thread(), THREAD_AWAKENED);
+					continue;
+				}
+				thread_block(THREAD_CONTINUE_NULL);
+				continue;
+			}
+			now = 0;
 			if (!dark) {
 				dark = apply_dark();
 			}
-			behind = true;                  /* lit again at once, where it was, when it is switched on */
+			behind = true;
 			if (dark || broken) {
 				assert_wait(&poke, THREAD_UNINT);
 			} else {
 				assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
 			}
 			if (pokes != seen) {
-				clear_wait(current_thread(), THREAD_AWAKENED);  /* (as at the loop's end: poked since `power' was read) */
+				clear_wait(current_thread(), THREAD_AWAKENED);
 				continue;
 			}
 			thread_block(THREAD_CONTINUE_NULL);
 			continue;
 		}
+		bool waking = dark;
 		dark = false;
 
 		if (by_hand) {
 			target = want;
-		} else if (bl_lux_moved(lux, reference_mlx) || (want > target ? want - target : target - want) > 20) {
+		} else if (waking || bl_lux_moved(lux, reference_mlx) || (want > target ? want - target : target - want) > 20) {
 			/* a real change of the light (not a flicker), or the user's own move of the curve */
 			reference_mlx = lux;
 			target = want;
 		}
 		goal = on == 2 && target > BL_DIMMED_MAX ? BL_DIMMED_MAX : target;
 		goal = goal > cap ? cap : goal;
+		bool fast_ramp = by_hand || waking || (now < (goal << 10) && ((goal << 10) - now) > (25u << 10));
 		if (now != goal << 10) {
-			/* by hand: there in a fifth of a second; automatic: bl_step()'s pace */
-			now = by_hand ? (now < goal << 10 ? now + ((goal << 10) - now + 3) / 4 :
-			    now - (now - (goal << 10) + 3) / 4) : bl_step(now, goal << 10);
+			if (fast_ramp) {
+				/* Smooth ~220 ms 60 Hz ease-out ramp for wake/dim/manual slider */
+				uint32_t g = goal << 10;
+				if (now < g) {
+					uint32_t diff = g - now;
+					uint32_t step = (diff + 4) / 5;
+					if (step < (6u << 10)) {
+						step = diff < (6u << 10) ? diff : (6u << 10);
+					}
+					now += step;
+				} else {
+					uint32_t diff = now - g;
+					uint32_t step = (diff + 4) / 5;
+					if (step < (6u << 10)) {
+						step = diff < (6u << 10) ? diff : (6u << 10);
+					}
+					now -= step;
+				}
+			} else {
+				now = bl_step(now, goal << 10);
+			}
 			behind = true;
 		}
 		if (behind) {
@@ -615,7 +652,8 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		if (now == goal << 10 && by_hand && (!behind || broken)) {
 			assert_wait(&poke, THREAD_UNINT);
 		} else {
-			assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
+			uint32_t wait_ms = (now != goal << 10 && fast_ramp) ? FADE_TICK_MS : TICK_MS;
+			assert_wait_timeout(&poke, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
 		}
 		/*
 		 * A poke that came after this turn read what it acted on and before the wait above was

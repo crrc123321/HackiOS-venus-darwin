@@ -2875,6 +2875,7 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define BATTMGR_NOTICE          2
 #define BATTMGR_BATTERY_GET     0x30
 #define BATTMGR_USB_GET         0x32
+#define BATTMGR_WLS_GET         0x34
 #define BATT_STATUS             0               /* Linux's POWER_SUPPLY_STATUS_*: 1 charging, 2 discharging, 3 not charging, 4 full */
 #define BATT_HEALTH             1
 #define BATT_PRESENT            2
@@ -2890,6 +2891,10 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define USB_CURR_NOW            3               /* uA, what the port gives */
 #define USB_TYPE                6               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 here, a computer's port */
 #define USB_ONLINE              0
+#define WLS_ONLINE              0
+#define WLS_VOLT_NOW            1               /* uV */
+#define WLS_CURR_NOW            3               /* uA */
+#define DARWIN_USB_TYPE_WIRELESS 99
 #define BATTMGR_SECONDS         10
 #include "plug_watch_core.h"         /* when a plug between two rounds calls for one at once */
 
@@ -3016,7 +3021,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	for (unsigned round = 0; battmgr.wanted && glink.up && glink.channel[CHANNEL_PMIC].open; round++) {
 		struct darwin_battery_state b = { .size = sizeof(b) };
-		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
+		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0, wls = 0;
 		uint32_t usb_type = 0, usb_volt = 0, usb_curr = 0, charge = 0;
 		static uint32_t full, design, cycles;
 		bool good = battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
@@ -3028,6 +3033,12 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		    battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &usb);
 
 		if (good) {
+			/* Wireless charger (BATTMGR_WLS_GET = 0x34); non-fatal if absent on a board. */
+			(void)battmgr_get(BATTMGR_WLS_GET, WLS_ONLINE, &wls);
+			if (!usb && !wls && status == 1) {
+				/* Fallback: battery reports CHARGING without USB online -> wireless pad */
+				wls = 1;
+			}
 			/* (what may be missing without harm, and the capacities and the cycles only now and then: they hardly change) */
 			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_COUNTER, &charge);
 			charge = battmgr_charge_uah(charge);
@@ -3035,6 +3046,10 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
+			} else if (wls) {
+				usb_type = DARWIN_USB_TYPE_WIRELESS;
+				(void)battmgr_get(BATTMGR_WLS_GET, WLS_VOLT_NOW, &usb_volt);
+				(void)battmgr_get(BATTMGR_WLS_GET, WLS_CURR_NOW, &usb_curr);
 			}
 			if (round % 30 == 0 || full == 0) {
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
@@ -3046,7 +3061,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			b.current_ua = (int32_t)curr;
 			b.temperature_hundredths = (int32_t)temp;
 			b.present = present != 0;
-			b.external = usb != 0;
+			b.external = (usb != 0 || wls != 0);
 			b.status = (int32_t)status;
 			b.charge_uah = (int32_t)charge;
 			b.full_uah = (int32_t)full;
@@ -3090,19 +3105,22 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		 * The wait for the next round, cut short when a look at the port finds it is not as this round read it, and
 		 * when a round after such a change is due (board/plug_watch_core.h)
 		 */
-		plug_watch_round(&watch, good ? usb != 0 : -1);
+		plug_watch_round(&watch, good ? (usb != 0 || wls != 0) : -1);
 		for (unsigned ms = 0, next_look = look_ms; ms < BATTMGR_SECONDS * 1000 && battmgr.wanted && glink.up; ms += 50) {
 			sleep_ms(50);
 			if (look_ms != 0 && ms + 50 >= next_look) {
-				uint32_t online = 0;
+				uint32_t online = 0, wls_on = 0;
 				bool answered = battmgr_get(BATTMGR_USB_GET, USB_ONLINE, &online);
+				(void)battmgr_get(BATTMGR_WLS_GET, WLS_ONLINE, &wls_on);
+				bool any_online = (online != 0 || wls_on != 0);
 
 				next_look += look_ms;
 
-				if (plug_watch_look(&watch, answered ? online != 0 : -1, now_us() / 1000)) {
+				if (plug_watch_look(&watch, answered ? any_online : -1, now_us() / 1000)) {
 					if (watch.changes <= 20) {
-						tell("adsp: battmgr: %s the USB port between two rounds: asked again at once\n",
-						    online ? "something plugged into" : "nothing on");
+						tell("adsp: battmgr: %s (%s) between two rounds: asked again at once\n",
+						    any_online ? "charger attached" : "charger detached",
+						    wls_on ? "wireless" : "USB");
 					}
 					break;
 				}
