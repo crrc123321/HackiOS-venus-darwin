@@ -673,6 +673,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				}
 			}
 		}
+		/*
+		 * Standalone dual-boot mode (payload_override_base != 0): Core 0 powers itself off via
+		 * PSCI_CPU_OFF as soon as Core 7 arrives in XNU, so include this_mpidr as the 8th core
+		 * for full 8-core XNU operation.
+		 */
+		if (payload_override_base != 0 && this_mpidr != kernel_mpidr && cpu_count < 8) {
+			cpu_mpidr[cpu_count++] = this_mpidr;
+		}
 		print("cores for the kernel, in the order it takes them:");
 		for (int i = 0; i < cpu_count; i++) {
 			print(" %x", cpu_mpidr[i]);

@@ -188,6 +188,17 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 				status = OTHER_CPU_HUNG;
 			}
 		}
+		/*
+		 * Standalone dual-boot mode (budget == 0, payload_override_base != 0): as soon as Core 7
+		 * has arrived in XNU, Core 0 powers itself off via PSCI_CPU_OFF so XNU can bring all 8
+		 * cores (including Core 0) online natively and burn 0 mW on UEFI.
+		 */
+		if (budget == 0 && arrived && payload_override_base != 0) {
+			(void)psci_call(0x84000002ULL /* PSCI_CPU_OFF */, 0, 0, 0);
+			for (;;) {
+				__asm__ volatile ("wfi");
+			}
+		}
 		if (block_enabled) {
 			watch_stage(WATCH_BLOCK, 0);
 			block_poll();

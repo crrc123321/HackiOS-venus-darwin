@@ -44,6 +44,7 @@
 #include "src/dsu_place.c"        /* the DSU image found on the phone, and read through its extents */
 #include "src/ufs_service.c"      /* ufs=2, the service itself: the storage's units and partitions listed, the kernel's requests answered */
 #include "src/charger_start.c"    /* the firmware's charger protocols found, the first reading (charger.c reads) */
+static uint64_t payload_override_base;
 #include "src/othercore_start.c"  /* the kernel on another core: started through the firmware's power interface, watched */
 #include "src/watchdog.c"         /* the hypervisor's watchdog */
 #include "src/exception.c"        /* a fault of the loader into the log instead of onto the screen */
@@ -58,6 +59,7 @@
 #include "src/dsu.c"              /* the Darwin system image as an Android DSU image ("oem dsu") */
 #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
 #include "src/commands.c"         /* the commands taken over USB */
+#include "src/bootmenu.c"         /* graphical dual-boot menu (HyperOS 4 / iOS 27) */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
 
 efi_status EFIAPI
@@ -95,6 +97,23 @@ efi_main(efi_handle image, efi_system_table *st)
 			unknown_fb = 1;
 	}
 
+	install_exception_hook();
+	wdt_arm();
+
+	int have_payload = parse_payload(&pi, 0);
+	if (have_payload && pi.menu_mode) {
+		screen_quiet = 1;
+		if (bootmenu_run() == 0) {
+			/* iOS 27 selected and loaded from UFS into payload_override_base */
+			run_kernel(0, 0);
+			reboot();
+			return 0;
+		}
+		/* VOL+ held or error -> fall through to USB recovery mode */
+		screen_quiet = 0;
+		pi.usb_mode = 1;
+	}
+
 	console_banner(str_eq(PLAT->name, "venus") ? "Mi 11" : "POCO X5 Pro");
 	print("XNULOADER v3  |  UEFI recovery\n");
 	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
@@ -106,10 +125,6 @@ efi_main(efi_handle image, efi_system_table *st)
 	}
 	print("platform %s\n", PLAT->name);
 
-	install_exception_hook();
-	wdt_arm();
-
-	int have_payload = parse_payload(&pi, 0);
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
 	 * recoverable packaging or transfer error, not a reason to cold-reset the
 	 * phone: bring up the same fastboot channel used by --usb payloads so the

@@ -19,7 +19,12 @@ struct payload_info {
 	const uint8_t *logo;            /* the boot logo (Darwin OpenCore's Kernel > BootLogo): "HKLOGO2", width, height, pixels */
 	uint32_t logo_size;
 	int usb_mode;
+	int menu_mode;
 };
+
+/* Optional override when a payload was loaded from UFS (bootmenu.c) instead of PAYLOAD_BASE. */
+static uint64_t payload_override_base;
+static uint64_t payload_override_max;
 
 /*
  * The kernel's Mach-O, checked before anything of it is copied or jumped to: the header and its load commands inside
@@ -172,17 +177,19 @@ payload_damaged(struct payload_info *pi)
 static int
 parse_payload(struct payload_info *pi, int verbose)
 {
-	struct payload_header *ph = (struct payload_header *)PAYLOAD_BASE;
+	uint64_t base = payload_override_base ? payload_override_base : PAYLOAD_BASE;
+	uint64_t max_sz = payload_override_base ? payload_override_max : PAYLOAD_MAX_SIZE;
+	struct payload_header *ph = (struct payload_header *)(uintptr_t)base;
 
 	memset(pi, 0, sizeof(*pi));
 	pi->cmdline = "";
 	if (ph->magic != PAYLOAD_MAGIC) {
-		print("no payload at %x (magic %x)\n", PAYLOAD_BASE, (uint64_t)ph->magic);
+		print("no payload at %x (magic %x)\n", base, (uint64_t)ph->magic);
 		return 0;
 	}
-	if ((uint64_t)ph->size > PAYLOAD_MAX_SIZE - sizeof(*ph)) {
+	if ((uint64_t)ph->size > max_sz - sizeof(*ph)) {
 		print("the payload says it has %x bytes, more than the %x reserved for one: damaged\n", (uint64_t)ph->size,
-		    (uint64_t)PAYLOAD_MAX_SIZE);
+		    max_sz);
 		return payload_damaged(pi);
 	}
 	const uint8_t *p = (const uint8_t *)(ph + 1), *pend = p + ph->size;
@@ -234,6 +241,8 @@ parse_payload(struct payload_info *pi, int verbose)
 			pi->logo_size = e->size;
 		} else if (str_eq(name, "usb")) {
 			pi->usb_mode = 1;                         /* stay in the loader and take commands over USB */
+		} else if (str_eq(name, "menu")) {
+			pi->menu_mode = 1;                        /* show graphical dual-boot menu (bootmenu.c) */
 		}
 		step = sizeof(*e) + (((uint64_t)e->size + 15) & ~15ULL);
 		if (step >= (uint64_t)(pend - p)) {
