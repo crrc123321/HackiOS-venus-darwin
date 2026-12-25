@@ -1196,27 +1196,35 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  #if HAS_ACNTVCT
  	return USER_TIMEBASE_NOSPEC_APPLE;
  #elif HAS_APPLE_GENERIC_TIMER
-@@ -907,6 +916,9 @@ ml_get_machine_mem(void)
+@@ -907,6 +916,10 @@ ml_get_machine_mem(void)
  	return machine_info.memory_size;
  }
  
 +extern void loader_return(void);
 +extern void darwin_adreno_stop(void);
++extern void darwin_psci_poweroff(boolean_t reboot);
 +
  __attribute__((noreturn))
  void
  halt_all_cpus(boolean_t reboot)
-@@ -918,6 +930,9 @@ halt_all_cpus(boolean_t reboot)
+@@ -918,6 +931,16 @@ halt_all_cpus(boolean_t reboot)
  		printf("CPU halted\n");
  		PEHaltRestart(kPEHaltCPU);
  	}
-+	/* No platform driver powers the machine off: hand control (and the log) back to the loader. */
++	/* Standalone mode (loader_return_after=0): truly power off / reset via PSCI. */
 +	darwin_adreno_stop();
++	{
++		uint32_t ret_after = 0;
++		if (!PE_parse_boot_argn("loader_return_after", &ret_after, sizeof(ret_after)) || ret_after == 0) {
++			darwin_psci_poweroff(reboot);
++		}
++	}
++	/* Bench debug mode: hand control (and the log) back to the resident loader. */
 +	loader_return();
  	while (1) {
  		;
  	}
-@@ -1140,6 +1155,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
+@@ -1140,6 +1163,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
  #endif
  }
  

@@ -639,7 +639,20 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
-@@ -11432,6 +11432,11 @@ vfs_getextflags(mount_t mp)
+@@ -4286,7 +4286,11 @@ unmount_callback(mount_t mp, void *arg)
+ 	mntname = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_NOFAIL);
+ 	strlcpy(mntname, mp->mnt_vfsstat.f_mntonname, MAXPATHLEN);
+ 
+-	if (uip->u_only_non_system
++	if (strcmp(mp->mnt_vfsstat.f_fstypename, "devfs") == 0 ||
++	    ((mp->mnt_flag & MNT_ROOTFS) && (mp->mnt_flag & MNT_RDONLY))) {
++		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
++		mount_iterdrop(mp);
++	} else if (uip->u_only_non_system
+ 	    && ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM))) { //MNTK_BACKS_ROOT
+ 		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
+@@ -11432,6 +11436,11 @@ vfs_getextflags(mount_t mp)
  	return flags_ext;
  }
  

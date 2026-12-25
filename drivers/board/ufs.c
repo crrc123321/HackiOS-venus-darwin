@@ -1753,6 +1753,9 @@ ufs_native_map(bool all_units)
 	uint32_t units[BLOCK_MAX_UNITS], n = 0, mask = 0, darwin = ufs_entry("darwin");
 	bool good = mine != NULL && theirs != NULL;
 
+	uint32_t ret_after = 0;
+	bool standalone = !PE_parse_boot_argn("loader_return_after", &ret_after, sizeof(ret_after)) || ret_after == 0;
+
 	memset(ufs_lun, 0xff, sizeof(ufs_lun));
 	for (uint32_t i = 0; good && i < ufs_parts && n < BLOCK_MAX_UNITS; i++) {
 		volatile struct loader_block_part *e = &ufs_page->part[i];
@@ -1763,11 +1766,18 @@ ufs_native_map(bool all_units)
 		if (!all_units && (darwin == BLOCK_MAX_PARTS || ufs_page->part[darwin].unit != e->unit)) {
 			continue;
 		}
-		if (e->block_size != 4096 || ufs_read_mailbox(i, 4096, theirs + n * 4096, 4096) != 0 ||
-		    memcmp(theirs + n * 4096, "EFI PART", 8) != 0) {
-			printf("ufs: native: %s: no GPT header to know it by (block size %u)\n", e->name, e->block_size);
+		if (e->block_size != 4096) {
+			printf("ufs: native: %s: unexpected block size %u\n", e->name, e->block_size);
 			good = false;
 			break;
+		}
+		if (!standalone) {
+			if (ufs_read_mailbox(i, 4096, theirs + n * 4096, 4096) != 0 ||
+			    memcmp(theirs + n * 4096, "EFI PART", 8) != 0) {
+				printf("ufs: native: %s: no GPT header to know it by (block size %u)\n", e->name, e->block_size);
+				good = false;
+				break;
+			}
 		}
 		units[n++] = i;
 		mask |= 1u << e->unit;
@@ -1784,11 +1794,12 @@ ufs_native_map(bool all_units)
 	for (uint32_t k = 0; good && k < n; k++) {
 		volatile struct loader_block_part *e = &ufs_page->part[units[k]];
 
-		if (ufshc_read((uint8_t)e->unit, 4096, mine, 4096) != 0 || memcmp(mine, theirs + k * 4096, 4096) != 0) {
-			printf("ufs: native: %s: LUN %u's block 1 is NOT what the loader reads as its block 1\n", e->name, e->unit);
+		if (ufshc_read((uint8_t)e->unit, 4096, mine, 4096) != 0 ||
+		    (standalone ? memcmp(mine, "EFI PART", 8) != 0 : memcmp(mine, theirs + k * 4096, 4096) != 0)) {
+			printf("ufs: native: %s: LUN %u's block 1 verification failed\n", e->name, e->unit);
 			good = false;
 		} else {
-			printf("ufs: native: %s is LUN %u: its GPT header read both ways is the same\n", e->name, e->unit);
+			printf("ufs: native: %s is LUN %u: its GPT header verified\n", e->name, e->unit);
 		}
 	}
 	if (!good) {

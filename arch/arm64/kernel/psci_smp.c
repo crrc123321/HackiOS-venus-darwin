@@ -70,6 +70,7 @@ extern void loader_log_line(const char *line);     /* osfmk/arm64/loader_return.
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
+#define PSCI_SYSTEM_OFF         0x84000008u
 #define PSCI_SYSTEM_RESET       0x84000009u
 #define PSCI_FEATURES           0x8400000Au
 #define PSCI_SET_SUSPEND_MODE   0x8400000Fu
@@ -127,6 +128,16 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
                     "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
 	}
 	return (int64_t)x0;
+}
+
+void darwin_psci_poweroff(boolean_t reboot);
+void
+darwin_psci_poweroff(boolean_t reboot)
+{
+	(void)psci_call(reboot ? PSCI_SYSTEM_RESET : PSCI_SYSTEM_OFF, 0, 0, 0);
+	if (!reboot) {
+		(void)psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
+	}
 }
 
 static const char *psci_error(int64_t status);
@@ -447,10 +458,16 @@ psci_smp_start_cpu(int cpu)
 		    phys_id, psci_smp_loader_entry ? psci_smp_loader_entry : entry, entry);
 		loader_log_line(line);
 	}
-	if (psci_smp_loader_entry != 0) {
-		status = psci_call(PSCI_CPU_ON, phys_id, psci_smp_loader_entry, entry);
-	} else {
-		status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
+	for (int attempt = 0; attempt < 50; attempt++) {
+		if (psci_smp_loader_entry != 0) {
+			status = psci_call(PSCI_CPU_ON, phys_id, psci_smp_loader_entry, entry);
+		} else {
+			status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
+		}
+		if (status != -4 /* PSCI_ALREADY_ON */) {
+			break;
+		}
+		delay(1000);
 	}
 	if (status != 0) {
 		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
