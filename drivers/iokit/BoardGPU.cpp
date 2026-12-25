@@ -62,6 +62,7 @@ void darwin_gpu_space(uint64_t * used, uint32_t * live, uint64_t * largest, unsi
     uint64_t * lost, uint32_t * refused);
 extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 describe the addresses, 2 also guard them */
 bool darwin_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+bool darwin_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only);
 void darwin_gpu_mapped(void);
 bool darwin_gpu_unmap(uint64_t address, uint64_t size);
 void darwin_gpu_to_memory(void * start, uint64_t size);
@@ -273,6 +274,12 @@ extern "C" uint32_t darwin_gpu_fair_ms;       /* (board/adreno.c, where sysctl k
 #define gGPUFairMs darwin_gpu_fair_ms
 extern "C" void darwin_cputop_start(void);
 extern "C" void darwin_display_poll_settle(void);
+static int gShownWaitEvent;
+extern "C" void
+darwin_gpu_shown_wakeup(void)
+{
+	thread_wakeup((event_t) &gShownWaitEvent);
+}
 static uint64_t gGPUFairWaits, gGPUFairWaited;  /* submissions that waited so, and for how long together (absolute time) */
 static TUNABLE(uint32_t, gGPUClientSnapshot, "gpu_client_snapshot", 1);
 static TUNABLE(uint32_t, gGPUSkipGpuFlush, "gpu_skip_gpu_flush", 1);
@@ -667,10 +674,11 @@ struct gpu_kept {
 	uint64_t                        address, size, since;
 	uint32_t                        flags;
 };
-#define GPU_KEPT                96
+#define GPU_KEPT                256
 #define GPU_KEPT_BYTES          (192ull << 20)
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
-#define GPU_KEEP_FROM           (16u << 10)     /* bytes: smaller ones are not worth it */
+#define GPU_KEEP_FROM           (4u << 10)      /* bytes: cache 4 KB+ buffers too so small BOs stop thrashing */
+#define GPU_BUCKET_MAX          (256u << 10)    /* round small/medium BOs up to power-of-2 buckets for reuse */
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
 
 /*
@@ -1459,28 +1467,35 @@ DarwinGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 		}
 		return NULL;
 	}
-	for (uint64_t offset = 0; offset < size && mapped; offset += 4096) {
-		IOByteCount got = 0;
-		addr64_t phys;
+	if (shift == 0 && length == 0) {
+		const bool ro = (flags & MSM_BO_GPU_READONLY) != 0;
 
-		/*
-		 * `shift`: memory that does not start on a page of the GPU's (a program's own, which a
-		 * surface was made around): GPU page n holds the physical page that byte n * 4096 - shift
-		 * of the memory is in, so the memory's first byte is at the buffer's `shift`. No byte past
-		 * `length` is asked for: the last page is the one the last byte is in.
-		 */
-		if (shift != 0 || length != 0) {
+		for (uint64_t offset = 0; offset < size && mapped;) {
+			IOByteCount got = 0;
+			addr64_t phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
+			uint64_t seg = got & ~4095ull;
+
+			if (phys == 0 || seg == 0) {
+				mapped = false;
+				break;
+			}
+			if (seg > size - offset) {
+				seg = size - offset;
+			}
+			mapped = darwin_gpu_map_range(b->address + offset, phys, seg, ro);
+			offset += seg;
+		}
+	} else {
+		for (uint64_t offset = 0; offset < size && mapped; offset += 4096) {
+			IOByteCount got = 0;
 			uint64_t at = offset > shift ? offset - shift : 0;
 
 			if (length != 0 && at >= length) {
 				at = length - 1;
 			}
-			phys = memory->getPhysicalSegment(from + at, &got, kIOMemoryMapperNone) & ~(addr64_t) 4095;
-		} else {
-			phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
+			addr64_t phys = memory->getPhysicalSegment(from + at, &got, kIOMemoryMapperNone) & ~(addr64_t) 4095;
+			mapped = phys != 0 && darwin_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
 		}
-
-		mapped = phys != 0 && darwin_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
 	}
 	darwin_gpu_mapped();
 	if (!mapped) {
@@ -1575,6 +1590,14 @@ DarwinGPUUserClient::gemNew(struct msm_gem_new * request)
 
 	if (size == 0 || size > GPU_BUFFER_MAX) {
 		return kIOReturnBadArgument;
+	}
+	if (gGPUKeep != 0 && size > GPU_KEEP_FROM && size <= GPU_BUCKET_MAX) {
+		uint64_t bucket = GPU_KEEP_FROM << 1;
+
+		while (bucket < size) {
+			bucket <<= 1;
+		}
+		size = bucket;
 	}
 	/* one kept of this size and kind, if there is one (the one kept last: likeliest still in the caches' way) */
 	IOLockLock(gGPULock);
@@ -2083,28 +2106,49 @@ DarwinGPUUserClient::submit(struct msm_gem_submit * request)
 	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
 	 * submission goes on all the same, as before.
 	 */
-	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
-		bool reading = false;
+	{
+		uint64_t shownDeadline = 0;
 
-		for (uint32_t i = 0; i < request->nr_bos && !reading; i++) {
-			struct gpu_buffer * b = buffer(bos[i].handle);
-			uint32_t flags = bos[i].flags;
+		for (uint32_t waited = 0;; waited++) {
+			MiniIOSurface * busySurf = NULL;
 
-			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0 &&
-			    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0);
+			for (uint32_t i = 0; i < request->nr_bos && busySurf == NULL; i++) {
+				struct gpu_buffer * b = buffer(bos[i].handle);
+				uint32_t flags = bos[i].flags;
+
+				if (b != NULL && b->surface != NULL && b->surface->shownReading != 0 &&
+				    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
+					busySurf = b->surface;
+				}
+			}
+			if (busySurf == NULL) {
+				break;
+			}
+			if (waited == 0) {
+				clock_interval_to_deadline(GPU_SHOWN_WAIT_MS, kMillisecondScale, &shownDeadline);
+			} else {
+				if (waited == 1) {
+					gGPUStat.shownWaits++;
+				}
+				if (mach_absolute_time() >= shownDeadline) {
+					break;
+				}
+			}
+			busySurf->retain();
+			IOLockUnlock(gGPULock);
+			darwin_display_poll_settle();
+			if (waited != 0 && busySurf->shownReading != 0) {
+				assert_wait_timeout((event_t) &gShownWaitEvent, THREAD_UNINT, 1500, NSEC_PER_USEC);
+				__builtin_arm_dmb(0xf);
+				if (busySurf->shownReading == 0) {
+					clear_wait(current_thread(), THREAD_AWAKENED);
+				} else {
+					(void) thread_block(THREAD_CONTINUE_NULL);
+				}
+			}
+			busySurf->release();
+			IOLockLock(gGPULock);
 		}
-		if (!reading) {
-			break;
-		}
-		if (waited == 1) {
-			gGPUStat.shownWaits++;
-		}
-		IOLockUnlock(gGPULock);
-		if (waited != 0) {
-			delay_for_interval(100, NSEC_PER_USEC);
-		}
-		darwin_display_poll_settle();
-		IOLockLock(gGPULock);
 	}
 	if (gGPUFairMs != 0 && fYields && fLastFence != 0 && !darwin_gpu_done(fLastFence)) {
 		uint64_t waited = mach_absolute_time();

@@ -771,6 +771,7 @@ static uint32_t gpu_dvfs_opt = 1;       /* boot-arg gpu_dvfs=0 disables activity
 static uint32_t gpu_irq_opt = 1;        /* boot-arg gpu_irq=0 falls back to polling gpuWait() */
 static uint32_t gpu_llcc_opt = 1;       /* boot-arg gpu_llcc=0 disables SM8350 GPU LLCC SCID 12 programming */
 static uint32_t gpu_smmu_actlr_opt = 1; /* boot-arg gpu_smmu_actlr=0 skips QSMMUv500 ACTLR prefetch tuning */
+static uint32_t gpu_smmu_coherent_opt = 1; /* boot-arg gpu_smmu_coherent=0 forces full dc civac on SMMU page tables */
 static uint32_t gpu_irq_intid;          /* GIC INTID = 32 + board->adreno.irq (332 on SM8350); 0: none */
 static bool     gpu_irq_attached;
 static int      gpu_fence_event;
@@ -1268,6 +1269,9 @@ struct gpu_space {
 	} tables[SPACE_TABLES];
 	uint64_t *last_entry, *last_table;      /* the level 2 entry looked up last, and its table */
 	uint32_t last_changed;                  /* the table an entry was written in last */
+	uint16_t dirty[64];                     /* O(1) dirty table indices for space_commit() */
+	uint8_t  dirty_count;
+	bool     dirty_overflow;
 };
 
 static uint64_t *
@@ -1295,8 +1299,31 @@ space_new_table(struct gpu_space *space)
 	 * that fails at the level below leaves it so)
 	 */
 	space->tables[space->table_count].changed = true;
+	if (!space->dirty_overflow) {
+		if (space->dirty_count < 64) {
+			space->dirty[space->dirty_count++] = (uint16_t)space->table_count;
+		} else {
+			space->dirty_overflow = true;
+		}
+	}
 	space->tables[space->table_count++].table = table;
 	return table;
+}
+
+static inline void
+space_mark_dirty(struct gpu_space *space, uint32_t idx)
+{
+	if (space->tables[idx].changed) {
+		return;
+	}
+	space->tables[idx].changed = true;
+	if (!space->dirty_overflow) {
+		if (space->dirty_count < 64) {
+			space->dirty[space->dirty_count++] = (uint16_t)idx;
+		} else {
+			space->dirty_overflow = true;
+		}
+	}
 }
 
 /* The table an entry of a higher table leads to; made if the entry is empty. */
@@ -1305,28 +1332,59 @@ static void
 space_changed(struct gpu_space *space, const uint64_t *entry)
 {
 	if ((uintptr_t)entry - (uintptr_t)space->tables[space->last_changed].table < 4096) {
-		space->tables[space->last_changed].changed = true;      /* page after page of one buffer */
+		space_mark_dirty(space, space->last_changed);           /* page after page of one buffer */
 		return;
 	}
 	for (uint32_t i = space->table_count; i-- > 0;) {
 		if ((uintptr_t)entry - (uintptr_t)space->tables[i].table < 4096) {
-			space->tables[i].changed = true;
+			space_mark_dirty(space, i);
 			space->last_changed = i;
 			return;
 		}
 	}
 }
 
-/* The SMMU reads the tables from memory, not from this processor's cache. */
+/* Push modified SMMU page tables to visibility (dmb ishst on dma-coherent SM8350 kgsl-smmu, else dc civac). */
 static void
 space_commit(struct gpu_space *space)
 {
+	const bool coherent = (gpu_smmu_coherent_opt != 0 && space->context == 0 &&
+	    gpu_profile != NULL && gpu_profile->chip_id == 0x06060001u);
+
+	if (coherent) {
+		if (space->dirty_overflow) {
+			for (uint32_t i = 0; i < space->table_count; i++) {
+				space->tables[i].changed = false;
+			}
+			space->dirty_overflow = false;
+		} else {
+			for (uint8_t d = 0; d < space->dirty_count; d++) {
+				space->tables[space->dirty[d]].changed = false;
+			}
+		}
+		space->dirty_count = 0;
+		__builtin_arm_dmb(0xe /* ishst */);
+		return;
+	}
+	if (!space->dirty_overflow) {
+		for (uint8_t d = 0; d < space->dirty_count; d++) {
+			uint32_t idx = space->dirty[d];
+			if (space->tables[idx].changed) {
+				to_memory((vm_offset_t)space->tables[idx].table, 4096);
+				space->tables[idx].changed = false;
+			}
+		}
+		space->dirty_count = 0;
+		return;
+	}
 	for (uint32_t i = 0; i < space->table_count; i++) {
 		if (space->tables[i].changed) {
 			to_memory((vm_offset_t)space->tables[i].table, 4096);
 			space->tables[i].changed = false;
 		}
 	}
+	space->dirty_count = 0;
+	space->dirty_overflow = false;
 }
 
 static uint64_t *
@@ -3797,6 +3855,58 @@ darwin_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
 }
 
+/* Map a physically contiguous range of 4K pages into the GPU's address space in L3-table batches. */
+bool
+darwin_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only)
+{
+	const uint64_t attrs = PTE_CORE | (read_only ? PTE_READ_ONLY : 0) | PTE_PAGE;
+
+	while (size >= 4096) {
+		if (address >> 39) {
+			return false;
+		}
+		if (gpu_unmanaged_said < 8 && !pmap_valid_page((ppnum_t)(phys >> PAGE_SHIFT))) {
+			gpu_unmanaged_said++;
+			printf("adreno: gpu: %#llx mapped to %#llx%s, a page the kernel does not manage\n", address, phys,
+			    read_only ? " (read only)" : "");
+		}
+		if (core_space.root == NULL && (core_space.root = space_new_table(&core_space)) == NULL) {
+			return false;
+		}
+		uint64_t *level2 = space_next(&core_space, &core_space.root[(address >> 30) & 0x1ff], true);
+		if (level2 == NULL) {
+			return false;
+		}
+		uint64_t *l2_ent = &level2[(address >> 21) & 0x1ff];
+		uint64_t *level3;
+		if (core_space.last_entry == l2_ent) {
+			level3 = core_space.last_table;
+		} else {
+			level3 = space_next(&core_space, l2_ent, true);
+			core_space.last_entry = l2_ent;
+			core_space.last_table = level3;
+		}
+		if (level3 == NULL) {
+			core_space.last_entry = NULL;
+			return false;
+		}
+		uint32_t idx = (uint32_t)((address >> 12) & 0x1ff);
+		uint32_t count = (uint32_t)(size >> 12);
+		if (idx + count > 512) {
+			count = 512 - idx;
+		}
+		for (uint32_t i = 0; i < count; i++) {
+			level3[idx + i] = (phys + ((uint64_t)i << 12)) | attrs;
+		}
+		space_changed(&core_space, level3);
+		uint64_t step_bytes = (uint64_t)count << 12;
+		address += step_bytes;
+		phys += step_bytes;
+		size -= step_bytes;
+	}
+	return true;
+}
+
 void
 darwin_gpu_mapped(void)
 {
@@ -5307,6 +5417,16 @@ darwin_display_flip(uint64_t iova_addr)
 	return darwin_display_flip_scaled(iova_addr, 1440, 3200, 5760);
 }
 
+bool
+darwin_display_flip_taken(void)
+{
+	if (!flip_ready || flip_ctl0 == 0 || dispcc.base == 0 ||
+	    (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CBCR_OFF)) {
+		return true;
+	}
+	return (rd(flip_ctl0 + 0x18) & 0x3u) == 0;
+}
+
 /*
  * Boot-arg gpu=1: is this the phone, and is its GPU's firmware in the small image? Then the
  * GPU is started and kept for the system to draw with, which is what
@@ -5461,6 +5581,7 @@ darwin_adreno_init(void)
 	PE_parse_boot_argn("adreno_watch", &watch_seconds, sizeof(watch_seconds));
 	PE_parse_boot_argn("gpu_llcc", &gpu_llcc_opt, sizeof(gpu_llcc_opt));
 	PE_parse_boot_argn("gpu_smmu_actlr", &gpu_smmu_actlr_opt, sizeof(gpu_smmu_actlr_opt));
+	PE_parse_boot_argn("gpu_smmu_coherent", &gpu_smmu_coherent_opt, sizeof(gpu_smmu_coherent_opt));
 	for (newest_step = last_step; newest_step > 0 && (skip_steps & 1u << newest_step); newest_step--) {
 	}
 

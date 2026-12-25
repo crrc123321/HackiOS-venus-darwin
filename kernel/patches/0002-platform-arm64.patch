@@ -528,6 +528,17 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  	/* Back from WFI, unlock OSLAR and EDLAR. */
  	if (from_reset) {
  		configure_coresight_registers(cpu_data_ptr);
+diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -329,6 +329,7 @@ main(int     argc,
+ #endif
+ 	DECLARE("CPU_NUMBER_GS", offsetof(cpu_data_t, cpu_number));
+ 	DECLARE("CPU_PENDING_AST", offsetof(cpu_data_t, cpu_pending_ast));
++	DECLARE("CPU_BASE_TIMEBASE", offsetof(cpu_data_t, cpu_base_timebase));
+ 	DECLARE("CPU_INT_STATE", offsetof(cpu_data_t, cpu_int_state));
+ 	DECLARE("CPU_USER_DEBUG", offsetof(cpu_data_t, cpu_user_debug));
+ 	DECLARE("CPU_STAT_IRQ", offsetof(cpu_data_t, cpu_stat.irq_ex_cnt));
 diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 --- a/osfmk/arm64/kpc.c
 +++ b/osfmk/arm64/kpc.c
@@ -968,7 +979,7 @@ diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 --- a/osfmk/arm64/locore.s
 +++ b/osfmk/arm64/locore.s
-@@ -980,6 +980,133 @@ el1_sp1_serror_vector_long:
+@@ -980,6 +980,205 @@ el1_sp1_serror_vector_long:
  .endmacro
  
  el0_synchronous_vector_64_long:
@@ -1096,13 +1107,85 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
 +	ldp		x0, x1, [sp], #32
 +	ERET_NO_STRAIGHT_LINE_SPECULATION
 +Ldarwin_tb_pass:
++#if !CONFIG_SPTM && !HAS_MTE && !HAS_ARM_FEAT_SME && !SOP_DEBUG && !HAS_APPLE_GENERIC_TIMER && !HAS_CONTINUOUS_HWCLOCK
++	/*
++	 * Fast-trap EL0 SVC #0x80 for MACH_ARM_TRAP_ABSTIME (-3) and MACH_ARM_TRAP_CONTTIME (-4)
++	 * without spilling 512 B NEON and 30 GPRs. x0 already holds ESR_EL1 and x0..x3 are saved at [sp].
++	 */
++	cmn		w16, #3
++	ccmn	w16, #4, #4, ne
++	b.ne	Ldarwin_tb_pop_pass
++	movz	w1, #0x0080
++	movk	w1, #0x5600, lsl #16
++	cmp		x0, x1
++	b.ne	Ldarwin_tb_pop_pass
++	adrp	x1, EXT(kdebug_enable)@page
++	ldr		w1, [x1, EXT(kdebug_enable)@pageoff]
++	cbnz	w1, Ldarwin_tb_pop_pass
++	mrs		x2, TPIDR_EL1
++	ldr		x2, [x2, ACT_CPUDATAP]
++	ldr		w1, [x2, CPU_PENDING_AST]
++	cbnz	w1, Ldarwin_tb_pop_pass
++	adrp	x1, EXT(darwin_timebase_24)@page
++	ldrb	w3, [x1, EXT(darwin_timebase_24)@pageoff]
++	stp		x4, x5, [sp, #-16]!
++	cmn		w16, #4
++	b.eq	Ldarwin_svc_conttime
++1:
++	ldr		x1, [x2, CPU_BASE_TIMEBASE]
++	isb		sy
++	mrs		x0, CNTVCT_EL0
++	ldr		x4, [x2, CPU_BASE_TIMEBASE]
++	cmp		x1, x4
++	b.ne	1b
++	cbz		w3, 2f
++	add		x0, x0, x0, lsr #2
++2:
++	add		x0, x0, x1
++	ldp		x4, x5, [sp], #16
++	ldp		x2, x3, [sp, #16]
++	ldr		x1, [sp, #8]
++	add		sp, sp, #32
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++
++Ldarwin_svc_conttime:
++	adrp	x5, EXT(mach_absolutetime_asleep)@page
++	add		x5, x5, EXT(mach_absolutetime_asleep)@pageoff
++	str		x6, [sp, #-16]!
++1:
++	ldr		x6, [x5]
++	dmb		ishld
++2:
++	ldr		x1, [x2, CPU_BASE_TIMEBASE]
++	isb		sy
++	mrs		x0, CNTVCT_EL0
++	ldr		x4, [x2, CPU_BASE_TIMEBASE]
++	cmp		x1, x4
++	b.ne	2b
++	dmb		ish
++	ldr		x4, [x5]
++	cmp		x6, x4
++	b.ne	1b
++	cbz		w3, 3f
++	add		x0, x0, x0, lsr #2
++3:
++	add		x0, x0, x1
++	add		x0, x0, x6
++	ldr		x6, [sp], #16
++	ldp		x4, x5, [sp], #16
++	ldp		x2, x3, [sp, #16]
++	ldr		x1, [sp, #8]
++	add		sp, sp, #32
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++Ldarwin_tb_pop_pass:
++#endif
 +	ldp		x2, x3, [sp, #16]
 +	ldp		x0, x1, [sp], #32
 +#endif /* !__ARM_KERNEL_PROTECT__ */
  	EL0_64_VECTOR	sync
  	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
  	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
-@@ -1061,15 +1188,48 @@ check_ktrr_sctlr_trap:
+@@ -1061,15 +1260,48 @@ check_ktrr_sctlr_trap:
  	.text
  	.align 2
  fleh_dispatch64:
@@ -1152,7 +1235,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
  	cmp		x23, #(PSR64_MODE_EL0)
  	bne		1f
  
-@@ -1949,6 +2109,21 @@ Lskip_el0_eret_mapping:
+@@ -1949,6 +2181,21 @@ Lskip_el0_eret_mapping:
  #endif /* !__ARM_KERNEL_PROTECT__ */
  
  Lexception_return_restore_registers:

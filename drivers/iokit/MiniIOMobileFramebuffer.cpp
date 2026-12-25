@@ -344,6 +344,8 @@ extern "C" bool darwin_display_map_slot(unsigned slot, uint64_t phys_addr, uint6
 extern "C" bool darwin_display_map_pages(unsigned slot, const uint64_t * phys_pages, uint32_t page_count);
 extern "C" bool darwin_display_flip(uint64_t iova_addr);
 extern "C" bool darwin_display_flip_scaled(uint64_t iova_addr, uint32_t src_w, uint32_t src_h, uint32_t stride);
+extern "C" bool darwin_display_flip_taken(void);
+extern "C" void darwin_gpu_shown_wakeup(void);
 extern "C" bool darwin_gpu_scale_blit(IOMemoryDescriptor * srcDesc, uint32_t srcOffset, uint32_t srcW, uint32_t srcH,
     uint32_t srcPitch, IOMemoryDescriptor * const * dsts, unsigned dstCount, unsigned dstIdx, uint32_t dstW,
     uint32_t dstH, uint32_t dstPitch, bool filter);
@@ -1368,7 +1370,9 @@ IOMobileFramebuffer::pollFlipSettle(void)
 		darwin_mmio_watch(NULL, 0);
 		if (taken) {
 			if (fFrontSurface != NULL) {
-				OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
+				if (OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading) == 1) {
+					darwin_gpu_shown_wakeup();
+				}
 				drop = fFrontSurface;
 			}
 			fFront = fPending;
@@ -1394,13 +1398,15 @@ IOMobileFramebuffer::flipTrySettle(void)
 	if (fVenusFlipWait) {
 		uint32_t frame = 0, line = 0;
 
-		if (darwin_display_scan(&frame, &line) && frame == fVenusFlipFrame) {
+		if (!darwin_display_flip_taken() && darwin_display_scan(&frame, &line) && frame == fVenusFlipFrame) {
 			return;
 		}
 		fVenusFlipWait = false;
 	}
 	if (fFrontSurface != NULL) {
-		OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
+		if (OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading) == 1) {
+			darwin_gpu_shown_wakeup();
+		}
 		MiniIOSurfaceDrop(fFrontSurface);
 	}
 	fFront = fPending;
@@ -1417,7 +1423,7 @@ IOMobileFramebuffer::armFlipSettle(void)
 	if (fFlipSettleCall != NULL && fVenusFlipWait) {
 		uint64_t deadline;
 
-		clock_interval_to_deadline(2, kMillisecondScale, &deadline);
+		clock_interval_to_deadline(1, kMillisecondScale, &deadline);
 		thread_call_enter_delayed(fFlipSettleCall, deadline);
 	}
 }
@@ -1436,7 +1442,7 @@ IOMobileFramebuffer::flipSettleTimer(thread_call_param_t self, thread_call_param
 		if (fb->fPending != FLIP_NONE || fb->fPendingSurface != NULL) {
 			uint64_t deadline;
 
-			clock_interval_to_deadline(2, kMillisecondScale, &deadline);
+			clock_interval_to_deadline(1, kMillisecondScale, &deadline);
 			thread_call_enter_delayed(fb->fFlipSettleCall, deadline);
 		}
 	}
@@ -1485,7 +1491,9 @@ IOMobileFramebuffer::flipSettle(void)
 		}
 		if (fPending != FLIP_NONE || fPendingSurface != NULL) {
 			if (fFrontSurface != NULL) {
-				OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading);
+				if (OSDecrementAtomic((volatile SInt32 *) &fFrontSurface->shownReading) == 1) {
+					darwin_gpu_shown_wakeup();
+				}
 				drop = fFrontSurface;
 			}
 			fFront = fPending;
