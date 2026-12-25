@@ -55,6 +55,8 @@ static struct {
 	volatile bool looks;			/* ... and runs */
 	volatile bool data;			/* ... and looks at the data path's rings as well */
 	unsigned same;				/* it has written a ring's pointer what it held so many times */
+	unsigned long long active_until;	/* adaptive poll stays at 1 ms until this ns timestamp */
+	unsigned wakes;				/* incremented on outbound TX/control to break idle sleep early */
 
 	/* the radio's interrupts (wifi_irq=1): what the copy engines and the data path's groups are taken care of on */
 	bool irq;
@@ -327,15 +329,33 @@ errors_say(struct ath11k_base *ab)
 	    st->invalid_rbm, at != 0 ? line : " none by the hardware or the reorder engine");
 }
 
+void
+lx_bus_poke(void)
+{
+	unsigned long long until = lx_os_nanoseconds() + 150000000ull;
+
+	lx_os_lock();
+	if (until > bus.active_until) {
+		bus.active_until = until;
+	}
+	bus.wakes++;
+	lx_os_wakeup(&bus.looking);
+	lx_os_unlock();
+}
+
 static void
 bus_looks(void *argument)
 {
 	struct ath11k_base *ab = argument;
 	unsigned long long said = lx_os_nanoseconds(), every = 120000000000ull;
+	unsigned idle_ms = 1;
 
+	bus.active_until = said + 150000000ull;
 	bus.looks = true;
 	while (bus.looking) {
-		bool more = false;
+		bool more = false, busy = false;
+		unsigned seen_wakes = bus.wakes;
+		unsigned moved_before = bus.writes - bus.same;
 
 		if (lx_os_nanoseconds() - said > every) {	/* after two minutes, then every five: how the station and memory stand */
 			said = lx_os_nanoseconds();
@@ -357,14 +377,39 @@ bus_looks(void *argument)
 		for (unsigned i = 0; bus.data && i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
 			int done = ath11k_dp_service_srng(ab, &ab->ext_irq_grp[i], DATA_BUDGET);
 
+			if (done > 0) {
+				busy = true;
+			}
 			more |= done >= DATA_BUDGET;
 			bus.late += bus.irq && done > 0;
 		}
 		if (bus.irq) {
 			mutex_unlock(&bus.service);
 		}
+		if ((bus.writes - bus.same) != moved_before) {
+			busy = true;
+		}
 		if (!more) {
-			lx_pause_ms(bus.irq ? 100 : 1);
+			unsigned long long now = lx_os_nanoseconds();
+
+			if (busy) {
+				bus.active_until = now + 150000000ull;
+				idle_ms = 1;
+			} else if (now >= bus.active_until) {
+				idle_ms = idle_ms < 15 ? (idle_ms * 2 > 15 ? 15 : idle_ms * 2) : 15;
+			} else {
+				idle_ms = 1;
+			}
+			lx_os_lock();
+			if (bus.looking && bus.wakes == seen_wakes) {
+				lx_os_sleep(&bus.looking, (unsigned long long)(bus.irq ? 100 : idle_ms) * 1000000ull);
+			}
+			if (bus.wakes != seen_wakes) {
+				idle_ms = 1;
+			}
+			lx_os_unlock();
+		} else {
+			idle_ms = 1;
 		}
 	}
 	bus.looks = false;
@@ -386,7 +431,10 @@ bus_quiet(void)
 		lx_os_irq_detach_all();
 	}
 	bus.data = false;
+	lx_os_lock();
 	bus.looking = false;
+	lx_os_wakeup(&bus.looking);
+	lx_os_unlock();
 	while (bus.looks) {
 		lx_pause_ms(1);
 	}

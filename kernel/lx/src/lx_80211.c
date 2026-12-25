@@ -752,6 +752,7 @@ frame_send(struct lx_radio *radio, struct sk_buff *skb)
 	struct ieee80211_tx_control control = { .sta = radio->sta };
 
 	radio->ops->tx(&radio->hw, &control, skb);
+	lx_bus_poke();
 }
 
 /* The 24 bytes a management frame to the access point begins with (the kind: 0xb0 authentication, 0x00 association request, ...). */

@@ -97,12 +97,30 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define UFSHC_UTMRLBAU      0x74
 #define UFSHC_UTMRLDBR      0x78
 #define UFSHC_UTMRLRSR      0x80
+#define UFSHC_UICCMD        0x90
+#define UFSHC_UICCMDARG1    0x94
+#define UFSHC_UICCMDARG2    0x98
+#define UFSHC_UICCMDARG3    0x9c
 
 #define CAP_NUTRS(c)        (((c) & 0x1f) + 1)
+#define CAP_AH8             (1u << 23)
 #define CAP_64AS            (1u << 24)
 #define HCS_DP              (1u << 0)
 #define HCS_UTRLRDY         (1u << 1)
+#define HCS_UCRDY           (1u << 3)
+#define HCS_UPMCRS(hcs)     (((hcs) >> 8) & 7u)
+#define UFSHC_IS_UHXS       (1u << 3)
+#define UFSHC_IS_UHES       (1u << 4)
+#define UFSHC_IS_UCCS       (1u << 10)
 #define IS_FATAL            ((1u << 2) | (1u << 11) | (1u << 12) | (1u << 16) | (1u << 17))  /* UE, DFES, UTPES, HCFES, SBFES */
+#define UIC_DME_GET         0x01u
+#define UIC_HIBERN8_EXIT    0x18u
+#define UIC_PWR_LOCAL       1u
+#define MPHY_TX_FSM_STATE   0x41u
+#define MPHY_TX_FSM_HIBERN8 1u
+#define MPHY_TX_FSM_ACTIVE  5u
+#define AHIT_50_MS          ((3u << 10) | 50u)  /* 50 ms auto-Hibern8 timer (scale 3 = 1 ms) */
+#define UIC_SPIN_TIMEOUT_US 50000u
 
 /* the request descriptor's first word: command type, data direction */
 #define UTRD_CT_MASK        0xf0000000u
@@ -166,6 +184,8 @@ static uint32_t hc_slot_buffer = SLOT_BUFFER_DEFAULT;
 static uint32_t hc_lun_mask = 1;                /* the logical units reads may go to: LUN 0 */
 static bool hc_usable;
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
+static uint32_t hc_ah8_want = 1;                /* ufs_ah8=0 disables hardware 50 ms Auto-Hibern8 */
+static bool hc_cap_ah8, hc_ah8_active;
 static volatile bool hc_in, hc_closed, hc_dead;
 static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
 static uint64_t hc_requests, hc_errors, hc_bytes, hc_wait_us, hc_refused, hc_most_in_flight, hc_proofs;
@@ -1401,10 +1421,66 @@ struct hc_put_back_result {
 	bool cleared, ok;
 };
 
+static int
+hc_uic_cmd_spin(uint32_t opcode, uint32_t arg1, uint32_t *res, uint32_t *val)
+{
+	uint32_t done_bit = (opcode == UIC_HIBERN8_EXIT) ? UFSHC_IS_UHXS : UFSHC_IS_UCCS;
+	uint32_t ack = done_bit | UFSHC_IS_UCCS;
+	uint64_t t;
+	uint32_t status;
+
+	for (t = mach_absolute_time(); !(hc_read(UFSHC_HCS) & HCS_UCRDY);) {
+		if (hc_us_since(t) >= UIC_SPIN_TIMEOUT_US) {
+			return ETIMEDOUT;
+		}
+		__builtin_arm_yield();
+	}
+	hc_write(UFSHC_IS, ack);
+	hc_write(UFSHC_UICCMDARG1, arg1);
+	hc_write(UFSHC_UICCMDARG2, 0);
+	hc_write(UFSHC_UICCMDARG3, 0);
+	hc_write(UFSHC_UICCMD, opcode);
+	for (t = mach_absolute_time(); !((status = hc_read(UFSHC_IS)) & done_bit);) {
+		if (status & IS_FATAL) {
+			return EIO;
+		}
+		if (hc_us_since(t) >= UIC_SPIN_TIMEOUT_US) {
+			return ETIMEDOUT;
+		}
+		__builtin_arm_yield();
+	}
+	*res = (status & UFSHC_IS_UCCS) ? (hc_read(UFSHC_UICCMDARG2) & 0xffu) : 0;
+	*val = (opcode == UIC_DME_GET) ? hc_read(UFSHC_UICCMDARG3) : HCS_UPMCRS(hc_read(UFSHC_HCS));
+	hc_write(UFSHC_IS, ack);
+	if ((status & IS_FATAL) || *res != 0 || (opcode != UIC_DME_GET && *val != UIC_PWR_LOCAL)) {
+		return EIO;
+	}
+	return 0;
+}
+
+/* Disable Auto-Hibern8 and ensure the M-PHY link is ACTIVE before handing back to UEFI. */
+static void
+hc_disable_auto_hibern8(void)
+{
+	uint32_t res = 0, state = 0;
+
+	if (!hc_ah8_active) {
+		return;
+	}
+	hc_write(UFSHC_AHIT, 0);
+	(void)hc_read(UFSHC_AHIT);
+	if (hc_uic_cmd_spin(UIC_DME_GET, MPHY_TX_FSM_STATE << 16, &res, &state) == 0 &&
+	    state == MPHY_TX_FSM_HIBERN8) {
+		(void)hc_uic_cmd_spin(UIC_HIBERN8_EXIT, 0, &res, &state);
+	}
+	hc_ah8_active = false;
+}
+
 /*
  * UEFI's list back into the controller: what is in flight waited for (1 s), cleared if it does
- * not finish (every slot of this list is this kernel's), the list stopped, UEFI's address
- * written, the list started, read back. Interrupts off, no locks, no printing (the quiesce).
+ * not finish (every slot of this list is this kernel's), Auto-Hibern8 disabled and link woken,
+ * the list stopped, UEFI's address written, the list started, read back. Interrupts off, no locks,
+ * no printing (the quiesce).
  */
 static void
 hc_put_back(struct hc_put_back_result *r)
@@ -1424,6 +1500,7 @@ hc_put_back(struct hc_put_back_result *r)
 			__builtin_arm_yield();
 		}
 	}
+	hc_disable_auto_hibern8();
 	/* the completion notifications this kernel's requests left: exactly those bits, written with ones */
 	r->cnr_ours = hc_read(UFSHC_UTRLCNR) & ~hc_cnr_in;
 	if (r->cnr_ours != 0) {
@@ -1570,6 +1647,13 @@ ufshc_switch_in(bool prove)
 			return e;
 		}
 	}
+	if (hc_cap_ah8 && hc_ah8_want != 0 && !hc_leave && hc_read(UFSHC_AHIT) == 0) {
+		hc_write(UFSHC_AHIT, AHIT_50_MS);
+		if (hc_read(UFSHC_AHIT) == AHIT_50_MS) {
+			hc_ah8_active = true;
+			hc_say("ufs: native: hardware Auto-Hibern8 enabled (50 ms, AHIT=%#x)\n", AHIT_50_MS);
+		}
+	}
 	return 0;
 }
 
@@ -1705,6 +1789,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	}
 	PE_parse_boot_argn("ufs_native_leave", &hc_leave, sizeof(hc_leave));
 	PE_parse_boot_argn("ufs_native_hang", &hc_hang_after, sizeof(hc_hang_after));
+	PE_parse_boot_argn("ufs_ah8", &hc_ah8_want, sizeof(hc_ah8_want));
 	hc_at = loader->hc_pa;
 	if (loader->hc_pa == 0 || (loader->hc_pa & 0xfff) || loader->area_pa == 0 || loader->slots != SLOTS || (loader->area_pa & 0x3ff) ||
 	    loader->ucd_size < UCD_PRDT + 16 * (hc_slot_buffer / PRD_MAX + 1) || (loader->ucd_offset & 0x7f) ||
@@ -1721,6 +1806,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	}
 	hc = ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
 	cap = hc_read(UFSHC_CAP);
+	hc_cap_ah8 = (cap & CAP_AH8) != 0;
 	ver = hc_read(UFSHC_VER);
 	hcs = hc_read(UFSHC_HCS);
 	hce = hc_read(UFSHC_HCE);

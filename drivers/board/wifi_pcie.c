@@ -1442,11 +1442,34 @@ static bool driver_receive(const uint8_t *data, unsigned length) {
     driver_runtime.queued++;
     return true;
 }
+static volatile uint64_t driver_active_until;
+static volatile uint32_t driver_wakes;
+
 static int driver_send(const void *packet, unsigned length) {
     lck_mtx_lock(&wifi_pcie_mhi_lock);
     int error = !driver_runtime.enabled || driver_runtime.failed ? ENXIO : ipcr_send(packet, length) ? 0 : ENOBUFS;
     lck_mtx_unlock(&wifi_pcie_mhi_lock);
+    if (error == 0) {
+        uint64_t span;
+        nanoseconds_to_absolutetime(200000000ull, &span);
+        __atomic_store_n(&driver_active_until, mach_absolute_time() + span, __ATOMIC_RELEASE);
+        lck_mtx_lock(&wifi_pcie_wait_lock);
+        __atomic_add_fetch(&driver_wakes, 1u, __ATOMIC_SEQ_CST);
+        thread_wakeup((event_t)&driver_runtime.wanted);
+        lck_mtx_unlock(&wifi_pcie_wait_lock);
+    }
     return error;
+}
+static void driver_wait_us(uint32_t us, uint32_t seen_wakes) {
+    uint64_t deadline;
+
+    lck_mtx_lock(&wifi_pcie_wait_lock);
+    if (driver_runtime.wanted && __atomic_load_n(&driver_wakes, __ATOMIC_ACQUIRE) == seen_wakes) {
+        nanoseconds_to_absolutetime((uint64_t)us * 1000ull, &deadline);
+        deadline += mach_absolute_time();
+        lck_mtx_sleep_deadline(&wifi_pcie_wait_lock, LCK_SLEEP_DEFAULT, (event_t)&driver_runtime.wanted, THREAD_UNINT, deadline);
+    }
+    lck_mtx_unlock(&wifi_pcie_wait_lock);
 }
 static void driver_wait(void) {
     uint64_t deadline;
@@ -1458,13 +1481,24 @@ static void driver_wait(void) {
     lck_mtx_unlock(&wifi_pcie_wait_lock);
 }
 static void driver_worker(void *unused __unused, wait_result_t wr __unused) {
+    uint32_t idle_us = 1000;
+    uint64_t active_span;
+
+    nanoseconds_to_absolutetime(200000000ull, &active_span);
+    __atomic_store_n(&driver_active_until, mach_absolute_time() + active_span, __ATOMIC_RELEASE);
     darwin_wifi_pcie_qrtr_deliver(ipcr.announcement, ipcr.announcement_length);
     while (driver_runtime.wanted) {
+        uint32_t seen_wakes = __atomic_load_n(&driver_wakes, __ATOMIC_ACQUIRE);
+        bool busy = false;
+
         lck_mtx_lock(&wifi_pcie_mhi_lock);
+        uint32_t ev_before = mhi.events;
         bool ok = mhi_events();
+        if (mhi.events != ev_before) { busy = true; }
         lck_mtx_unlock(&wifi_pcie_mhi_lock);
         if (!ok) { driver_runtime.failed = true; break; }
         while (driver_runtime.first) {
+            busy = true;
             struct wifi_pcie_packet *packet = driver_runtime.first;
             driver_runtime.first = packet->next;
             if (!driver_runtime.first) { driver_runtime.last = NULL; }
@@ -1473,7 +1507,18 @@ static void driver_worker(void *unused __unused, wait_result_t wr __unused) {
             kfree_data(packet, sizeof(*packet) + packet->length);
         }
         darwin_wifi_pcie_qrtr_poll();
-        driver_wait();
+        if (busy) {
+            __atomic_store_n(&driver_active_until, mach_absolute_time() + active_span, __ATOMIC_RELEASE);
+            idle_us = 1000;
+        } else if (mach_absolute_time() >= __atomic_load_n(&driver_active_until, __ATOMIC_ACQUIRE)) {
+            idle_us = idle_us < 20000 ? (idle_us * 2 > 20000 ? 20000 : idle_us * 2) : 20000;
+        } else {
+            idle_us = 1000;
+        }
+        driver_wait_us(idle_us, seen_wakes);
+        if (__atomic_load_n(&driver_wakes, __ATOMIC_ACQUIRE) != seen_wakes) {
+            idle_us = 1000;
+        }
     }
     driver_runtime.running = false;
     thread_terminate(current_thread());

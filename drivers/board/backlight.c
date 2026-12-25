@@ -555,13 +555,18 @@ bl_curve_lux(uint32_t millilux)
 	return scaled > UINT32_MAX ? UINT32_MAX : (uint32_t)scaled;
 }
 
+extern void darwin_display_autorefresh_set(bool on) __attribute__((weak));
+
 static void
 bl_thread(__unused void *argument, __unused wait_result_t result)
 {
 	uint32_t now = user_level << 10;        /* in 1024ths of a level */
 	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(bl_curve_lux(ambient_mlx), auto_offset) : user_level;
-	bool dark = false;
+	bool dark = false, refresh_paused = false;
+	uint64_t dark_at = 0, dark_wait_span = 0;
 	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
+
+	nanoseconds_to_absolutetime(500ULL * NSEC_PER_MSEC, &dark_wait_span);
 
 	for (;;) {
 		/*
@@ -594,9 +599,28 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			now = 0;
 			if (!dark) {
 				dark = apply_dark();
+				if (dark) {
+					dark_at = mach_absolute_time();
+				}
 			}
 			behind = true;
-			if (dark || broken) {
+			if (dark && !refresh_paused && darwin_display_autorefresh_set != NULL) {
+				uint64_t elapsed = mach_absolute_time() - dark_at;
+				if (elapsed >= dark_wait_span) {
+					darwin_display_autorefresh_set(false);
+					refresh_paused = true;
+				}
+			}
+			if (dark && !refresh_paused && darwin_display_autorefresh_set != NULL) {
+				uint64_t elapsed = mach_absolute_time() - dark_at;
+				uint64_t remain_ns = 0;
+				absolutetime_to_nanoseconds(elapsed < dark_wait_span ? dark_wait_span - elapsed : 0, &remain_ns);
+				uint32_t wait_ms = (uint32_t)((remain_ns + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
+				if (wait_ms < 10) {
+					wait_ms = 10;
+				}
+				assert_wait_timeout(&poke, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+			} else if (dark || broken) {
 				assert_wait(&poke, THREAD_UNINT);
 			} else {
 				assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
@@ -610,6 +634,13 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		}
 		bool waking = dark;
 		dark = false;
+		dark_at = 0;
+		if (refresh_paused) {
+			if (darwin_display_autorefresh_set != NULL) {
+				darwin_display_autorefresh_set(true);
+			}
+			refresh_paused = false;
+		}
 
 		if (by_hand) {
 			target = want;
@@ -833,6 +864,9 @@ darwin_backlight_init(void)
 void
 darwin_backlight_quiesce(void)
 {
+	if (darwin_display_autorefresh_set != NULL) {
+		darwin_display_autorefresh_set(true);
+	}
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
 	}

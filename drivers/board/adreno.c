@@ -4349,6 +4349,8 @@ display_layout_known(void)
 #define INTF_FRAME_LINE_COUNT_EN (display->intf_at + 0x0a8)
 #define INTF_FRAME_COUNT        (display->intf_at + 0x0ac)
 #define INTF_LINE_COUNT         (display->intf_at + 0x0b0)
+#define INTF_TEAR_AUTOREFRESH   (display->intf_at + 0x2b4)
+#define INTF_AUTOREFRESH_ENABLE (1u << 31)
 
 static void
 display_probe(void)
@@ -4837,12 +4839,54 @@ dpu_vig_scale(vm_offset_t pipe, uint32_t src_xy, uint32_t pipe_w, uint32_t src_h
 	wr(pipe + DPU_QSEED_OP_MODE, op);
 }
 
+static bool autorefresh_paused;
+static uint32_t autorefresh_saved;
+
+/*
+ * Pause or resume command-mode DPU automatic refresh while the panel is off (backlight power == 0).
+ * Hardware touch (SPI + TLMM edge latch) is completely independent, and any new frame flip or wake
+ * restores INTF_TEAR_AUTOREFRESH immediately before backlight fades back up.
+ */
+void
+darwin_display_autorefresh_set(bool on)
+{
+	uint32_t enable_opt = 1;
+
+	if (!scan_ready || scan_video || disp_intf.base == 0 || dispcc.base == 0 ||
+	    (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CBCR_OFF)) {
+		return;
+	}
+	if (!on) {
+		if (autorefresh_paused) {
+			return;
+		}
+		if (PE_parse_boot_argn("fb_idle_off", &enable_opt, sizeof(enable_opt)) && enable_opt == 0) {
+			return;
+		}
+		uint32_t cur = rd(disp_intf.base + INTF_TEAR_AUTOREFRESH);
+		if ((cur & INTF_AUTOREFRESH_ENABLE) == 0) {
+			return;
+		}
+		autorefresh_saved = cur;
+		wr(disp_intf.base + INTF_TEAR_AUTOREFRESH, cur & ~INTF_AUTOREFRESH_ENABLE);
+		__asm__ volatile("dsb sy" ::: "memory");
+		autorefresh_paused = true;
+	} else if (autorefresh_paused) {
+		wr(disp_intf.base + INTF_TEAR_AUTOREFRESH, autorefresh_saved);
+		__asm__ volatile("dsb sy" ::: "memory");
+		autorefresh_paused = false;
+	}
+}
+
 bool
 darwin_display_flip_scaled(uint64_t iova_addr, uint32_t src_w, uint32_t src_h, uint32_t stride)
 {
 	static uint32_t cur_w, cur_h, cur_stride;
 	static bool cur_scaled, logged_scaled;
 
+	if (autorefresh_paused) {
+		darwin_display_autorefresh_set(true);
+	}
 	if (!flip_ready || iova_addr == 0 || (iova_addr >> 32) != 0 || (iova_addr & 63) != 0) {
 		return false;
 	}

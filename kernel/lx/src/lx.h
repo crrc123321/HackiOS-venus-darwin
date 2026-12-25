@@ -8,6 +8,7 @@ long	lx_stub(const char *name);	/* lx_base.c: what a function that is not there 
 void	lx_tell(const char *format, ...) __printflike(1, 2);	/* lx_base.c: a line that is always said (printf: may be kept back) */
 void	lx_memory_say(void);		/* lx_base.c: what the layer holds of memory */
 void	lx_pause_ms(unsigned ms);	/* lx_base.c: sleep */
+void	lx_bus_poke(void);		/* lx_bus.c: wake adaptive ring poller on outbound TX/control */
 void	lx_mark(const char *what);	/* lx_base.c: a point reached, said and waited at if the kernel was asked to */
 int	lx_station_scan(void);		/* lx_80211.c: an interface in station mode, a scan, what was heard; 0, or an errno */
 int	lx_station_join(void);		/* lx_80211.c: join the network the kernel was given; 0 when frames can pass */
