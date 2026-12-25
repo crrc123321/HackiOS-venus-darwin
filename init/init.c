@@ -226,6 +226,15 @@ flash_root(const char *dev)
 		if (ok) {
 			chdir("/");
 			check(bind_dir("/private/preboot/darwin", "/darwin"), "this image back on /darwin");
+			if (stat("/darwin/hal", &fw_st) == 0) {
+				ok = mount("bindfs", "/System/Library/Audio/Plug-Ins/HAL", MNT_RDONLY | MNT_UNION,
+				    (void *)"/darwin/hal") == 0;
+				if (!ok) {
+					printf("  bindfs /darwin/hal on /System/Library/Audio/Plug-Ins/HAL, union: %s\n",
+					    strerror(errno));
+				}
+				check(ok, "extra audio HAL plug-ins in /System/Library/Audio/Plug-Ins/HAL, over the volume's own");
+			}
 		}
 		return;
 	}
@@ -1047,16 +1056,13 @@ static long host_rtc_offset;
 static int host_rtc_offset_known;
 
 /*
- * var_apfs=1: /private/var is the data volume on the flash, as on a phone -- an APFS volume in darwin from block
- * 3145728 to its end (the kernel's /dev/ufs_darwin_var, board/ufs.c), written by the kernel itself
- * (fs/apfs/apfs_rw.c) and committed as it goes, instead of a memory filesystem packed into the store and
- * unpacked again (var_store). The first time, that stretch is no container yet: it gets the empty one this image
- * carries (/etc/var-apfs.tmpl, tools/apfs/mkvarapfs.py: the 79 blocks mkapfs writes), and then the store's
- * last archive is moved into it (restore_var). A volume that does not mount leaves the memory filesystem, as before.
+ * /private/var is the data volume on the flash (APFS, written by fs/apfs/apfs_rw.c) in darwin from block
+ * 3145728 (12 GiB) to its end (/dev/ufs_darwin_var, board/ufs.c). On first boot without an APFS container
+ * header, it is formatted from /etc/var-apfs.tmpl; var_apfs=format overwrites with a fresh empty volume;
+ * var_apfs=0 forces a temporary memory filesystem instead (as when /dev/ufs_darwin_var is absent in QEMU).
  */
 #define VAR_APFS_DEV    "/dev/ufs_darwin_var"
 #define VAR_APFS_RAW    "/dev/rufs_darwin_var"
-#define VAR_APFS_MOVED  "/private/var/.darwin-var-moved"
 #define MG_CACHE        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/" \
                         "com.apple.MobileGestalt.plist"
 /* which system image this is (mkimage26 writes a new UUID into each), and which one LaunchServices' database was made under */
@@ -1163,10 +1169,10 @@ mount_var_apfs(void)
 {
 	const char *wanted = boot_arg("var_apfs");
 
-	if (wanted == NULL || (strcmp(wanted, "1") != 0 && strcmp(wanted, "format") != 0)) {
+	if (wanted != NULL && strcmp(wanted, "0") == 0) {
 		return 0;
 	}
-	if (!var_apfs_format(strcmp(wanted, "format") == 0)) {
+	if (!var_apfs_format(wanted != NULL && strcmp(wanted, "format") == 0)) {
 		return 0;
 	}
 	if (mount("apfs", "/private/var", 0, (void *)(VAR_APFS_DEV ",rw")) != 0) {
@@ -1308,6 +1314,14 @@ mount_writable(void)
 			}
 		}
 		grafted = graft_tree(jb, to, 1, &dirs, &entries);
+		if (strcmp(to, "/private/var/jb") == 0 && stat("/private/preboot/jb-apps", &st) == 0) {
+			if (mount("ramfs", "/private/preboot/jb-apps", 0, NULL) == 0) {
+				chmod("/private/preboot/jb-apps", 0755);
+				printf("  jb-apps: ramfs mounted at /private/preboot/jb-apps\n");
+			} else {
+				printf("  jb-apps: mount failed: %s\n", strerror(errno));
+			}
+		}
 
 		/*
 		 * All of it belongs to root, as it does on a phone, but for the user's corner of it: an
@@ -1495,59 +1509,19 @@ launchservices_for_this_image(void)
 static void
 restore_var(void)
 {
-	const char *wanted = boot_arg("var_store");
-	char *argv[3];
-	int status = 0;
-	pid_t pid;
-	struct stat st;
-
-	if (var_is_apfs && stat(VAR_APFS_MOVED, &st) == 0) {
-		printf("\n-- the data volume: on the flash (APFS), as the last boot left it --\n");
-		/*
-		 * ...but for MobileGestalt's cache of its answers, which it makes again when it is missing: the store never
-		 * kept it (var_store.c's SKIP), since here the hardware is what the boot-args say it is -- a boot with cam=5
-		 * after boots without it had "still-camera" false, SpringBoard no camera on the lock screen (29.11). A phone's
-		 * cache is made again when its system changes; this one's hardware changes from boot to boot.
-		 */
-		if (unlink(MG_CACHE) == 0) {
-			printf("  MobileGestalt's cache of answers dropped, to be made anew from this boot's device tree\n");
-		}
-		launchservices_for_this_image();
+	if (!var_is_apfs) {
 		return;
 	}
-	if (wanted != NULL && strcmp(wanted, "new") == 0) {
-		/* var_store=new: begun anew, the store not read -- what another system left in it (iOS 16.5's data
-		 * volume under iOS 27 has its data migrator run instead of SpringBoard) -- and saved at the end as with 1 */
-		printf("\n-- the data volume: a new one (var_store=new), the store not read --\n");
-		goto moved;
+	printf("\n-- the data volume: on the flash (APFS), as the last boot left it --\n");
+	/*
+	 * ...but for MobileGestalt's cache of its answers, which it makes again when it is missing, since here the
+	 * hardware is what the boot-args say it is -- a boot with cam=5 after boots without it had "still-camera"
+	 * false, SpringBoard no camera on the lock screen (29.11).
+	 */
+	if (unlink(MG_CACHE) == 0) {
+		printf("  MobileGestalt's cache of answers dropped, to be made anew from this boot's device tree\n");
 	}
-	if (wanted == NULL || strcmp(wanted, "1") != 0) {
-		goto moved;
-	}
-	printf("\n-- the data volume of the last boot --\n");
-	argv[0] = (char *)in_image("/bin/var_store");
-	argv[1] = (char *)"load";
-	argv[2] = NULL;
-	pid = fork();
-	if (pid == 0) {
-		execve(argv[0], argv, environ);
-		printf("  %s: %s\n", argv[0], strerror(errno));
-		_exit(127);
-	}
-	if (pid < 0 || wait4(pid, &status, 0, NULL) != pid || !WIFEXITED(status)) {
-		printf("  var_store did not run\n");
-	}
-moved:
-	/* the volume on the flash: what the store had is in it now, for good (it is not unpacked again) */
-	if (var_is_apfs) {
-		int fd = open(VAR_APFS_MOVED, O_WRONLY | O_CREAT, 0644);
-
-		if (fd >= 0) {
-			close(fd);
-		}
-		(void)mini_syscall(36 /* SYS_sync */, 0, 0, 0, 0, 0, 0);
-		printf("  the data volume on the flash (APFS) from now on: %s\n", fd >= 0 ? "moved in" : strerror(errno));
-	}
+	launchservices_for_this_image();
 }
 
 /*
@@ -2489,6 +2463,71 @@ main(int argc, char **argv, char **envp)
 	chmod("/dev/console", 0666);
 	configure_inject();
 	configure_vnodes();
+	{
+		struct stat st;
+
+		if (stat("/darwin/bin/stage_sysapps", &st) == 0 &&
+		    stat("/System/Library/AppPlaceholders", &st) == 0) {
+			pid_t pid = fork();
+
+			if (pid == 0) {
+				char *const args[] = { "/darwin/bin/stage_sysapps", NULL };
+				char *const env[] = { NULL };
+
+				execve(args[0], args, env);
+				printf("init: stage_sysapps exec: %s\n", strerror(errno));
+				_exit(127);
+			}
+			int status = -1;
+			if (pid > 0 && wait4(pid, &status, 0, NULL) == pid &&
+			    WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+				printf("init: stage_sysapps ok\n");
+			} else {
+				printf("init: stage_sysapps failed (status=%d)\n", status);
+			}
+			/* Mask removable placeholder-backed /Applications/<Name>.app in PID 1 (only init may bindfs-mount). */
+			if (stat("/darwin/empty", &st) == 0) {
+				static char phbuf[8192];
+				char name[256], dst[320];
+				off_t pos = 0;
+				ssize_t n;
+				int masked = 0, mask_failed = 0;
+				int fd = open("/System/Library/AppPlaceholders", O_RDONLY | O_DIRECTORY, 0);
+
+				while (fd >= 0 && (n = getdirentries(fd, phbuf, sizeof(phbuf), &pos)) > 0) {
+					for (char *p = phbuf; p < phbuf + n;) {
+						struct dirent *de = (struct dirent *)(void *)p;
+						size_t len = de->d_namlen;
+
+						if (de->d_reclen == 0) {
+							break;
+						}
+						p += de->d_reclen;
+						if (len < 5 || len >= sizeof(name) ||
+						    strncmp(de->d_name + len - 4, ".app", 4) != 0) {
+							continue;
+						}
+						memcpy(name, de->d_name, len);
+						name[len] = 0;
+						strcpy(dst, join("/Applications/", name, ""));
+						if (stat(dst, &st) != 0) {
+							continue;
+						}
+						if (mount("bindfs", dst, MNT_RDONLY, (void *)"/darwin/empty") == 0) {
+							masked++;
+						} else {
+							printf("init: bindfs empty on %s: %s\n", dst, strerror(errno));
+							mask_failed++;
+						}
+					}
+				}
+				if (fd >= 0) {
+					close(fd);
+				}
+				printf("init: masked %d removable /Applications entries (%d failed)\n", masked, mask_failed);
+			}
+		}
+	}
 	run_rc(in_image("/etc/rc"));
 	printf("\n=== init: done ===\n");
 	reboot(RB_HALT);

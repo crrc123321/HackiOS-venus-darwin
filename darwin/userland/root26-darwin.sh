@@ -75,6 +75,9 @@ pac_strip "$OBJ/torch_test"
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
 pac_strip "$OBJ/record_test"
 "$LDID" -S"$RN/../components/audio/record_test.entitlements" "$OBJ/record_test"
+$DYN -framework CoreFoundation -framework AudioToolbox -framework AVFoundation -lobjc -o "$OBJ/sound_test" "$RN/../components/audio/sound_test.c"
+pac_strip "$OBJ/sound_test"
+"$LDID" -S "$OBJ/sound_test"
 # the device's name as Settings > General > About sets it, through lockdownd, and read back from its keepers
 # (darwin/userland/devname_test.c: devname_test [NAME]), with the entitlements lockdownd asks of a client that sets it and
 # configd of one that reads it
@@ -91,10 +94,17 @@ pac_strip "$OBJ/blue_test"
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
 pac_strip "$OBJ/oslog"
 "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
+$DYN -fobjc-arc -framework Foundation -framework CoreLocation -o "$OBJ/loc_enable" "$RN/userland/loc_enable.m"
+pac_strip "$OBJ/loc_enable"
+"$LDID" -S"$RN/userland/loc_enable.entitlements" "$OBJ/loc_enable"
+$DYN -fobjc-arc -framework Foundation -o "$OBJ/stage_sysapps" "$RN/userland/stage_sysapps.m"
+pac_strip "$OBJ/stage_sysapps"
+"$LDID" -S "$OBJ/stage_sysapps"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
-mkdir -p "$T/sbin" "$T/bin" "$T/etc" "$T/lib" "$T/share" "$T/LaunchDaemons"
+mkdir -p "$T/sbin" "$T/bin" "$T/etc" "$T/lib" "$T/share" "$T/LaunchDaemons" "$T/empty"
+chmod 755 "$T" "$T/sbin" "$T/bin" "$T/etc" "$T/lib" "$T/share" "$T/LaunchDaemons" "$T/empty"
 cp "$OBJ/init" "$T/sbin/init"
 cp "$OBJ/child" "$T/bin/child"           # (init execs it and collects its exit status: one of its checks)
 # /private/var between boots (init/var_store.c): init unpacks the last one with boot-arg var_store=1, and the
@@ -106,6 +116,8 @@ cp "$OBJ/net_test" "$T/bin/net_test"
 cp "$OBJ/devname_test" "$T/bin/devname_test"
 cp "$OBJ/oslog" "$T/bin/oslog"
 cp "$OBJ/blue_test" "$T/bin/blue_test"
+cp "$OBJ/loc_enable" "$T/bin/loc_enable"
+cp "$OBJ/stage_sysapps" "$T/bin/stage_sysapps"
 # EXTRA_BIN="FILE ...": more programs of ours for a job list (a probe), into /darwin/bin, through pacstrip as the others
 for f in ${EXTRA_BIN:-}; do
 	pac_strip "$f" "$T/bin/$(basename "$f")"
@@ -120,6 +132,7 @@ cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
 "$LDID" -S "$T/bin/pm_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
+cp "$OBJ/sound_test" "$T/bin/sound_test"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
@@ -129,6 +142,7 @@ done
 if [ -z "$SHARE" ] && [ -d "$OBJ/ssh-keys" ] && [ -f "$T/bin/dropbear" ]; then
 	mkdir -p "$T/etc/ssh"
 	cp "$OBJ/ssh-keys/authorized_keys" "$OBJ/ssh-keys/dropbear_ed25519_host_key" "$T/etc/ssh/"
+	chmod 755 "$T" "$T/etc"
 	chmod 700 "$T/etc/ssh"
 	chmod 600 "$T/etc/ssh/"*
 	echo "  ssh: the server, its shell and this machine's keys"
@@ -180,6 +194,7 @@ cp "$IOS/var.skel" "$T/etc/var.skel"
 # another. A volume smaller than the stretch works, and Settings shows it as the phone's free space.
 MKAPFS=${MKAPFS:-$(command -v mkapfs || echo mkapfs)}
 board_dts="$IOS_REPO/arch/arm64/boot/dts/${BOARD:-none}/board.dts"
+VAR_BLOCKS=${VAR_BLOCKS:-${VAR_APFS_BLOCKS:-}}
 if [ -z "${VAR_BLOCKS:-}" ] && [ -f "$board_dts" ]; then
 	first=$(sed -n 's/.*first-lba = <\([0-9]*\)>.*/\1/p' "$board_dts")
 	last=$(sed -n 's/.*last-lba = <\([0-9]*\)>.*/\1/p' "$board_dts")
@@ -219,6 +234,9 @@ printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\
 	printf 'f\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $owner $owner "$f" "$f"
 done >> "$T/etc/var.skel"
 printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
+if [ -f "$T/etc/ssh/authorized_keys" ]; then
+	printf 'd\t700\t0\t0\t/private/var/root\nd\t700\t0\t0\t/private/var/root/.ssh\nf\t600\t0\t0\t/private/var/root/.ssh/authorized_keys\t/etc/ssh/authorized_keys\n' >> "$T/etc/var.skel"
+fi
 # darwin-metal's cache of compiled stages (DarwinMetalCA.m: HM_CACHE_DIR), written by every process that draws with
 # the GPU, kept across boots by var_store. The plug-in's own mkdir fails in the window server, which may not write in
 # /private/var/db: without this line its cache went to /var/tmp, empty at every boot, and backboardd compiled its 200
@@ -238,8 +256,11 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /darwin/lib/libdarwin-statusbar.dylib @apps
 /darwin/lib/libdarwin-tweaks.dylib Preferences
 /darwin/lib/libdarwin-app.dylib Sileo
+/darwin/lib/libdarwin-mictuning.dylib audiomxd mediaserverd
 /darwin/lib/libdarwin-mad.dylib mobileactivationd
+/darwin/lib/libdarwin-wifid.dylib wifid
 /darwin/lib/libdarwin-setup.dylib Setup
+/darwin/lib/libdarwin-lsreg.dylib uicache trollstorehelper TrollStoreLite
 CONF
 # (libdarwin-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libdarwin-app: what killed Sileo, the prefix's application. As on 16.5.)
@@ -271,9 +292,43 @@ else
 fi
 # the audio server's output device (inj26.sh): arm64e, in place of 16.5's arm64 one, which the audio server cannot load;
 # the system image links /System/Library/Audio/Plug-Ins/HAL/DarwinAudio.driver to it (mkimage26.py)
-mkdir -p "$T/lib/DarwinAudio.driver"
+mkdir -p "$T/lib/DarwinAudio.driver" "$T/hal"
 cp "$OBJ/DarwinAudio" "$T/lib/DarwinAudio.driver/DarwinAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/DarwinAudio.driver/Info.plist"
+ln -s /darwin/lib/DarwinAudio.driver "$T/hal/DarwinAudio.driver"
+if [ -d "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver" ]; then
+	cp -R "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver" "$T/lib/AirPlayHalogen.driver"
+	pac_strip "$T/lib/AirPlayHalogen.driver/AirPlayHalogen"
+	ln -s /darwin/lib/AirPlayHalogen.driver "$T/hal/AirPlayHalogen.driver"
+fi
+if [ -d "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" ]; then
+	cp -R "$IOS/rootfs/System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver" "$T/lib/BTAudioHALPlugin.driver"
+	pac_strip "$T/lib/BTAudioHALPlugin.driver/BTAudioHALPlugin"
+	ln -s /darwin/lib/BTAudioHALPlugin.driver "$T/hal/BTAudioHALPlugin.driver"
+fi
+# Bypassed copies of the device's microphone DSP .austrip files (redirected at open/stat by libdarwin-mictuning.dylib)
+if compgen -G "$IOS/rootfs/Library/Audio/Tunings/*/VAD" > /dev/null; then
+	mkdir -p "$T/tunings"
+	python3 - "$T/tunings" "$IOS"/rootfs/Library/Audio/Tunings/*/VAD <<'PY'
+import glob, os, plistlib, sys
+dst_dir = sys.argv[1]
+count = 0
+for src_dir in sorted(sys.argv[2:]):
+    if not os.path.isdir(src_dir):
+        continue
+    for src in sorted(glob.glob(os.path.join(src_dir, '*_mic_*.austrip'))):
+        d = plistlib.load(open(src, 'rb'))
+        for strip in d.get('strips', []):
+            if isinstance(strip, dict):
+                for eff in strip.get('effects', []):
+                    if isinstance(eff, dict):
+                        eff['bypass'] = 1
+        out = os.path.join(dst_dir, os.path.basename(src))
+        plistlib.dump(d, open(out, 'wb'), fmt=plistlib.FMT_BINARY)
+        count += 1
+print(f"  tunings: {count} bypassed mic .austrip files")
+PY
+fi
 # Arcturus Engine plug-in (darwin/userland/arcturus.sh): installed as /darwin/lib/ArcturusEngine.bundle, with
 # DarwinMetal.bundle symlinked to it so flashed system images (/System/Library/Extensions/DarwinMetal.bundle)
 # resolve directly to ArcturusEngine.
@@ -348,7 +403,25 @@ done
 # (airplayd stays: it died as it started for want of its audio plug-in, AirPlayHalogen.driver, which the system
 # image now has (select-system.py AUDIO); without the job audiomxd looked its service up in a loop, a core and a
 # half of audiomxd and launchd busy for nothing whenever anything looked for AirPlay routes.)
-for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices; do
+for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices \
+	com.apple.contextstored com.apple.ospredictiond \
+	com.apple.coreduetd com.apple.suggestd com.apple.siriknowledged \
+	com.apple.modelcatalogd com.apple.modelmanagerd com.apple.visualintelligenced \
+	com.apple.intelligenceflowd com.apple.intelligencecontextd com.apple.intelligenceplatformd \
+	com.apple.intelligencetasksd com.apple.callintelligenced com.apple.fitnessintelligenced \
+	com.apple.servicesintelligenced com.apple.spotlightknowledged \
+	com.apple.spotlightknowledged.updater com.apple.parsecd com.apple.triald \
+	com.apple.milod com.apple.sirittsd \
+	com.apple.analyticsagent com.apple.audioanalyticsd com.apple.ecosystemanalyticsd \
+	com.apple.geoanalyticsd com.apple.inputanalyticsd com.apple.cloudtelemetryd \
+	com.apple.hangtelemetryd com.apple.libsqlite3.dbtelemetryd com.apple.usbctelemetryd \
+	com.apple.rtcreportingd com.apple.diagnosticspushd com.apple.logd_reporter \
+	com.apple.signpost.signpost_reporter com.apple.systemstats.microstackshot_periodic \
+	com.apple.proactiveeventtrackerd com.apple.ap.adprivacyd \
+	com.apple.telephonyutilities.callservicesd com.apple.callverificationd \
+	com.apple.voicemail.vmd com.apple.safetyalertsd com.apple.sosd \
+	com.apple.imagent com.apple.communicationtrustd com.apple.transparencyd \
+	com.apple.StatusKitAgent; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
@@ -388,6 +461,18 @@ for name in com.apple.imdsmsrecordstore.plist ByHost/com.apple.imdsmsrecordstore
 	rel=mobile/Library/Preferences/$name
 	printf 'f\t600\t501\t501\t/private/var/%s\t/var/%s\n' "$rel" "$rel"
 done >> "$T/etc/var.skel"
+# Default system language: Simplified Chinese (avoids respringing via Settings -> Language, where SpringBoard
+# blocks on chronod cachedExtensionsWithOptions: after com.apple.language.changed).
+mkdir -p "$T/var/preferences"
+python3 - "$T/var/mobile/Library/Preferences/.GlobalPreferences.plist" "$T/var/preferences/.GlobalPreferences.plist" <<'PY'
+import plistlib, sys
+prefs = {'AppleLanguages': ['zh-Hans-CN', 'en'], 'AppleLocale': 'zh_CN'}
+for path in sys.argv[1:]:
+    with open(path, 'wb') as f:
+        plistlib.dump(prefs, f, fmt=plistlib.FMT_BINARY)
+PY
+printf 'f\t644\t501\t501\t/private/var/mobile/Library/Preferences/.GlobalPreferences.plist\t/var/mobile/Library/Preferences/.GlobalPreferences.plist\n' >> "$T/etc/var.skel"
+printf 'f\t644\t0\t0\t/private/var/preferences/.GlobalPreferences.plist\t/var/preferences/.GlobalPreferences.plist\n' >> "$T/etc/var.skel"
 # APPSTORED_NO_MIGRATION=1: appstored says "[Migrate] [Daemon] Migrations needed" at every launch and
 # then "Attempting to load bag"; two of its own Swift jobs then deadlock on one of its own unfair locks
 # (measured: two threads in __os_unfair_lock_lock_slow whose frames land inside appstored itself), and
@@ -627,6 +712,7 @@ cat > $T/etc/rc.jobs <<'EOF'
 /bin/ps -A
 # (with wifi=1: en0 configured by configd's own Wi-Fi service, or else DHCP asked for it; without, nothing)
 /darwin/bin/net_test wifi
+/darwin/bin/loc_enable
 /darwin/bin/net_test waitaddr en0 60
 /bin/ps -A
 /darwin/bin/net_test waitaddr en0 60
@@ -643,7 +729,59 @@ fi
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+cat > $T/etc/fix-var.sh <<'EOF'
+#!/var/jb/bin/sh
+export PATH=/var/jb/bin:/var/jb/usr/bin:/bin:/usr/bin:/sbin:/usr/sbin
+if [ ! -f /private/var/.darwin-prb-cleaned-v1 ]; then
+	rm -rf "/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore"
+	touch /private/var/.darwin-prb-cleaned-v1
+	sync
+	echo "fix-var: cleaned corrupted PRBPosterExtensionDataStore"
+fi
+if [ -f /darwin/var/darwin-store.conf ]; then
+	cp -f /darwin/var/darwin-store.conf /private/var/darwin-store.conf
+	chmod 644 /private/var/darwin-store.conf
+fi
+if [ -f /jb/usr/bin/uicache ] && [ ! -u /private/var/jb/usr/bin/uicache ]; then
+	rm -f /private/var/jb/usr/bin/uicache
+	cp /jb/usr/bin/uicache /private/var/jb/usr/bin/uicache
+	chown 0:0 /private/var/jb/usr/bin/uicache
+	chmod 4755 /private/var/jb/usr/bin/uicache
+fi
+if [ -d /private/var/jb ]; then
+	[ -L /private/var/jb/Applications ] && rm -f /private/var/jb/Applications
+	if [ -d /private/var/jb/Applications.persist ]; then
+		if [ ! -e /private/var/jb/Applications ]; then
+			mv /private/var/jb/Applications.persist /private/var/jb/Applications
+		else
+			for app in /private/var/jb/Applications.persist/*.app; do
+				[ -d "$app" ] && rm -rf "/private/var/jb/Applications/$(basename "$app")" && mv -f "$app" /private/var/jb/Applications/
+			done
+			rm -rf /private/var/jb/Applications.persist
+		fi
+	fi
+	mkdir -p /private/var/jb/Applications
+fi
+if [ -x /var/jb/usr/bin/ldid ]; then
+	for bin in /var/jb/usr/bin/uicache /var/jb/Applications/TrollStoreLite.app/trollstorehelper; do
+		if [ -x "$bin" ] && ! /var/jb/usr/bin/ldid -e "$bin" 2>/dev/null | grep -q "can-register-install-results"; then
+			/var/jb/usr/bin/ldid -e "$bin" > /tmp/uicache.ent 2>/dev/null
+			if grep -q "<dict>" /tmp/uicache.ent; then
+				sed 's|<dict>|<dict><key>com.apple.private.coreservices.can-register-install-results</key><true/><key>com.apple.private.coreservices.can-perform-rebuild-registration</key><true/><key>com.apple.private.coreservices.can-send-install-notifications</key><true/><key>com.apple.private.coreservices.lsaw</key><true/><key>com.apple.private.installcoordinationd.daemon</key><true/>|' /tmp/uicache.ent > /tmp/uicache.ent.new
+				cp "$bin" /tmp/uicache.patched
+				if /var/jb/usr/bin/ldid -S/tmp/uicache.ent.new /tmp/uicache.patched 2>/dev/null; then
+					mv -f /tmp/uicache.patched "$bin"
+					chown 0:0 "$bin"
+					chmod 4755 "$bin"
+					echo "fix-var: added iOS 27 CoreServices registration entitlements to $bin"
+				fi
+			fi
+			rm -f /tmp/uicache.ent /tmp/uicache.ent.new /tmp/uicache.patched
+		fi
+	done
+fi
+EOF
+{ echo "/var/jb/bin/sh /darwin/etc/fix-var.sh"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.
@@ -667,7 +805,7 @@ ls -la "$IOS/root26-darwin.apfs"
 # flash_root), and it stays under that one's /private/preboot.
 F=$IOS/flashboot-tree
 rm -rf "$F"
-mkdir -p "$F/sbin" "$F/darwin" "$F/dev" "$F/flash"
+mkdir -p "$F/sbin" "$F/darwin" "$F/dev" "$F/flash" "$F/jb-apps"
 cp "$OBJ/stage0" "$F/sbin/launchd"
 python3 "$IOS_REPO/tools/apfs/mkapfs.py" -o "$IOS/flashboot.apfs" Boot="$F" | tail -1
 # (said again last: the warning above scrolls by in the middle of the build, and an image without the GPU's firmware

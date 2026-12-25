@@ -12,6 +12,7 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -23,6 +24,7 @@
 #include <unistd.h>
 
 typedef struct { double x, y, w, h; } rect;
+typedef struct { double a, b, c, d, tx, ty; } affine;
 
 static void
 say(const char *format, ...)
@@ -63,6 +65,42 @@ is_preview(id layer)
 	return false;
 }
 
+static void
+apply_aspect_transform(id sub, rect bounds)
+{
+	static int told;
+	SEL get_t = sel_registerName("affineTransform");
+	SEL set_t = sel_registerName("setAffineTransform:");
+	double sy;
+	affine cur, want;
+
+	if (!usable(bounds) || bounds.h <= 0) {
+		return;
+	}
+	/* Sensor buffer is 4:3 (3:4 once turned portrait), stretched into bounds (e.g. 414x896); squash Y to 3:4. */
+	sy = (bounds.w * 4.0 / 3.0) / bounds.h;
+	if (sy > 0.99 && sy < 1.01) {
+		return;
+	}
+	cur = ((affine (*)(id, SEL))objc_msgSend)(sub, get_t);
+	double sx = fabs(cur.a) > 0.05 ? cur.a : 1.0;
+	double sign_y = cur.d < 0 ? -1.0 : 1.0;
+	double want_d = sign_y * fabs(sx) * sy;
+
+	if (fabs(cur.d - want_d) < 0.001 && fabs(cur.a - sx) < 0.001) {
+		return;
+	}
+	want = cur;
+	want.a = sx;
+	want.d = want_d;
+	((void (*)(id, SEL, affine))objc_msgSend)(sub, set_t, want);
+	if (told < 6) {
+		told++;
+		say("darwin: Camera: the preview sublayer %p gets affineTransform a=%.4f d=%.4f->%.4f (%gx%g -> %gx%g)\n",
+		    sub, sx, cur.d, want_d, bounds.w, bounds.h, bounds.w, bounds.w * 4.0 / 3.0);
+	}
+}
+
 static bool
 fix(id self, rect *r, const char *what)
 {
@@ -87,6 +125,7 @@ fix(id self, rect *r, const char *what)
 		    r->x, r->y, r->w, r->h, bounds.w, bounds.h);
 	}
 	*r = bounds;
+	apply_aspect_transform(self, bounds);
 	return true;
 }
 
@@ -128,16 +167,19 @@ fix_sublayers(id self)
 		rect b = ((rect (*)(id, SEL))objc_msgSend)(sub, sel_registerName("bounds"));
 		struct { double x, y; } centre = { bounds.x + bounds.w / 2, bounds.y + bounds.h / 2 };
 
-		if (usable(b)) {
-			continue;
+		if (!usable(b)) {
+			if (told < 3) {
+				rect fr = ((rect (*)(id, SEL))objc_msgSend)(self, sel_registerName("frame"));
+
+				told++;
+				say("darwin: Camera: the preview's sublayer %s had bounds %g,%g %gx%g at layout (preview frame %g,%g %gx%g): "
+				    "the preview's %gx%g instead\n", object_getClassName(sub), b.x, b.y, b.w, b.h,
+				    fr.x, fr.y, fr.w, fr.h, bounds.w, bounds.h);
+			}
+			original_set_bounds(sub, sel_registerName("setBounds:"), (rect){ 0, 0, bounds.w, bounds.h });
+			((void (*)(id, SEL, typeof(centre)))objc_msgSend)(sub, sel_registerName("setPosition:"), centre);
 		}
-		if (told < 3) {
-			told++;
-			say("darwin: Camera: the preview's sublayer %s had bounds %g,%g %gx%g at layout: the preview's %gx%g instead\n",
-			    object_getClassName(sub), b.x, b.y, b.w, b.h, bounds.w, bounds.h);
-		}
-		original_set_bounds(sub, sel_registerName("setBounds:"), (rect){ 0, 0, bounds.w, bounds.h });
-		((void (*)(id, SEL, typeof(centre)))objc_msgSend)(sub, sel_registerName("setPosition:"), centre);
+		apply_aspect_transform(sub, bounds);
 	}
 }
 
@@ -216,6 +258,159 @@ hook_layout(void)
 	}
 }
 
+static double (*original_fmt_max_zoom)(id, SEL);
+static double (*original_dev_max_zoom)(id, SEL);
+static double (*original_cap_max_zoom)(id, SEL, long, long, long, long, bool);
+static double (*original_default_zoom)(id, SEL, id, long);
+static bool (*original_apply_continuous_zoom)(id, SEL, long, long, long, long, bool, id *, id *);
+static int camera_ui_hooked;
+
+static inline bool
+is_back_cam_device(long device)
+{
+	return device == 0 || (device >= 2 && device <= 7);
+}
+
+static inline bool
+is_continuous_zoom_mode(long mode)
+{
+	return mode == 0 || mode == 1 || mode == 2 || mode == 4;
+}
+
+static double
+hooked_fmt_max_zoom(id self, SEL sel)
+{
+	double z = original_fmt_max_zoom(self, sel);
+
+	/* Keep Back formats (video >= 3x, photo >= 5x) up to 30x (15x display with 0.5x base). */
+	return (z >= 2.9 && z < 30.0) ? 30.0 : z;
+}
+
+static double
+hooked_dev_max_zoom(id self, SEL sel)
+{
+	double z = original_dev_max_zoom(self, sel);
+	SEL pos_sel = sel_registerName("position");
+	long pos = ((bool (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), pos_sel)
+	    ? ((long (*)(id, SEL))objc_msgSend)(self, pos_sel) : 0;
+
+	return (pos == 1 && z < 30.0) ? 30.0 : z;
+}
+
+static double
+hooked_cap_max_zoom(id self, SEL sel, long mode, long device, long video_cfg, long stab, bool resolve)
+{
+	double z = original_cap_max_zoom(self, sel, mode, device, video_cfg, stab, resolve);
+
+	if (is_back_cam_device(device) && is_continuous_zoom_mode(mode) && z >= 2.9 && z < 30.0)
+		return 30.0;
+	return z;
+}
+
+static id
+make_double_array(const double *vals, long n)
+{
+	Class num_cls = objc_getClass("NSNumber");
+	Class arr_cls = objc_getClass("NSArray");
+	SEL num_sel = sel_registerName("numberWithDouble:");
+	SEL arr_sel = sel_registerName("arrayWithObjects:count:");
+	id objs[8];
+
+	if (num_cls == Nil || arr_cls == Nil || n <= 0 || n > 8)
+		return nil;
+	for (long i = 0; i < n; i++)
+		objs[i] = ((id (*)(Class, SEL, double))objc_msgSend)(num_cls, num_sel, vals[i]);
+	return ((id (*)(Class, SEL, const id *, long))objc_msgSend)(arr_cls, arr_sel, objs, n);
+}
+
+static bool
+hooked_apply_continuous_zoom(id self, SEL sel, long mode, long device,
+    long video_cfg, long stab, bool multi_cam, id *out_zooms, id *out_displays)
+{
+	bool orig = original_apply_continuous_zoom(self, sel, mode, device,
+	    video_cfg, stab, multi_cam, out_zooms, out_displays);
+
+	if (is_back_cam_device(device) && is_continuous_zoom_mode(mode)) {
+		static const double k_zooms[4] = { 1.0, 2.0, 6.4, 30.0 };
+		static const double k_disps[4] = { 0.5, 1.0, 3.2, 15.0 };
+		id z = make_double_array(k_zooms, 4);
+		id d = make_double_array(k_disps, 4);
+
+		if (z != nil && d != nil) {
+			if (out_zooms != NULL)
+				*out_zooms = z;
+			if (out_displays != NULL)
+				*out_displays = d;
+			return true;
+		}
+	}
+	return orig;
+}
+
+static double
+hooked_default_zoom(id self, SEL sel, id graph_cfg, long orientation)
+{
+	double z = original_default_zoom(self, sel, graph_cfg, orientation);
+	long mode = graph_cfg != nil ? ((long (*)(id, SEL))objc_msgSend)(graph_cfg, sel_registerName("mode")) : -1;
+	long dev = graph_cfg != nil ? ((long (*)(id, SEL))objc_msgSend)(graph_cfg, sel_registerName("device")) : -1;
+
+	if (is_back_cam_device(dev) && is_continuous_zoom_mode(mode))
+		return 2.0;
+	return z;
+}
+
+static void
+hook_camera_ui_once(void)
+{
+	Class zu = objc_getClass("CAMZoomControlUtilities");
+	Class cap = objc_getClass("CAMCaptureCapabilities");
+	Class vf = objc_getClass("CAMViewfinderViewController");
+	Class fmt = objc_getClass("AVCaptureDeviceFormat");
+	Class dev = objc_getClass("AVCaptureFigVideoDevice");
+	Method m;
+
+	if (camera_ui_hooked || zu == Nil)
+		return;
+	camera_ui_hooked = 1;
+	if (fmt != Nil) {
+		m = class_getInstanceMethod(fmt, sel_registerName("videoMaxZoomFactor"));
+		if (m != NULL)
+			original_fmt_max_zoom = (double (*)(id, SEL))method_setImplementation(m, (IMP)hooked_fmt_max_zoom);
+	}
+	if (dev != Nil) {
+		m = class_getInstanceMethod(dev, sel_registerName("maxAvailableVideoZoomFactor"));
+		if (m != NULL)
+			original_dev_max_zoom = (double (*)(id, SEL))method_setImplementation(m, (IMP)hooked_dev_max_zoom);
+	}
+	if (cap != Nil) {
+		m = class_getInstanceMethod(cap,
+		    sel_registerName("maximumZoomFactorForMode:device:videoConfiguration:videoStabilizationStrength:shouldResolveDevice:"));
+		if (m != NULL)
+			original_cap_max_zoom = (double (*)(id, SEL, long, long, long, long, bool))
+			    method_setImplementation(m, (IMP)hooked_cap_max_zoom);
+	}
+	if (vf != Nil) {
+		m = class_getInstanceMethod(vf,
+		    sel_registerName("_defaultZoomFactorForGraphConfiguration:captureOrientation:"));
+		if (m != NULL)
+			original_default_zoom = (double (*)(id, SEL, id, long))
+			    method_setImplementation(m, (IMP)hooked_default_zoom);
+	}
+	m = class_getClassMethod(zu,
+	    sel_registerName("shouldApplyContinuousZoomForMode:device:videoConfiguration:videoStabilizationStrength:frontRearSimultaneousVideoEnabled:zoomFactors:displayZoomFactors:"));
+	if (m != NULL)
+		original_apply_continuous_zoom = (bool (*)(id, SEL, long, long, long, long, bool, id *, id *))
+		    method_setImplementation(m, (IMP)hooked_apply_continuous_zoom);
+}
+
+static void
+on_image_added(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	hook_camera_ui_once();
+}
+
 __attribute__((constructor))
 static void
 camera_app_init(void)
@@ -237,5 +432,8 @@ camera_app_init(void)
 	original_set_bounds = (void (*)(id, SEL, rect))method_setImplementation(bounds, (IMP)set_bounds);
 	original_set_frame = (void (*)(id, SEL, rect))method_setImplementation(frame, (IMP)set_frame);
 	hook_layout();
+	hook_camera_ui_once();
+	if (!camera_ui_hooked)
+		_dyld_register_func_for_add_image(on_image_added);
 	say("darwin: Camera: a sublayer of the preview layer without a size takes the preview's\n");
 }

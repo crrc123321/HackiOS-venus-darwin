@@ -441,6 +441,7 @@ struct output {
 	unsigned        held_next;
 	bool            said_pool;
 	bool            said_lock;
+	CMBaseObjectRef obj;            /* owning object (unretained back-pointer for still_queue lifetime) */
 };
 
 static void let_go(struct output *out);
@@ -448,7 +449,7 @@ static void let_go(struct output *out);
 #define OUTPUTS 3
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
 
-#define MAX_ZOOM        16              /* (the most the iPhone X's wide camera zooms digitally) */
+#define MAX_ZOOM        30              /* (up to 15x display zoom when 1x sits at ZoomFactor 2.0) */
 
 /*
  * The device's cameras, a stream each, as the iPhone X's are in CMCapture's D22/AVCaptureSession.plist
@@ -508,6 +509,18 @@ sensor_of(const struct camera *camera, const struct darwin_camera_frame *head)
 	return camera->front && head->darwin_front != DARWIN_CAMERA_NONE ? head->darwin_front : head->darwin_back;
 }
 
+static uint32_t
+back_ultra_of(const struct darwin_camera_frame *head)
+{
+	return head->darwin_ultra_p1 != 0 ? (uint32_t)(head->darwin_ultra_p1 - 1) : DARWIN_CAMERA_NONE;
+}
+
+static uint32_t
+back_macro_of(const struct darwin_camera_frame *head)
+{
+	return head->darwin_macro_p1 != 0 ? (uint32_t)(head->darwin_macro_p1 - 1) : DARWIN_CAMERA_NONE;
+}
+
 struct stream {
 	CFArrayRef      formats;
 	CFDictionaryRef supported;
@@ -535,12 +548,64 @@ struct stream {
 	int             torch;
 	uint64_t        frames, stills_given;
 	uint32_t        stills_pending;         /* photographs on their own queue, not made yet (still_queue) */
+	CMBaseObjectRef obj;                    /* owning CMBaseObjectRef (stream_create) */
 };
 
 static struct stream *
 stream_of(CMBaseObjectRef o)
 {
 	return derived_storage(o);
+}
+
+static bool
+is_stream_sensor(const struct stream *s, const struct darwin_camera_frame *head, uint32_t sensor)
+{
+	if (s->camera->front) {
+		return sensor == sensor_of(s->camera, head);
+	}
+	return sensor == head->darwin_back ||
+	    (back_ultra_of(head) != DARWIN_CAMERA_NONE && sensor == back_ultra_of(head)) ||
+	    (back_macro_of(head) != DARWIN_CAMERA_NONE && sensor == back_macro_of(head));
+}
+
+/*
+ * Desired physical sensor and ISP crop factor for the requested ZoomFactor.
+ * When an ultra-wide lens is advertised (D431 0.5x/1x/2x dial), ZoomFactor 1.0 = 0.5x and 2.0 = 1.0x:
+ *   - < 1.0x uses ultra-wide (no crop at 0.5x);
+ *   - 3.2x (3.15x..3.35x) uses telemacro if present (no crop);
+ *   - everything else >= 1.0x uses wide S5KHMX with normalized digital crop (1.0x at UI 1x).
+ */
+static void
+back_zoom_plan(const struct stream *s, float req_zoom, uint64_t local_frames, const struct darwin_camera_frame *f,
+    uint32_t *want_sensor, float *isp_zoom)
+{
+	uint32_t wide = f->darwin_back;
+	uint32_t ultra = back_ultra_of(f);
+	uint32_t macro = back_macro_of(f);
+
+	if (s->camera->front || ultra == DARWIN_CAMERA_NONE) {
+		*want_sensor = sensor_of(s->camera, f);
+		*isp_zoom = s->zoom;
+		return;
+	}
+	float disp = req_zoom * 0.5f;
+
+	if (local_frames < 10) {
+		*want_sensor = wide;
+	} else if (disp < 0.98f) {
+		*want_sensor = ultra;
+	} else if (macro != DARWIN_CAMERA_NONE && disp >= 3.15f && disp <= 3.35f) {
+		*want_sensor = macro;
+	} else {
+		*want_sensor = wide;
+	}
+	if (f->sensor == ultra) {
+		*isp_zoom = req_zoom < 1.0f ? 1.0f : req_zoom;
+	} else if (f->sensor == macro) {
+		*isp_zoom = 1.0f;
+	} else {
+		*isp_zoom = disp < 1.0f ? 1.0f : disp;
+	}
 }
 
 static int
@@ -666,7 +731,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "MaxZoomFactor")) {
 		value = number_f(MAX_ZOOM);
 	} else if (key_is(key, "ZoomFactor")) {
-		value = number_f(s->zoom);
+		value = number_f(s->zoom_asked > 0 ? s->zoom_asked : s->zoom);
 	} else if (key_is(key, "SupportedColorSpaces")) {
 		CFNumberRef srgb = number_i(0);
 
@@ -787,6 +852,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		 * NaN: 1, not a NaN crop) */
 		double base = s->camera->base_zoom > 0 ? s->camera->base_zoom : 1;
 
+		zoom = !(zoom >= 1) ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
 		s->zoom_asked = (float)zoom;
 		zoom = zoom / base;
 		zoom = !(zoom >= 1) ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
@@ -1088,12 +1154,12 @@ frame_metadata(const struct isp *isp, const struct darwin_camera_frame *f, const
 	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
 	 * and would make up the rest of what was asked for itself; without it, a zoomed preview stood still.
 	 */
-	/* (in the units it asked in: the sensor's zoom times the camera's base, or what it asked when that was less) */
+	/* (in the units it asked in: keep the requested zoom so stale in-flight ISP frames do not bounce the dial) */
 	{
 		double base = st_of != NULL && st_of->camera->base_zoom > 0 ? st_of->camera->base_zoom : 1, asked = st_of != NULL ? st_of->zoom_asked : 0;
-		double applied = isp->zoom * base;
+		double applied = asked > 0 ? asked : isp->zoom * base;
 
-		md_put(m, MD_ZOOM, number_f(asked > 0 && asked < applied ? asked : applied));
+		md_put(m, MD_ZOOM, number_f(applied));
 	}
 	return m;
 }
@@ -1117,6 +1183,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
     CFDictionaryRef metadata, pthread_mutex_t *lock, dispatch_qos_class_t qos)
 {
 	CVPixelBufferRef pb = NULL;
+	const char *name;
+	bool is_still;
 	uint32_t pf, width, height;
 
 	/*
@@ -1126,21 +1194,30 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	if (lock != NULL) {
 		pthread_mutex_lock(lock);
 		pb = s->graph_running && out->handler != NULL && out->config != NULL ? output_buffer(out) : NULL;
+		name = out->name;
 		pthread_mutex_unlock(lock);
 	} else {
 		pb = output_buffer(out);
+		name = out->name;
 	}
 	if (pb == NULL) {
 		return false;
 	}
+	is_still = strcmp(name, "StillImage") == 0;
 	pf = CVPixelBufferGetPixelFormatType(pb);
 	width = (uint32_t)CVPixelBufferGetWidth(pb);
 	height = (uint32_t)CVPixelBufferGetHeight(pb);
 	if (width == 0 || height == 0 || (pf != PF_420F && pf != PF_420V && pf != PF_BGRA)) {
+		if (lock != NULL) {
+			pthread_mutex_lock(lock);
+		}
 		if (out->delivered == 0 && out->said_shape == false) {
 			out->said_shape = true;
-			say("%s: %ux%u %c%c%c%c buffers are not for this ISP", out->name, width, height, pf >> 24, pf >> 16 & 255,
+			say("%s: %ux%u %c%c%c%c buffers are not for this ISP", name, width, height, pf >> 24, pf >> 16 & 255,
 			    pf >> 8 & 255, pf & 255);
+		}
+		if (lock != NULL) {
+			pthread_mutex_unlock(lock);
 		}
 		CVPixelBufferRelease(pb);
 		return false;
@@ -1153,10 +1230,16 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	bool locked = CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess;
 
 	if (!locked || !planes_drawable(pb, pf, width, height)) {
+		if (lock != NULL) {
+			pthread_mutex_lock(lock);
+		}
 		if (!out->said_lock) {
 			out->said_lock = true;
-			say("%s: a %ux%u buffer %s: frames not given to it", out->name, width, height,
+			say("%s: a %ux%u buffer %s: frames not given to it", name, width, height,
 			    locked ? "with a plane missing or too small" : "that cannot be locked");
+		}
+		if (lock != NULL) {
+			pthread_mutex_unlock(lock);
 		}
 		if (locked) {
 			CVPixelBufferUnlockBaseAddress(pb, 0);
@@ -1165,7 +1248,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return false;
 	}
 
-	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
+	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, is_still && pf != PF_BGRA };
 	uint64_t began = mach_absolute_time();
 
 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(qos, 0), &job, render_piece);
@@ -1182,7 +1265,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 
 		if (waited == 0 && !told) {
 			told = 1;
-			say("%s: dispatch_apply came back with %u of %u pieces done: the rest waited for", out->name,
+			say("%s: dispatch_apply came back with %u of %u pieces done: the rest waited for", name,
 			    __atomic_load_n(&job.done, __ATOMIC_ACQUIRE), job.pieces);
 		}
 		usleep(200);
@@ -1198,7 +1281,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		if (tb.denom == 0) {
 			mach_timebase_info(&tb);
 		}
-		say("%s: %ux%u made of every pixel in %.0f ms", out->name, width, height,
+		say("%s: %ux%u made of every pixel in %.0f ms", name, width, height,
 		    (double)(mach_absolute_time() - began) * tb.numer / tb.denom / 1e6);
 	}
 	CVPixelBufferUnlockBaseAddress(pb, 0);
@@ -1215,47 +1298,50 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	}
 
 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
+	bool sent = true;
 
 	if (lock != NULL) {
 		pthread_mutex_lock(lock);
-		if (s->graph_running && out->handler != NULL) {
-			((pixel_buffer_handler)out->handler)(pb, pts);
-		}
-		pthread_mutex_unlock(lock);
-	} else {
-		((pixel_buffer_handler)out->handler)(pb, pts);
+		sent = s->graph_running && out->handler != NULL;
 	}
-	/*
-	 * The moving picture's buffers are kept for HELD frames after they are given. The preview's pool
-	 * would otherwise hand a buffer straight back -- the graph lets go of it as soon as it has passed
-	 * it on -- while it is still on its way to the screen (the preview sink, Camera.app's image queue,
-	 * the window server copying it), and the next frame drawn into it showed as bands of two frames,
-	 * torn across. Kept, they make the pool take others. (One kept was not enough.)
-	 */
-	if (strcmp(out->name, "StillImage") != 0) {
-		if (out->held[out->held_next] != NULL) {
-			CVPixelBufferRelease(out->held[out->held_next]);
+	if (sent) {
+		((pixel_buffer_handler)out->handler)(pb, pts);
+		/*
+		 * The moving picture's buffers are kept for HELD frames after they are given. The preview's pool
+		 * would otherwise hand a buffer straight back -- the graph lets go of it as soon as it has passed
+		 * it on -- while it is still on its way to the screen (the preview sink, Camera.app's image queue,
+		 * the window server copying it), and the next frame drawn into it showed as bands of two frames,
+		 * torn across. Kept, they make the pool take others. (One kept was not enough.)
+		 */
+		if (!is_still) {
+			if (out->held[out->held_next] != NULL) {
+				CVPixelBufferRelease(out->held[out->held_next]);
+			}
+			out->held[out->held_next] = pb;
+			out->held_next = (out->held_next + 1) % HELD;
+		} else {
+			CVPixelBufferRelease(pb);
 		}
-		out->held[out->held_next] = pb;
-		out->held_next = (out->held_next + 1) % HELD;
+		if (out->delivered++ == 0) {
+			say("%s: the first picture given (%ux%u %c%c%c%c)", name, width, height, pf >> 24, pf >> 16 & 255,
+			    pf >> 8 & 255, pf & 255);
+		}
 	} else {
 		CVPixelBufferRelease(pb);
 	}
-	if (out->delivered++ == 0) {
-		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
-		    pf >> 8 & 255, pf & 255);
+	if (lock != NULL) {
+		pthread_mutex_unlock(lock);
 	}
-	return true;
+	return sent;
 }
 
 /*
- * A photograph made on a queue of its own: the whole sensor, every pixel demosaiced, 4224x2376 in some 225 ms -- made
- * on the frames' thread it held them up for that long, seven frames of the preview lost at every photograph, and its
- * pieces took the big cores from the preview's for the seconds after (28.11). Here the frame's raw words are copied and
- * the photograph made at utility QoS, the frames going on: 5 of some 92 frames lost in the 3 s after the shutter, where
- * at user-initiated (the photograph in 0.45-0.9 s rather than 1-2.9) it was 12 and 24; the stream's stop waits for it.
+ * A photograph made on a queue of its own: the whole sensor, every pixel demosaiced, 4224x2376 -- made on the
+ * frames' thread it held them up; run at user-initiated QoS on its own serial queue while holding a retain on
+ * the stream object so preview frames keep running and a stop/finalize never frees the stream mid-render.
  */
 struct still_job {
+	CMBaseObjectRef obj;
 	struct stream *s;
 	struct output *out;
 	struct isp isp;
@@ -1269,13 +1355,17 @@ still_work(void *context)
 {
 	struct still_job *j = context;
 
-	deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY);
-	say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
+	if (deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_USER_INITIATED)) {
+		say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
+	}
 	free(j->raw);
 	if (j->metadata != NULL) {
 		CFRelease(j->metadata);
 	}
 	__atomic_sub_fetch(&j->s->stills_pending, 1, __ATOMIC_RELEASE);
+	if (j->obj != NULL) {
+		CFRelease(j->obj);
+	}
 	free(j);
 }
 
@@ -1290,13 +1380,14 @@ still_queue(struct stream *s, struct output *out, const struct isp *isp, const s
 	struct still_job *j = calloc(1, sizeof(*j));
 
 	dispatch_once(&once, ^{
-		q = dispatch_queue_create("darwin-camera-still", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+		q = dispatch_queue_create("darwin-camera-still", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
 	});
 	if (j == NULL || q == NULL || (j->raw = malloc(bytes)) == NULL) {
 		free(j);
 		return false;
 	}
 	memcpy(j->raw, raw, bytes);
+	j->obj = s->obj != NULL ? (CMBaseObjectRef)CFRetain(s->obj) : NULL;
 	j->s = s;
 	j->out = out;
 	j->isp = *isp;
@@ -1609,6 +1700,9 @@ worker(void *context)
 	uint8_t *buffer = NULL;
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u;
+	uint32_t switching_to = ~0u, pending_sensor = ~0u;
+	unsigned pending_frames = 0, switch_wait = 0;
+	uint64_t local_frames = 0;
 	bool switched = false;
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
@@ -1652,8 +1746,8 @@ worker(void *context)
 				}
 				continue;
 			}
-			if (head.sensor != sensor_of(s->camera, &head)) {
-				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
+			if (!is_stream_sensor(s, &head, head.sensor)) {
+				/* another stream's frames (the kernel's last sensor): changed, and the next ones belong to this stream */
 				if (!switched) {
 					struct darwin_camera_command c = { .command = DARWIN_CAMERA_SENSOR, .a = sensor_of(s->camera, &head), .b = ~0u };
 
@@ -1717,12 +1811,54 @@ worker(void *context)
 		if (window_start == 0) window_start = r0;
 		t_wait += r0 - mark;
 		t_read += r1 - r0;
-		isp_measure(&isp, f, raw, &st);
-		isp_awb(&isp, &st);
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
 			load_tuning(&isp, f);
+			isp.wb_ready = false;
+			isp.wb[0] = isp.wb[1] = isp.wb[2] = 1;
+			isp.digital = 1.0f;
+			isp.asked_lines = 0;
+			isp.asked_gain = 0;
+			isp.asked_frame_lines = 0;
+			isp.asked = false;
+			isp.max_frame_lines = 0;
+			lux = -1;
+			cct = -1;
+			memset(&af, 0, sizeof(af));
 		}
+		uint32_t want_sensor = f->sensor;
+		float req_zoom = s->zoom_asked > 0 ? s->zoom_asked : s->zoom;
+		float isp_zoom = s->zoom;
+
+		back_zoom_plan(s, req_zoom, local_frames, f, &want_sensor, &isp_zoom);
+		if (switching_to != ~0u) {
+			if (f->sensor == switching_to || ++switch_wait >= 90) {
+				switching_to = ~0u;
+				switch_wait = 0;
+			}
+		} else if (want_sensor != f->sensor) {
+			if (want_sensor == pending_sensor) {
+				pending_frames++;
+			} else {
+				pending_sensor = want_sensor;
+				pending_frames = 1;
+			}
+			if (pending_frames >= 3) {
+				struct darwin_camera_command sc = { .command = DARWIN_CAMERA_SENSOR, .a = want_sensor, .b = ~0u };
+
+				say("zoom %.2fx (%.2fx): switching camera %u -> %u", req_zoom, req_zoom * 0.5f, f->sensor, want_sensor);
+				(void)write(device, &sc, sizeof(sc));
+				switching_to = want_sensor;
+				switch_wait = 0;
+				pending_sensor = ~0u;
+				pending_frames = 0;
+			}
+		} else {
+			pending_sensor = ~0u;
+			pending_frames = 0;
+		}
+		isp_measure(&isp, f, raw, &st);
+		isp_awb(&isp, &st);
 		/*
 		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
 		 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.
@@ -1730,7 +1866,7 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
-		isp.zoom = s->zoom;
+		isp.zoom = isp_zoom;
 		isp.turned = f->upside_down;
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
@@ -1747,6 +1883,7 @@ worker(void *context)
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
 		t_af += mach_absolute_time() - a0;
 		s->frames++;
+		local_frames++;
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, s);
 
@@ -1946,8 +2083,8 @@ stream_stop_locked(CMBaseObjectRef o)
 
 	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
 	    (unsigned long long)s->out[0].delivered);
-	/* (a photograph still being made gets its buffer and handler as it was asked for, at most a second's wait) */
-	for (int waited = 0; __atomic_load_n(&s->stills_pending, __ATOMIC_ACQUIRE) != 0 && waited < 1000; waited++) {
+	/* (a photograph still being made gets its buffer and handler as it was asked for, at most five seconds' wait) */
+	for (int waited = 0; __atomic_load_n(&s->stills_pending, __ATOMIC_ACQUIRE) != 0 && waited < 5000; waited++) {
 		usleep(1000);
 	}
 	pthread_mutex_lock(&s->lock);
@@ -2101,11 +2238,13 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	}
 	s = stream_of(o);
 	memset(s, 0, sizeof(*s));
+	s->obj = o;
 	pthread_mutex_init(&s->lock, NULL);
 	pthread_mutex_init(&s->metadata_lock, NULL);
 	s->torch = -1;
 	s->min_fps = 2;
 	s->zoom = 1;
+	s->zoom_asked = camera->base_zoom > 0 ? (float)camera->base_zoom : 1.0f;
 	s->af_window[0] = s->af_window[1] = 0.3f;
 	s->af_window[2] = s->af_window[3] = 0.7f;
 	s->max_fps = 30;

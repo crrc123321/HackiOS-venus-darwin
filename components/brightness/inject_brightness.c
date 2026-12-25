@@ -33,6 +33,13 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+#include <ptrauth.h>
+#endif
 
 typedef signed char (*set_fn)(id, SEL, id, id);
 typedef id (*copy_fn)(id, SEL, id);
@@ -50,6 +57,101 @@ say(const char *text)
 {
 	write(2, text, strlen(text));
 }
+
+#ifdef __APPLE__
+static CFTypeRef (*mg_copy_with_error)(CFStringRef, void *, int *);
+static CFTypeRef (*prev_mg_copy)(CFStringRef);
+static Boolean (*prev_mg_get_bool)(CFStringRef);
+
+static bool
+key_is(CFTypeRef key, CFStringRef name);
+
+static Boolean
+our_bks_brightness_available(void)
+{
+	return 1;
+}
+
+static Boolean
+our_MGGetBoolAnswer(CFStringRef key)
+{
+	CFTypeRef answer;
+
+	if (key_is(key, CFSTR("ambient-light-sensor"))) {
+		if (trace) {
+			static bool said;
+
+			if (!said) {
+				char line[128];
+
+				said = true;
+				snprintf(line, sizeof(line), "darwin-brightness: %s: MGGetBoolAnswer(ambient-light-sensor) -> true\n", process);
+				say(line);
+			}
+		}
+		return 1;
+	}
+	if (prev_mg_get_bool != NULL) {
+		return prev_mg_get_bool(key);
+	}
+	answer = mg_copy_with_error(key, NULL, NULL);
+	return answer == kCFBooleanTrue;
+}
+
+static CFTypeRef
+our_MGCopyAnswer(CFStringRef key)
+{
+	if (key_is(key, CFSTR("ambient-light-sensor"))) {
+		if (trace) {
+			static bool said;
+
+			if (!said) {
+				char line[128];
+
+				said = true;
+				snprintf(line, sizeof(line), "darwin-brightness: %s: MGCopyAnswer(ambient-light-sensor) -> true\n", process);
+				say(line);
+			}
+		}
+		return kCFBooleanTrue;
+	}
+	if (prev_mg_copy != NULL) {
+		return prev_mg_copy(key);
+	}
+	return mg_copy_with_error(key, NULL, NULL);
+}
+
+static bool
+branch_gestalt(const char *name, const void *to, void **prev_out)
+{
+	void *at = dlsym(RTLD_DEFAULT, name);
+	uint64_t where, target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
+	uint32_t words[4] = { 0x58000050, 0xd61f0200, (uint32_t)target, (uint32_t)(target >> 32) };
+	uint32_t existing[4];
+	vm_address_t page;
+	vm_size_t len;
+
+	if (at == NULL) {
+		return false;
+	}
+	where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
+	memcpy(existing, (const void *)(uintptr_t)where, sizeof(existing));
+	if (existing[0] == words[0] && existing[1] == words[1] && prev_out != NULL) {
+		uint64_t prev = (uint64_t)existing[2] | ((uint64_t)existing[3] << 32);
+
+		*prev_out = ptrauth_sign_unauthenticated((void *)(uintptr_t)prev, ptrauth_key_function_pointer, 0);
+	}
+	page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
+	len = (vm_size_t)(((where + sizeof(words) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
+	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		return false;
+	}
+	memcpy((void *)(uintptr_t)where, words, sizeof(words));
+	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)(uintptr_t)where, sizeof(words));
+	return true;
+}
+#endif
 
 static bool
 read_value(const char *name, int *value)
@@ -78,6 +180,12 @@ number_of(CFTypeRef value, double *out)
 	}
 	if (CFGetTypeID(value) == CFNumberGetTypeID()) {
 		return CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, out);
+	}
+	if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		CFTypeRef b = CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("Brightness"));
+		if (b != NULL && CFGetTypeID(b) == CFNumberGetTypeID()) {
+			return CFNumberGetValue((CFNumberRef)b, kCFNumberDoubleType, out);
+		}
 	}
 	return false;
 }
@@ -156,6 +264,12 @@ from_kernel(CFTypeRef key)
 		}
 		return CFRetain(value ? kCFBooleanTrue : kCFBooleanFalse);
 	}
+	if (key_is(key, CFSTR("CBBrightnessControlAvailable"))) {
+		return CFRetain(kCFBooleanTrue);
+	}
+	if (key_is(key, CFSTR("CBAutoBrightnessAvailable"))) {
+		return CFRetain(read_value("hw.backlight.auto", &value) ? kCFBooleanTrue : kCFBooleanFalse);
+	}
 	return NULL;
 }
 
@@ -163,7 +277,13 @@ static signed char
 set_property(int which, id self, SEL selector, id value, id key)
 {
 	trace_key("set", which, (CFTypeRef)key, (CFTypeRef)value);
-	to_kernel((CFTypeRef)key, (CFTypeRef)value);
+	/*
+	 * backboardd's own BrightnessSystem pushes CoreBrightness's saved or internal AABC
+	 * DisplayBrightness on boot; forwarding it with auto=1 shifts auto_offset negative.
+	 */
+	if (!(which == SERVER && key_is((CFTypeRef)key, CFSTR("DisplayBrightness")))) {
+		to_kernel((CFTypeRef)key, (CFTypeRef)value);
+	}
 	return original_set[which](self, selector, value, key);
 }
 
@@ -209,6 +329,88 @@ types_of(Method m, char *out, size_t size)
 }
 
 static bool looked[CLASSES];           /* (written on the main queue, or in the constructor before anything else runs) */
+static bool cc_hooked;
+static bool is_springboard;
+
+static bool (*original_cc_can_adjust)(id, SEL);
+static float (*original_cc_backlight_level)(id, SEL);
+static void (*original_cc_set_level)(id, SEL, float);
+static void (*original_cc_slider_changed)(id, SEL, id);
+
+static bool
+hooked_cc_can_adjust(id self __attribute__((unused)), SEL sel __attribute__((unused)))
+{
+	return true;
+}
+
+static float
+hooked_cc_backlight_level(id self, SEL sel)
+{
+	int value;
+
+	if (read_value("hw.backlight.level", &value)) {
+		if (value < 0)
+			value = 0;
+		if (value > 1000)
+			value = 1000;
+		return (float)value / 1000.0f;
+	}
+	return original_cc_backlight_level != NULL ? original_cc_backlight_level(self, sel) : 0.5f;
+}
+
+static void
+hooked_cc_set_level(id self, SEL sel, float level)
+{
+	if (level == level) {
+		float clamped = level < 0.0f ? 0.0f : level > 1.0f ? 1.0f : level;
+		write_value("hw.backlight.level", (int)(clamped * 1000.0f + 0.5f));
+	}
+	if (original_cc_set_level != NULL)
+		original_cc_set_level(self, sel, level);
+}
+
+static void
+hooked_cc_slider_changed(id self, SEL sel, id slider)
+{
+	if (slider != nil) {
+		float level = ((float (*)(id, SEL))objc_msgSend)(slider, sel_registerName("presentationValue"));
+		((void (*)(id, SEL, float))objc_msgSend)(self, sel_registerName("_setBacklightLevel:"), level);
+	}
+	if (original_cc_slider_changed != NULL)
+		original_cc_slider_changed(self, sel, slider);
+}
+
+static void
+hook_cc_display(void)
+{
+	Class cls;
+	Method m;
+	char line[256];
+
+	if (!is_springboard || __atomic_load_n(&cc_hooked, __ATOMIC_ACQUIRE))
+		return;
+	cls = objc_getClass("CCUIDisplayModuleViewController");
+	if (cls == NULL)
+		return;
+	__atomic_store_n(&cc_hooked, true, __ATOMIC_RELEASE);
+	m = class_getInstanceMethod(cls, sel_registerName("_canAdjustBrightness"));
+	if (m != NULL)
+		original_cc_can_adjust = (bool (*)(id, SEL))method_setImplementation(m, (IMP)hooked_cc_can_adjust);
+	m = class_getInstanceMethod(cls, sel_registerName("_backlightLevel"));
+	if (m != NULL)
+		original_cc_backlight_level = (float (*)(id, SEL))method_setImplementation(m, (IMP)hooked_cc_backlight_level);
+	m = class_getInstanceMethod(cls, sel_registerName("_setBacklightLevel:"));
+	if (m != NULL)
+		original_cc_set_level = (void (*)(id, SEL, float))method_setImplementation(m, (IMP)hooked_cc_set_level);
+	m = class_getInstanceMethod(cls, sel_registerName("_sliderPresentationValueDidChange:"));
+	if (m != NULL)
+		original_cc_slider_changed = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)hooked_cc_slider_changed);
+	snprintf(line, sizeof(line),
+	    "darwin-brightness: %s: CCUIDisplayModuleViewController: canAdjust=%s level=%s setLevel=%s slider=%s\n",
+	    process, original_cc_can_adjust ? "ours" : "miss", original_cc_backlight_level ? "ours" : "miss",
+	    original_cc_set_level ? "ours" : "miss", original_cc_slider_changed ? "ours" : "miss");
+	say(line);
+}
 
 static void
 hook(int which)
@@ -247,6 +449,7 @@ hook_late(void *context __attribute__((unused)))
 	for (int which = 0; which < CLASSES; which++) {
 		hook(which);
 	}
+	hook_cc_display();
 }
 
 /*
@@ -257,7 +460,7 @@ hook_late(void *context __attribute__((unused)))
 static void
 image_loaded(const struct mach_header *header __attribute__((unused)))
 {
-	bool wanted = false;
+	bool wanted = is_springboard && !__atomic_load_n(&cc_hooked, __ATOMIC_ACQUIRE);
 
 	for (int which = 0; which < CLASSES; which++) {
 		wanted = wanted || !__atomic_load_n(&looked[which], __ATOMIC_ACQUIRE);
@@ -285,6 +488,7 @@ brightness_init(void)
 
 		if (name != NULL) {
 			strlcpy(process, name, sizeof(process));
+			is_springboard = strcmp(name, "SpringBoard") == 0;
 		}
 	}
 	backend_ok = sysctlbyname("hw.backlight.backend", backend, &backend_size, NULL, 0) == 0;
@@ -299,5 +503,25 @@ brightness_init(void)
 	for (int which = 0; which < CLASSES; which++) {
 		hook(which);
 	}
+	hook_cc_display();
 	objc_addLoadImageFunc(image_loaded);
+#ifdef __APPLE__
+	/* Settings -> Accessibility -> Display & Text Size hides Auto-Brightness unless MobileGestalt affirms an ALS. */
+	mg_copy_with_error = (CFTypeRef (*)(CFStringRef, void *, int *))dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError");
+	if (mg_copy_with_error != NULL) {
+		if (!branch_gestalt("MGCopyAnswer", (const void *)our_MGCopyAnswer, (void **)&prev_mg_copy) ||
+		    !branch_gestalt("MGGetBoolAnswer", (const void *)our_MGGetBoolAnswer, (void **)&prev_mg_get_bool)) {
+			say("darwin-brightness: MGCopyAnswer/MGGetBoolAnswer not writable: ambient-light-sensor left alone\n");
+		}
+	}
+	{
+		void *bks = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",
+		    RTLD_LAZY | RTLD_GLOBAL);
+		if (bks != NULL && dlsym(bks, "BKSDisplayBrightnessIsBrightnessLevelControlAvailable") != NULL &&
+		    !branch_gestalt("BKSDisplayBrightnessIsBrightnessLevelControlAvailable",
+		    (const void *)our_bks_brightness_available, NULL)) {
+			say("darwin-brightness: BKSDisplayBrightnessIsBrightnessLevelControlAvailable not writable: left alone\n");
+		}
+	}
+#endif
 }

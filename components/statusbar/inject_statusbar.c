@@ -23,9 +23,11 @@ static const char *const providers[] = {
 	"_UIStatusBarVisualProvider_Split1242", "_UIStatusBarVisualProvider_Split1284",
 	"_UIStatusBarVisualProvider_Split1284_Wide", "_UIStatusBarVisualProvider_FixedSplit",
 	"_UIStatusBarVisualProvider_CustomSplit",
-	"STUIStatusBarVisualProvider_FixedSplit", "STUIStatusBarVisualProvider_Split1125",
-	"STUIStatusBarVisualProvider_Split1080", "STUIStatusBarVisualProvider_Split1080_Wide",
-	"STUIStatusBarVisualProvider_Split1170_Wide", "STUIStatusBarVisualProvider_Split828",
+	"STUIStatusBarVisualProvider_Split", "STUIStatusBarVisualProvider_FixedSplit",
+	"STUIStatusBarVisualProvider_Split1125", "STUIStatusBarVisualProvider_Split1080",
+	"STUIStatusBarVisualProvider_Split1080_Wide", "STUIStatusBarVisualProvider_Split1170",
+	"STUIStatusBarVisualProvider_Split1170_Wide", "STUIStatusBarVisualProvider_Split1242",
+	"STUIStatusBarVisualProvider_Split1284", "STUIStatusBarVisualProvider_Split828",
 	"STUIStatusBarVisualProvider_Split1284_Wide",
 };
 

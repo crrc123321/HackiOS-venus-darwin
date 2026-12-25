@@ -53,21 +53,60 @@ def symbols(data):
     return syms
 
 
-def module(syms, name, floats):
-    """[(lux from, lux to, [(cct from, cct to, values)])] of the module's first tree, without the flash"""
-    led = next(v for n, v in syms.values() if n == 'mod_%s_led_idx_data' % name)
-    _, regions, sid = next(e for e in struct.iter_unpack('<3I', led) if e[0] == 0)
+def _is_trivial(tree, floats):
+    if len(tree) != 1 or len(tree[0][2]) != 1:
+        return False
+    v = tree[0][2][0][2]
+    if floats == 9:
+        ident = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        return all(abs(a - b) < 1e-3 for a, b in zip(v, ident))
+    return all(abs(x - 1.0) < 1e-3 for x in v)
+
+
+def _parse_module_tree(syms, led, floats):
+    entry = next((e for e in struct.iter_unpack('<3I', led) if e[0] == 0), None)
+    if entry is None:
+        return None
+    _, regions, sid = entry
+    if sid not in syms or regions == 0:
+        return None
+    aec = syms[sid][1]
+    if len(aec) < 24 * regions:
+        return None
     out = []
     for i in range(regions):
-        lux_from, lux_to, _, _, n, cct_sid = struct.unpack_from('<4f2I', syms[sid][1], 24 * i)
+        lux_from, lux_to, _, _, n, cct_sid = struct.unpack_from('<4f2I', aec, 24 * i)
+        if cct_sid not in syms or n == 0:
+            return None
         cct = syms[cct_sid][1]
         size = len(cct) // n
+        if size < (2 + floats) * 4:
+            return None
         ranges = []
         for j in range(n):
             v = struct.unpack_from('<%df' % (2 + floats), cct, size * j)
             ranges.append((v[0], v[1], v[2:]))
         out.append((lux_from, lux_to, ranges))
     return out
+
+
+def module(syms, name, floats):
+    """[(lux from, lux to, [(cct from, cct to, values)])] of the module's first non-trivial tree, without the flash"""
+    target = 'mod_%s_led_idx_data' % name
+    fallback = None
+    for n, led in syms.values():
+        if n != target:
+            continue
+        tree = _parse_module_tree(syms, led, floats)
+        if not tree:
+            continue
+        if fallback is None:
+            fallback = tree
+        if not _is_trivial(tree, floats):
+            return tree
+    if fallback is None:
+        raise KeyError(target)
+    return fallback
 
 
 # the colour temperature each of the ten reference lights picks the tables by (see above)
@@ -94,7 +133,12 @@ def main():
         sys.exit('camtuning.py: not a tuning file of the kind known here')
     syms = symbols(data)
     ccm = module(syms, 'cc13', 9)
-    lsc = module(syms, 'lsc34', 4 * GRID)
+    try:
+        lsc = module(syms, 'lsc34', 4 * GRID)
+        if _is_trivial(lsc, 4 * GRID):
+            raise KeyError('trivial lsc34')
+    except KeyError:
+        lsc = module(syms, 'lsc40', 4 * GRID)
     refs = references(syms)
 
     for what, tree in (('colour matrix', ccm), ('lens shading', lsc)):

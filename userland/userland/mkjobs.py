@@ -246,7 +246,30 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
             # (com.apple.PerfPowerServices -- the power log -- spun one core at 100 % from boot to the end of
             # every run, saying nothing (cputop: 4.9 s of CPU in every 5 s), with the cores at 102-105 C; only Settings >
             # Battery's charts miss it. ALLOW=PerfPowerServices to have it back.)
-            'PerfPowerServices')
+            'PerfPowerServices',
+            # (prediction/duet daemons safe to drop per iDroid; assistantd/corespeechd/biomed stay on-demand
+            # via --rest stripping RunAtLoad/LaunchEvents below to avoid Spotlight/assetsd busy-loops)
+            'contextstored', 'ospredictiond',
+            # (iDroid-verified safe trim: Apple Intelligence / prediction)
+            'com.apple.coreduetd', 'com.apple.suggestd', 'com.apple.siriknowledged',
+            'com.apple.modelcatalogd', 'com.apple.modelmanagerd', 'com.apple.visualintelligenced',
+            'com.apple.intelligenceflowd', 'com.apple.intelligencecontextd', 'com.apple.intelligenceplatformd',
+            'com.apple.intelligencetasksd', 'com.apple.callintelligenced', 'com.apple.fitnessintelligenced',
+            'com.apple.servicesintelligenced', 'com.apple.spotlightknowledged',
+            'com.apple.spotlightknowledged.updater', 'com.apple.parsecd', 'com.apple.triald',
+            'com.apple.milod', 'com.apple.sirittsd',
+            # (iDroid-verified safe trim: telemetry / analytics)
+            'com.apple.analyticsagent', 'com.apple.audioanalyticsd', 'com.apple.ecosystemanalyticsd',
+            'com.apple.geoanalyticsd', 'com.apple.inputanalyticsd', 'com.apple.cloudtelemetryd',
+            'com.apple.hangtelemetryd', 'com.apple.libsqlite3.dbtelemetryd', 'com.apple.usbctelemetryd',
+            'com.apple.rtcreportingd', 'com.apple.diagnosticspushd', 'com.apple.logd_reporter',
+            'com.apple.signpost.signpost_reporter', 'com.apple.systemstats.microstackshot_periodic',
+            'com.apple.proactiveeventtrackerd', 'com.apple.ap.adprivacyd',
+            # (iDroid-verified safe trim: no-baseband telephony / messaging)
+            'com.apple.telephonyutilities.callservicesd', 'com.apple.callverificationd',
+            'com.apple.voicemail.vmd', 'com.apple.safetyalertsd', 'com.apple.sosd',
+            'com.apple.imagent', 'com.apple.communicationtrustd', 'com.apple.transparencyd',
+            'com.apple.StatusKitAgent')
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())

@@ -70,7 +70,7 @@ $DYN -fblocks -dynamiclib -install_name /darwin/lib/libdarwin-fairplay.dylib -fr
 # the layer tree of any application on the notification com.darwin.layers (rwtouch notify): inject_sb.c alone, which in a
 # program that is not SpringBoard does only that (root26-darwin.sh LAYERS="NAME ...")
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-layers.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libdarwin-layers.dylib" "$O/src/inject_sb.c"
-$DYN -dynamiclib -install_name /darwin/lib/libdarwin-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libdarwin-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c" "$RN/userland/cb_barrier.c"
+$DYN -dynamiclib -install_name /darwin/lib/libdarwin-statusbar.dylib -framework CoreFoundation -framework Foundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libdarwin-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c" "$RN/userland/cb_barrier.c" "$RN/userland/coremotion_ap.c"
 # the audio server's output device (AudioServerPlugIn, arm64e: the audio server is): the speaker route and its
 # volume, Control Center's slider included; the samples go to /dev/darwin-audio when the kernel has it
 $DYN -DDARWIN_IOS27 -bundle -framework CoreFoundation -o "$O/DarwinAudio" "$RN/../components/audio/audio_plugin.c"
@@ -104,6 +104,8 @@ $DYN -O2 -DDARWIN_IOS27 -dynamiclib -install_name /darwin/lib/libdarwin-capture.
 $DYN -dynamiclib -install_name /darwin/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libdarwin-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
+# Redirect iPhone microphone .austrip DSP tunings in audiomxd/mediaserverd to bypassed copies under /darwin/tunings/
+$DYN -dynamiclib -install_name /darwin/lib/libdarwin-mictuning.dylib -o "$O/libdarwin-mictuning.dylib" "$RN/userland/inject_mictuning.c"
 # Weather's saved state written in the order it is read (WeatherCore's AppConfiguration and five pieces of
 # Weather's forecasts), so it reads back at launch with the city's sky (24B119 only: darwin/userland/inject_weather.c
 # checks every word first and leaves another build alone)
@@ -118,8 +120,19 @@ ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install
 # (components/location/inject_locationd_gnss.c; linked two-level to CoreGPS for the one Swift function it replaces)
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-locationd.dylib -framework CoreFoundation -o "$O/libdarwin-locationd.dylib" \
 	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
+# wifid: skip repeated SCPreferences lock/commit churn during first 5 s of boot and short-circuit
+# dead synchronous XPC services (darwin/userland/inject_wifid.c)
+$DYN -dynamiclib -install_name /darwin/lib/libdarwin-wifid.dylib -framework CoreFoundation -framework SystemConfiguration \
+	-o "$O/libdarwin-wifid.dylib" "$RN/userland/inject_wifid.c"
 for f in "$O"/*.dylib "$O/DarwinAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"
 	echo "  $(basename "$f"): $(file -b "$f" | cut -c1-60)"
 done
+# Procursus uicache / jailbreak helpers are plain arm64 binaries: keep libdarwin-lsreg.dylib plain arm64
+# (no pac_strip) so dyld can insert it into arm64 processes via inject.conf
+xnu-clang -arch arm64 -isysroot "$SDK" -O1 -mios-version-min=16.0 -Wl,-fixup_chains -dynamiclib \
+	-install_name /darwin/lib/libdarwin-lsreg.dylib -framework Foundation -fobjc-arc \
+	-o "$O/libdarwin-lsreg.dylib" "$RN/userland/inject_lsreg.m"
+"$LDID" -Cadhoc -S "$O/libdarwin-lsreg.dylib"
+echo "  libdarwin-lsreg.dylib: $(file -b "$O/libdarwin-lsreg.dylib" | cut -c1-60)"

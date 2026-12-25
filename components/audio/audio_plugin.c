@@ -590,8 +590,10 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		case kAudioDevicePropertyRelatedDevices:
 			WORD(d->object);
 			break;
-		case kAudioDevicePropertyClockDomain:
 		case kAudioDevicePropertyLatency:
+			WORD(d->object == OBJECT_SPEAKER ? 7680 : 0);
+			break;
+		case kAudioDevicePropertyClockDomain:
 		case kAudioDevicePropertySafetyOffset:
 		case kAudioDevicePropertyIsHidden:
 			WORD(0);

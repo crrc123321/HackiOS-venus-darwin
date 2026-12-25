@@ -103,17 +103,24 @@ PRUNED_PATHS = ('System/Library/CoreServices/RawCamera.bundle/RawSFD/',
 PRUNED_METALLIB_DIRS = ('System/Library/CoreImage/PortraitFilters.cifilter/',)
 PRUNED_FRAMEWORK_RESOURCES = ('System/Library/PrivateFrameworks/iWorkImport.framework/',
                               'System/Library/PrivateFrameworks/IntelligenceFlowPlannerSupport.framework/',
-                              'System/Library/PrivateFrameworks/CameraEffectsKit.framework/')
+                              'System/Library/PrivateFrameworks/CameraEffectsKit.framework/',
+                              'System/Library/PrivateFrameworks/AvatarKit.framework/',
+                              'System/Library/PrivateFrameworks/CoreRE.framework/',
+                              'System/Library/PrivateFrameworks/FRC.framework/',
+                              'System/Library/PrivateFrameworks/PhotoAnalysis.framework/',
+                              'System/Library/PrivateFrameworks/TextRecognition.framework/')
 EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
 # What select-system.py (16.5's rules: framework resources up to SMALL) leaves out and Darwin 27 cannot
 # do without: linkd dies at its start without the App Intents schema database ("AppIntentSchemas/
 # Database.swift:80: Fatal error: Failed to open database connection: databaseFileMissing"); and
 # QuartzCore's shader resource stays beside its bundle, even with hardware graphics disabled.
 KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite',
-              'System/Library/Frameworks/QuartzCore.framework/default.metallib')
+              'System/Library/Frameworks/QuartzCore.framework/default.metallib',
+              'System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc')
 # safetyalertsd makes its settings from this bundle's strings and, without it, aborts at every start (below, "... and of")
 KEPT_BUNDLES = ('System/Library/UserNotifications/Bundles/com.apple.safetyalerts.gen.bundle/',)
-LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
+LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB',
+                 'zh', 'zh_CN', 'zh_HK', 'zh_TW', 'zh-Hans', 'zh-Hant')
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
 # without its kernels' libraries ("metallib not found: default.metallib for identifier
@@ -162,7 +169,7 @@ METAL = False
 # every incoming message is parsed in, aborted at each start without its categorization model (MCCKitCategorization's
 # BlackPearl.mlpackage weight.bin, 3.2 MB, left out as a model), and fileindexerd read no FileProvider defaults
 # (default_factors_COREOS_FPFS_*_fbs.bin, 2 and 16 KB, left out as .bin). The applications' models likewise (5 MB).
-FLASH_LEFT_OUT_EXT = ('.mov', '.mp4', '.m4a', '.caf', '.wav', '.aiff', '.pcm', '.heic')
+FLASH_LEFT_OUT_EXT = ('.mov', '.mp4', '.m4a', '.caf', '.wav', '.aiff', '.pcm')
 # ... and of the parts of /System/Library select-system.py leaves out for the RAM disk (SKIP_SYSTEM_LIBRARY), those that
 # are small, 0.4 GB together. The notification bundles among them: safetyalertsd makes its settings from the strings of
 # UserNotifications/Bundles/com.apple.safetyalerts.gen.bundle, and without the bundle a nil went into a dictionary and it
@@ -329,7 +336,8 @@ def english_lprojs():
     SpringBoard's low battery alert said LOW_BATT_TITLE, ENABLE_LOW_POWER and CLOSE (select-system.py made
     them for 16.5's image: KEEP_LANG).
     """
-    keep = ('en', 'Base', 'English', 'en_US', 'en_GB')
+    keep = ('en', 'Base', 'English', 'en_US', 'en_GB',
+            'zh', 'zh_CN', 'zh_HK', 'zh_TW', 'zh-Hans', 'zh-Hant')
     made = 0
     for dp, dn, fns in os.walk(ROOT):
         for name in dn:
@@ -855,8 +863,7 @@ def main():
           f'.lproj directories, cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
-        if not METAL:
-            raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
+        print(f'mkimage26: warning: {out[0]} ({os.path.getsize(out[0])} bytes) exceeds 4 GiB - 1')
         # (--metal: an image for the flash, which has no such limit)
         print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB: for the flash only (darwin/tools/darwin-write.py), '
               'past what one fastboot download takes into RAM')

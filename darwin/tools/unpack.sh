@@ -41,19 +41,34 @@ UNZBM=$WORK/unzbm
 cc -O2 -w -o "$UNZBM" "$REPO/kernel/deps/build/lzbitmap/unzbm.c" "$REPO/kernel/deps/build/lzbitmap/libzbitmap.c"
 
 unzip -o -q "$IPSW" BuildManifest.plist -d "$OUT"
-# NAME PATH, for the images and the device tree of the IPSW's first build identity
-python3 - "$OUT/BuildManifest.plist" > "$WORK/parts" <<'PY'
+# NAME PATH, for the images and the device tree of the IPSW's matching build identity (IPSW_MODEL=d431ap for 11 Pro Max, else first)
+python3 - "$OUT/BuildManifest.plist" "${IPSW_MODEL:-}" > "$WORK/parts" <<'PY'
 import plistlib, sys
 manifest = plistlib.load(open(sys.argv[1], 'rb'))
-identity = manifest['BuildIdentities'][0]['Manifest']
-print('version', manifest['ProductVersion'], manifest['ProductBuildVersion'])
+model = sys.argv[2].lower()
+identities = manifest['BuildIdentities']
+chosen = identities[0]
+if model:
+    for b in identities:
+        info = b.get('Info', {})
+        dc = info.get('DeviceClass', '').lower()
+        dt = b['Manifest'].get('DeviceTree', {}).get('Info', {}).get('Path', '').lower()
+        if dc == model or f'devicetree.{model}.' in dt:
+            chosen = b
+            break
+    else:
+        avail = [b.get('Info', {}).get('DeviceClass', '?') for b in identities]
+        sys.exit(f'unpack.sh: model {model!r} not in BuildManifest (available: {avail})')
+identity = chosen['Manifest']
+dc = chosen.get('Info', {}).get('DeviceClass', '')
+print('version', manifest['ProductVersion'], manifest['ProductBuildVersion'], dc)
 for key, name in (('OS', 'rootfs'), ('Cryptex1,SystemOS', 'cryptex/os'), ('Cryptex1,AppOS', 'cryptex/app'),
                   ('DeviceTree', 'devicetree')):
     if key in identity:
         print(name, identity[key]['Info']['Path'])
 PY
-read -r _ version build < <(grep '^version ' "$WORK/parts")
-echo "unpack.sh: iOS $version ($build) into $OUT"
+read -r _ version build devclass < <(grep '^version ' "$WORK/parts")
+echo "unpack.sh: iOS $version ($build${devclass:+, $devclass}) into $OUT"
 
 # 7z writes a link that leads out of its directory as an empty file and says so in its log ("Dangerous link
 # ... was ignored : PATH : TARGET"): those are made what they are.

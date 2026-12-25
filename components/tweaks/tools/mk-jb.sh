@@ -57,6 +57,7 @@ tar -C "$OUT/root" -xf "$TMP"/data.tar.* 2>/dev/null ||
 # repositories and queue packages but install nothing. In the image the file belongs to root, so the
 # bit means what it says there.
 chmod 4755 "$OUT/root/var/jb/Applications/Sileo.app/giveMeRoot"
+chmod 4755 "$OUT/root/var/jb/usr/bin/uicache"
 
 # dpkg is to know that Sileo is installed, or Sileo itself will offer to install it again
 mkdir -p "$TMP/control" && tar -C "$TMP/control" -xf "$TMP"/control.tar.* 2>/dev/null ||

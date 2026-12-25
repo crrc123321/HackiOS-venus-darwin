@@ -75,16 +75,22 @@ def main():
     for name, (count, sid) in (('pwrup', driver[14:16]), ('pwrdn', driver[16:18])):
         w = words(sid)
         power[name] = [w[i:i + 3] for i in range(0, min(len(w), 3 * count), 3)]
-    # the resolutions: a 196-byte element each
+    # the resolutions: 196 bytes (SM7325) or 180 bytes (SM8350) per element
     res_sid = next(s for s in order if syms[s][0] == 'resolutionData')
     raw = value(res_sid)
+    if len(raw) % 196 == 0:
+        stride, nwords, i_lanes, i_settle, i_cphy, i_writes = 196, 49, 14, 17, 18, 24
+    elif len(raw) % 180 == 0:
+        stride, nwords, i_lanes, i_settle, i_cphy, i_writes = 180, 45, 12, 15, 16, 20
+    else:
+        raise ValueError(f'unexpected resolutionData size {len(raw)} (not a multiple of 196 or 180)')
     modes, mode_tables, cfa = [], [], []
-    for k in range(len(raw) // 196):
-        w = struct.unpack_from('<49I', raw, 196 * k)
-        fps = struct.unpack_from('<d', raw, 196 * k + 40)[0]
+    for k in range(len(raw) // stride):
+        w = struct.unpack_from(f'<{nwords}I', raw, stride * k)
+        fps = struct.unpack_from('<d', raw, stride * k + 40)[0]
         stream = struct.unpack_from('<8I', value(w[2]))
         data_type, x, y, width, height = stream[1:6]
-        lanes, settle, cphy, writes_sid = w[14], w[17], w[18], w[24]
+        lanes, settle, cphy, writes_sid = w[i_lanes], w[i_settle], w[i_cphy], w[i_writes]
         modes.append((width, height, x, y, lanes, cphy, settle, w[7], w[3], w[4], int(fps * 1000), data_type))
         cfa.append(CFA.get(w[0], str(w[0])))
         mode_tables.append(('res%d' % k, regsetting(data, pool, syms, value, writes_sid)))
@@ -93,7 +99,7 @@ def main():
 
     roles = {'regToRealGain': ['on', 'off', 'holdon', 'holdoff'], 'initSettings': ['init'], 'testPatternData': ['tpgoff', 'tpgon']}
     tables, after, used = [], '', {}
-    mode_sids = {struct.unpack_from('<49I', raw, 196 * k)[24] for k in range(len(raw) // 196)}
+    mode_sids = {struct.unpack_from(f'<{nwords}I', raw, stride * k)[i_writes] for k in range(len(raw) // stride)}
     for sid in order:
         name = syms[sid][0]
         if name != 'regSetting':

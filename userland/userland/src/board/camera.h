@@ -45,8 +45,10 @@ struct darwin_camera_frame {
 	uint8_t         upside_down;    /* 1: its pictures are turned half round from the way Darwin has that camera's */
 	uint8_t         darwin_back;       /* which sensors are Darwin's back camera ... */
 	uint8_t         darwin_front;      /* ... and its front one (DARWIN_CAMERA_NONE: the phone gives it none) */
-	uint8_t         unused;
-	uint32_t        reserved;
+	uint8_t         darwin_ultra_p1;   /* 1 + ultra-wide sensor index (0: none) */
+	uint8_t         darwin_macro_p1;   /* 1 + macro/tele sensor index (0: none) */
+	uint8_t         unused2;
+	uint16_t        reserved;
 };
 
 #define DARWIN_CAMERA_NO_FOCUS 0xffffffffu

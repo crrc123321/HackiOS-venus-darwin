@@ -146,7 +146,7 @@ picture(CALayer *layer, unsigned depth)
 		[CATransaction commit];
 	} else {
 		const CGRect b = [layer bounds];
-		const CGFloat k = scale > 0 ? scale : 2;
+		const CGFloat k = 1.0; /* 1x (414x896, 1.48 MB vs 13.4 MB at 3x) cuts fullscreen wallpaper texture bandwidth 9x */
 		/* (a size that is not a number, is nothing or is past PICTURE_MAX is not drawn) */
 		const double fw = ceil(b.size.width * k), fh = ceil(b.size.height * k);
 		const BOOL fits = isfinite(fw) && isfinite(fh) && fw > 0 && fh > 0 && fw * fh <= PICTURE_MAX;

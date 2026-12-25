@@ -371,6 +371,14 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 	}
 	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
 	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
+	if (!isp->wb_ready) {
+		isp->wb[0] = r;
+		isp->wb[2] = b;
+		if (!(s->bright >= 0.92 * WHITE && s->grey_cells * 16 < s->cells)) {
+			isp->wb_ready = true;
+		}
+		return;
+	}
 	isp->wb[0] = isp->wb[0] * 0.9f + r * 0.1f;
 	isp->wb[2] = isp->wb[2] * 0.9f + b * 0.1f;
 }
