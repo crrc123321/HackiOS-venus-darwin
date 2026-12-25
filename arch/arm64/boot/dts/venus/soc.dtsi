@@ -33,6 +33,7 @@
 	// amplifier's, the haptic motor's, the cameras'.
 	pins {
 		tlmm = <0x0f100000>;            // qcom,lahaina-pinctrl (reg 0x0f000000 + 0x100000)
+		irq = <208>;                    // TLMM summary IRQ: SPI 208 (0xd0, level-high -> GIC INTID 240)
 	};
 
 	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",

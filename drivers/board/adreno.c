@@ -4610,6 +4610,21 @@ gpu_dvfs_kick_submit(uint64_t now_ns)
 	gpu_dvfs_arm(current_gpu_speed <= 1 ? 0 : 100);
 }
 
+/* Pre-boost GPU out of idle 315 MHz on compositor work_interval START/UPDATE before first submit. */
+void darwin_gpu_work_interval(uint32_t op, uint64_t deadline);
+void
+darwin_gpu_work_interval(uint32_t op, uint64_t deadline __unused)
+{
+	uint64_t now_ns = 0;
+
+	if ((op != 6u && op != 7u) || !gpu_kept || !gpu_dvfs_opt || gpu_dvfs_call == NULL || current_gpu_speed > 1) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	__atomic_store_n(&gpu_last_submit_ns, now_ns, __ATOMIC_RELAXED);
+	gpu_dvfs_arm(0);
+}
+
 static void
 gpu_dvfs_worker(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {

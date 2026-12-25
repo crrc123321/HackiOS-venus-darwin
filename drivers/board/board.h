@@ -172,6 +172,7 @@ struct darwin_board {
 	/* the SoC's own pins (soc: pins { }) */
 	struct {
 		uint32_t tlmm;                  /* where GPIO 0's registers are; GPIO n's are 0x1000 n further */
+		uint32_t irq;                   /* TLMM summary SPI number (GIC INTID = 32 + irq); 0: polled */
 	} pins;
 
 	/* the SMMU that stands between the SoC's devices and memory (soc: smmu { }); the GPU has its own (adreno { }) */

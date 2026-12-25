@@ -271,16 +271,23 @@ l3_raise(void)
 #define LLCC_CHASE_MAX          (6u << 20)
 
 static const struct llcc_slice {
-	uint8_t id, priority, fixed, retain, activate;
+	uint8_t id, priority, fixed, retain, activate, write_scid;
+	uint16_t bonus_ways;
 	uint16_t kb;
-} llcc_slices[] = {
-	{ 1, 1, 0, 1, 1, 768 },         /* CPUSS: the processors */
-	{ 11, 1, 1, 1, 0, 256 },        /* GPUHTW: the GPU's SMMU table walks */
-	{ 12, 1, 0, 1, 0, 512 },        /* GPU */
-	{ 13, 1, 1, 0, 1, 256 },        /* MMUHWT: the system SMMU's table walks */
+} llcc_slices_sc7280[] = {
+	{ 1, 1, 0, 1, 1, 0, 0x3f, 768 },        /* CPUSS: the processors */
+	{ 11, 1, 1, 1, 0, 0, 0x3f, 256 },       /* GPUHTW: the GPU's SMMU table walks */
+	{ 12, 1, 0, 1, 0, 0, 0x3f, 512 },       /* GPU */
+	{ 13, 1, 1, 0, 1, 0, 0x3f, 256 },       /* MMUHWT: the system SMMU's table walks */
+}, llcc_slices_sm8350[] = {
+	/* Linux drivers/soc/qcom/llcc-qcom.c sm8350_data[] (4 banks, 3 MB total, bonus_ways 0xfff) */
+	{ 1, 1, 1, 0, 1, 1, 0xfff, 3072 },      /* CPUSS: 3 MB CPU system cache, write_scid_en */
+	{ 11, 1, 1, 0, 1, 0, 0xfff, 1024 },     /* GPUHTW: 1 MB GPU SMMU table walks */
+	{ 12, 1, 0, 1, 1, 0, 0xfff, 1024 },     /* GPU: 1 MB Adreno 660 SCID 12, retain on PC */
+	{ 13, 1, 1, 0, 0, 1, 0xfff, 1024 },     /* MMUHWT: 1 MB system SMMU table walks */
 };
 static vm_offset_t llcc_bcast;
-static bool llcc_activated;
+static uint32_t llcc_activated_mask;
 
 static void
 llcc_chain(vm_offset_t buffer, uint32_t *perm, uint32_t bytes)
@@ -335,11 +342,16 @@ llcc_act(uint32_t id, bool activate)
 static void
 llcc_setup(void)
 {
-	uint32_t mode = 0, version, banks;
+	const bool is_sm8350 = darwin_board()->gpu.chip_id == 0x06060001u;
+	const struct llcc_slice *slices = is_sm8350 ? llcc_slices_sm8350 : llcc_slices_sc7280;
+	const unsigned slice_count = is_sm8350 ? (unsigned)(sizeof(llcc_slices_sm8350) / sizeof(llcc_slices_sm8350[0])) :
+	    (unsigned)(sizeof(llcc_slices_sc7280) / sizeof(llcc_slices_sc7280[0]));
+	uint32_t mode = is_sm8350 ? 2u : 0u, bench = 0, version, banks;
 	vm_offset_t bank0, buffer = 0;
 	uint32_t *perm = NULL;
 
 	PE_parse_boot_argn("llcc", &mode, sizeof(mode));
+	PE_parse_boot_argn("llcc_bench", &bench, sizeof(bench));
 	if (mode == 0) {
 		return;
 	}
@@ -371,28 +383,39 @@ llcc_setup(void)
 		tell("llcc: not the block this was written for: left alone\n");
 		return;
 	}
-	if (kmem_alloc(kernel_map, &buffer, LLCC_CHASE_MAX, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_DIAG) != KERN_SUCCESS ||
-	    kmem_alloc(kernel_map, (vm_offset_t *)&perm, LLCC_CHASE_MAX / 64 * sizeof(uint32_t), KMA_KOBJECT | KMA_DATA,
-	    VM_KERN_MEMORY_DIAG) != KERN_SUCCESS) {
-		if (buffer != 0) {
-			kmem_free(kernel_map, buffer, LLCC_CHASE_MAX);
+	if (bench != 0) {
+		if (kmem_alloc(kernel_map, &buffer, LLCC_CHASE_MAX, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_DIAG) != KERN_SUCCESS ||
+		    kmem_alloc(kernel_map, (vm_offset_t *)&perm, LLCC_CHASE_MAX / 64 * sizeof(uint32_t), KMA_KOBJECT | KMA_DATA,
+		    VM_KERN_MEMORY_DIAG) != KERN_SUCCESS) {
+			if (buffer != 0) {
+				kmem_free(kernel_map, buffer, LLCC_CHASE_MAX);
+			}
+			buffer = 0;
 		}
-		buffer = 0;
 	}
 	if (buffer != 0) {
 		llcc_chase_all(buffer, perm, "before");
 	}
-	for (unsigned i = 0; i < sizeof(llcc_slices) / sizeof(llcc_slices[0]); i++) {
-		const struct llcc_slice *s = &llcc_slices[i];
+	for (unsigned i = 0; i < slice_count; i++) {
+		const struct llcc_slice *s = &slices[i];
 		uint32_t lines = s->kb * 1024u / banks / 64, bit = 1u << s->id;
+		uint32_t st = *(volatile uint32_t *)(llcc_bcast + LLCC_ACT_STATUS(s->id));
 
+		if ((st & 1) != 0) {
+			tell("llcc: slice %u (%u KB) already active (state %#x): kept\n", s->id, s->kb, st);
+			continue;
+		}
 		*(volatile uint32_t *)(llcc_bcast + LLCC_ATTR1(s->id)) = (uint32_t)s->fixed << 3 | (uint32_t)s->priority << 4 | lines << 16;
-		*(volatile uint32_t *)(llcc_bcast + LLCC_ATTR0(s->id)) = 0x3fu << 16;
+		*(volatile uint32_t *)(llcc_bcast + LLCC_ATTR0(s->id)) = (uint32_t)s->bonus_ways << 16;
 		*(volatile uint32_t *)(llcc_bcast + LLCC_DIS_CAP_ALLOC) &= ~bit;
 		*(volatile uint32_t *)(llcc_bcast + LLCC_PCB_ACT) = (*(volatile uint32_t *)(llcc_bcast + LLCC_PCB_ACT) & ~bit) |
 		    (s->retain ? bit : 0);
 		if (version >= 0x02000000) {
-			*(volatile uint32_t *)(llcc_bcast + LLCC_WRSC_EN) &= ~bit;
+			if (s->write_scid) {
+				*(volatile uint32_t *)(llcc_bcast + LLCC_WRSC_EN) |= bit;
+			} else {
+				*(volatile uint32_t *)(llcc_bcast + LLCC_WRSC_EN) &= ~bit;
+			}
 		}
 		if (version >= 0x02010000) {
 			*(volatile uint32_t *)(llcc_bcast + LLCC_WRSC_CACHEABLE_EN) &= ~bit;
@@ -400,7 +423,9 @@ llcc_setup(void)
 		if (s->activate) {
 			bool done = llcc_act(s->id, true);
 
-			llcc_activated = llcc_activated || done;
+			if (done) {
+				llcc_activated_mask |= bit;
+			}
 			tell("llcc: slice %u (%u KB) activated: %s, state %#x\n", s->id, s->kb, done ? "yes" : "NO",
 			    *(volatile uint32_t *)(llcc_bcast + LLCC_ACT_STATUS(s->id)));
 		}
@@ -412,20 +437,22 @@ llcc_setup(void)
 	}
 }
 
-/* On the way back to the loader (interrupts off): the slices activated above, deactivated. */
+/* On the way back to the loader (interrupts off): only the slices we activated above, deactivated. */
 static void
 llcc_quiesce(void)
 {
-	if (!llcc_activated) {
+	uint32_t mask = llcc_activated_mask;
+
+	if (mask == 0 || llcc_bcast == 0) {
 		return;
 	}
-	llcc_activated = false;
-	for (unsigned i = 0; i < sizeof(llcc_slices) / sizeof(llcc_slices[0]); i++) {
-		if (llcc_slices[i].activate) {
-			(void)llcc_act(llcc_slices[i].id, false);
+	llcc_activated_mask = 0;
+	for (uint32_t id = 0; id < 32; id++) {
+		if (mask & (1u << id)) {
+			(void)llcc_act(id, false);
 		}
 	}
-	tell("llcc: the slices activated at boot deactivated for the loader\n");
+	tell("llcc: the slices activated at boot (%#x) deactivated for the loader\n", mask);
 }
 
 /*
@@ -512,9 +539,11 @@ SYSCTL_UINT(_kern_darwin, OID_AUTO, gov_frame_pct, CTLFLAG_RW | CTLFLAG_LOCKED, 
 static uint64_t gov_hint_at;            /* mach_absolute_time() of the last touch */
 static uint64_t gov_frame_at;           /* ... of the last frame, and of the last that came soon after another */
 static uint64_t gov_frames_at;
+static uint64_t gov_wi_active_until;    /* mach_absolute_time() deadline of an in-flight compositor work interval */
 static uint64_t gov_hint_span;          /* GOV_HINT_MS in absolute time, GOV_FRAME_MS and GOV_TOUCH_MS */
 static uint64_t gov_frame_span, gov_touch_span;
 static uint32_t gov_hinted;             /* looks under a hint since the last line in the log */
+extern void darwin_gpu_work_interval(uint32_t op, uint64_t deadline) __attribute__((weak));
 static struct gov_group {
 	vm_offset_t base;               /* 0: not governed */
 	uint32_t rows, khz[GOV_ROWS], top, row, down_looks, down_most;
@@ -665,6 +694,44 @@ darwin_cpufreq_hint(void)
 	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
 }
 
+#define WI_OP_START                 6u
+#define WI_OP_UPDATE                7u
+#define WI_OP_FINISH                8u
+#define WI_TYPE_CA_RENDER_SERVER    (0x2u << 28)
+#define WI_TYPE_FRAME_COMPOSITOR    (0x7u << 28)
+
+/*
+ * Compositor work-interval hook from bsd/kern/sys_work_interval.c (Op 6/7/8):
+ * START/UPDATE pre-boosts CPU and GPU before render submit/swap; FINISH clears the
+ * active-frame floor so clocks can settle promptly when the frame completes.
+ */
+void darwin_perfctl_work_interval(uint32_t op, uint32_t wi_type, uint64_t start, uint64_t finish, uint64_t deadline);
+void
+darwin_perfctl_work_interval(uint32_t op, uint32_t wi_type, uint64_t start __unused, uint64_t finish __unused,
+    uint64_t deadline)
+{
+	if (wi_type != WI_TYPE_CA_RENDER_SERVER && wi_type != WI_TYPE_FRAME_COMPOSITOR) {
+		return;
+	}
+	if (op == WI_OP_START || op == WI_OP_UPDATE) {
+		const uint64_t now = mach_absolute_time();
+		uint64_t span = gov_frame_span;
+		uint64_t until;
+
+		if (span == 0) {
+			nanoseconds_to_absolutetime(GOV_FRAME_MS * NSEC_PER_MSEC, &span);
+		}
+		until = (deadline > now && deadline - now <= span) ? deadline : (now + span);
+		os_atomic_store(&gov_wi_active_until, until, relaxed);
+		darwin_cpufreq_frame();
+		if (darwin_gpu_work_interval != NULL) {
+			darwin_gpu_work_interval(op, deadline);
+		}
+	} else if (op == WI_OP_FINISH) {
+		os_atomic_store(&gov_wi_active_until, 0, relaxed);
+	}
+}
+
 /* When that last was (0: not yet), for the display's driver, which refreshes faster under a finger. */
 uint64_t
 darwin_touched_at(void)
@@ -699,8 +766,10 @@ static void
 gov_look(const uint32_t *busy)
 {
 	const uint64_t touch = os_atomic_load(&gov_hint_at, relaxed), frames = os_atomic_load(&gov_frames_at, relaxed);
+	const uint64_t wi_until = os_atomic_load(&gov_wi_active_until, relaxed);
 	const uint64_t now = mach_absolute_time();
-	const bool drawing = frames != 0 && now - frames < gov_hint_span;
+	const bool wi_active = wi_until != 0 && now < wi_until;
+	const bool drawing = wi_active || (frames != 0 && now - frames < gov_hint_span);
 	const bool moving = touch != 0 && (now - touch < gov_hint_span || (drawing && now - touch < gov_touch_span));
 
 	gov_hinted += moving;

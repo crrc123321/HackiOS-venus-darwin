@@ -102,7 +102,7 @@ SOC_SCHEMA = {
     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False),
                'irq': (int, False)},
-    'pins': {'tlmm': (int, True)},
+    'pins': {'tlmm': (int, True), 'irq': (int, False)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
              'camera_stream': ([int], False)},
     'pcie': {'parf': (int, True), 'phy': (int, True), 'dbi': (int, True), 'config': (int, True), 'bar': (int, True)},
@@ -1088,7 +1088,7 @@ def table_text(socs, boards):
                     '\t\t},']
         pins = soc.get('pins')
         if pins:
-            out.append(f'\t\t.pins = {{ .tlmm = {pins["tlmm"]:#010x} }},')
+            out.append(f'\t\t.pins = {{ .tlmm = {pins["tlmm"]:#010x}, .irq = {pins.get("irq", 0)} }},')
         camera = soc.get('camera')
         if camera:
             out += ['\t\t.camera = {',

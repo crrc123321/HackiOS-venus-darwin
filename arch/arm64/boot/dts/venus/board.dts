@@ -79,8 +79,8 @@
 
 	thermal {
 		floor-mhz = <1100 1350 1600>;
-		trip = <740>;
-		clear = <680>;
+		trip = <750>;
+		clear = <710>;
 		critical = <950>;
 	};
 

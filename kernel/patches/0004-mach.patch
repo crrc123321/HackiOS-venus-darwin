@@ -1,29 +1,106 @@
 diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
 --- a/bsd/kern/sys_work_interval.c
 +++ b/bsd/kern/sys_work_interval.c
-@@ -265,6 +265,22 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+@@ -37,6 +37,17 @@
+ #include <kern/work_interval.h>
+ 
+ #include <libkern/libkern.h>
++#include <os/atomic_private.h>
++
++extern void darwin_perfctl_work_interval(uint32_t op, uint32_t wi_type,
++    uint64_t start, uint64_t finish, uint64_t deadline) __attribute__((weak));
++
++struct darwin_wi_instance {
++	struct work_interval_instance_params params;
++	uint8_t telemetry[0x28];
++};
++
++static _Atomic uint64_t darwin_wi_next_instance_id = 0;
+ 
+ int
+ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+@@ -265,6 +276,51 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
  
  		break;
  
-+	case 6:
-+	case 7:
-+	case 8:
-+		/*
-+		 * (darwin) Not in the open source: what os_workgroup_interval_start(), _update() and
-+		 * _finish() of Darwin send, for the performance controller, which is not here either.
-+		 * CoreAudio does it in every I/O cycle and logs an error each time it is refused: fifty
-+		 * lines a second from the audio server's real-time thread. For its threads, and only
-+		 * for them, there is nothing to do and nothing wrong. (The window server asks for its
-+		 * frames too, and is used to the refusal.)
-+		 */
++	case WORK_INTERVAL_OPERATION_START:
++	case WORK_INTERVAL_OPERATION_UPDATE:
++	case WORK_INTERVAL_OPERATION_FINISH: {
++		struct darwin_wi_instance inst;
++		uint32_t wi_type = WORK_INTERVAL_TYPE_LAST;
++
++		/* Preserve zero-error CoreAudio fast-return even when arg layout varies. */
 +		if (kern_work_interval_type_of_thread(current_thread()) == WORK_INTERVAL_TYPE_COREAUDIO) {
 +			return 0;
 +		}
-+		return ENOTSUP;
++		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0 ||
++		    uap->len < sizeof(inst.params) || uap->len > sizeof(inst)) {
++			return EINVAL;
++		}
++		bzero(&inst, sizeof(inst));
++		if ((error = copyin(uap->arg, &inst, uap->len)) != 0) {
++			return error;
++		}
++		struct kern_work_interval_instance_args kwii_args = {
++			.work_interval_id = uap->work_interval_id,
++			.instance_id      = inst.params.wiip_instance_id,
++			.start            = inst.params.wiip_start,
++			.finish           = inst.params.wiip_finish,
++			.deadline         = inst.params.wiip_deadline,
++			.complexity       = inst.params.wiip_complexity,
++			.create_flags     = inst.params.wiip_create_flags,
++		};
++		if (kern_work_interval_instance_ctl(current_thread(), operation, &kwii_args, &wi_type) != KERN_SUCCESS) {
++			return EINVAL;
++		}
++		if (operation == WORK_INTERVAL_OPERATION_START) {
++			uint64_t id = kwii_args.instance_id != 0 ? kwii_args.instance_id :
++			    os_atomic_inc(&darwin_wi_next_instance_id, relaxed);
++			if ((error = copyout(&id, uap->arg + offsetof(struct work_interval_instance_params, wiip_instance_id),
++			    sizeof(id))) != 0) {
++				return error;
++			}
++		}
++		if (darwin_perfctl_work_interval != NULL) {
++			darwin_perfctl_work_interval(operation, wi_type, inst.params.wiip_start,
++			    inst.params.wiip_finish, inst.params.wiip_deadline);
++		}
++		return 0;
++	}
 +
  	default:
  		return ENOTSUP;
  	}
+diff --git a/bsd/sys/work_interval.h b/bsd/sys/work_interval.h
+--- a/bsd/sys/work_interval.h
++++ b/bsd/sys/work_interval.h
+@@ -296,6 +296,9 @@ int     work_interval_leave(void);
+ #define WORK_INTERVAL_OPERATION_NOTIFY  0x00000003      /* arg is a work_interval_notification_t */
+ #define WORK_INTERVAL_OPERATION_CREATE2 0x00000004      /* arg is a work_interval_create_params */
+ #define WORK_INTERVAL_OPERATION_JOIN    0x00000005      /* arg is a port_name */
++#define WORK_INTERVAL_OPERATION_START   0x00000006      /* arg is a work_interval_instance_params */
++#define WORK_INTERVAL_OPERATION_UPDATE  0x00000007      /* arg is a work_interval_instance_params */
++#define WORK_INTERVAL_OPERATION_FINISH  0x00000008      /* arg is a work_interval_instance_params */
+ #define WORK_INTERVAL_OPERATION_GET_FLAGS 0x00000009    /* arg is a port name */
+ #define WORK_INTERVAL_OPERATION_SET_NAME  0x0000000a    /* arg is name string (char[WORK_INTERVAL_NAME_MAX])*/
+ #define WORK_INTERVAL_OPERATION_SET_WORKLOAD_ID  0x0000000b    /* arg is a work_interval_workload_id_params */
+@@ -334,6 +337,16 @@ struct work_interval_create_params {
+ 	uint32_t        wicp_create_flags;
+ };
+ 
++struct work_interval_instance_params {
++	uint64_t        wiip_work_interval_id;
++	uint64_t        wiip_instance_id;       /* out param for START, in param for UPDATE and FINISH */
++	uint64_t        wiip_start;
++	uint64_t        wiip_finish;
++	uint64_t        wiip_deadline;
++	uint64_t        wiip_complexity;
++	uint32_t        wiip_create_flags;
++};
++
+ struct work_interval_workload_id_params {
+ 	uint32_t        wlidp_flags;            /* in/out param */
+ 	uint32_t        wlidp_wicreate_flags;   /* in/out param */
 diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
 --- a/libkern/c++/OSKext.cpp
 +++ b/libkern/c++/OSKext.cpp
@@ -988,7 +1065,7 @@ diff --git a/osfmk/kern/thread_group.h b/osfmk/kern/thread_group.h
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c
-@@ -719,6 +719,18 @@ work_interval_get_priority(thread_t thread)
+@@ -719,6 +719,44 @@ work_interval_get_priority(thread_t thread)
  	return priority;
  }
  
@@ -1004,10 +1081,36 @@ diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 +	return work_interval ? work_interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK : WORK_INTERVAL_TYPE_LAST;
 +}
 +
++kern_return_t
++kern_work_interval_instance_ctl(thread_t thread, uint32_t operation,
++    struct kern_work_interval_instance_args *kwii_args, uint32_t *out_type)
++{
++	assert(thread == current_thread());
++	if (kwii_args == NULL || kwii_args->work_interval_id == 0) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	struct work_interval *work_interval = thread->th_work_interval;
++	if (work_interval == NULL || work_interval->wi_id != kwii_args->work_interval_id) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	task_t task = current_task();
++	if (work_interval->wi_creator_uniqueid != get_task_uniqueid(task) ||
++	    work_interval->wi_creator_pidversion != get_task_version(task)) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (out_type != NULL) {
++		*out_type = work_interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK;
++	}
++	if (operation == WORK_INTERVAL_OPERATION_START) {
++		kwii_args->instance_id = 0;
++	}
++	return KERN_SUCCESS;
++}
++
  kern_return_t
  kern_work_interval_get_policy(struct work_interval *work_interval,
      integer_t *policy,
-@@ -1184,6 +1196,12 @@ kern_work_interval_create(thread_t thread,
+@@ -1184,6 +1222,12 @@ kern_work_interval_create(thread_t thread,
  
  	__kdebug_only uint64_t tg_id = 0;
  #if CONFIG_THREAD_GROUPS
@@ -1020,7 +1123,7 @@ diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
  	struct thread_group *tg;
  	if ((create_flags &
  	    (WORK_INTERVAL_FLAG_GROUP | WORK_INTERVAL_FLAG_HAS_WORKLOAD_ID)) ==
-@@ -1198,7 +1216,17 @@ kern_work_interval_create(thread_t thread,
+@@ -1198,7 +1242,17 @@ kern_work_interval_create(thread_t thread,
  		snprintf(name, sizeof(name), "WI%lld (pid %d)", work_interval_id,
  		    work_interval->wi_creator_pid);
  
@@ -1039,7 +1142,7 @@ diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
  
  		thread_group_set_name(tg, name);
  
-@@ -1421,7 +1449,18 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+@@ -1421,7 +1475,18 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
  		 */
  #if CONFIG_THREAD_GROUPS
  		if (!wc_avail) {
@@ -1062,9 +1165,30 @@ diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
 --- a/osfmk/kern/work_interval.h
 +++ b/osfmk/kern/work_interval.h
-@@ -132,6 +132,8 @@ extern kern_return_t
+@@ -51,6 +51,16 @@ struct kern_work_interval_args {
+ 	uint16_t urgency;
+ };
+ 
++struct kern_work_interval_instance_args {
++	uint64_t work_interval_id;
++	uint64_t instance_id;
++	uint64_t start;
++	uint64_t finish;
++	uint64_t deadline;
++	uint64_t complexity;
++	uint32_t create_flags;
++};
++
+ struct kern_work_interval_create_args {
+ 	uint64_t        wica_id;          /* out param */
+ 	mach_port_name_t wica_port;        /* out param */
+@@ -131,7 +141,12 @@ kern_work_interval_join(thread_t thread, mach_port_name_t port_name);
+ extern kern_return_t
  kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
  extern kern_return_t
++kern_work_interval_instance_ctl(thread_t thread, uint32_t operation,
++    struct kern_work_interval_instance_args *kwii_args, uint32_t *out_type);
++extern kern_return_t
  kern_work_interval_set_name(mach_port_name_t port_name, char *name, size_t len);
 +extern uint32_t
 +kern_work_interval_type_of_thread(thread_t thread);

@@ -206,9 +206,11 @@ static uint8_t pon_kpdpwr = PON_GEN3_KPDPWR, pon_resin = PON_GEN3_RESIN;   /* (t
 #define GPIO_REG_PULL           0x42            /* [2:0]: 0 to 3 up (30, 1.5, 31.5 uA, 1.5 with a boost), 4 down, 5 none */
 #define GPIO_REG_ENABLE         0x46            /* [7] */
 
-#define POLL_MS                 32
-#define MINUTE_TICKS            (60 * 1000 / POLL_MS)
-#define LET_GO_LOOKS            (1000 / POLL_MS)        /* a second of looks without a read: its held keys let go */
+#define POLL_IDLE_MS            64
+#define POLL_HELD_MS            16
+#define SUMMARY_FIRST_MS        10000
+#define SUMMARY_PERIOD_MS       60000
+#define LET_GO_LOOKS            32                      /* looks in a row without a read before held keys let go */
 
 static struct button {
 	const char *    name;
@@ -553,12 +555,23 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
-	printf("buttons: step 5: watching%s%s%s, every %u ms: power is the side button\n", power.usable ? " power" : "",
-	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
-	for (unsigned tick = 1;; tick++) {
+	printf("buttons: step 5: watching%s%s%s, every %u ms idle / %u ms active: power is the side button\n",
+	    power.usable ? " power" : "", volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "",
+	    POLL_IDLE_MS, POLL_HELD_MS);
+	uint32_t elapsed_ms = 0, since_summary_ms = 0;
+	bool said_first = false;
+	for (;;) {
+		uint32_t interval_ms;
+
 		buttons_poll();
 		/* once early on as well: a short run is to say what the reads cost too */
-		if (tick % MINUTE_TICKS == 0 || tick == 10 * 1000 / POLL_MS) {
+		if ((!said_first && elapsed_ms >= SUMMARY_FIRST_MS) || since_summary_ms >= SUMMARY_PERIOD_MS) {
+			if (!said_first && elapsed_ms >= SUMMARY_FIRST_MS) {
+				said_first = true;
+			}
+			if (since_summary_ms >= SUMMARY_PERIOD_MS) {
+				since_summary_ms = 0;
+			}
 			say_summary();
 		}
 		if (bus.failed >= 1000 && bus.failed * 2 > bus.reads) {
@@ -575,7 +588,11 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			}
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		interval_ms = (power.down || volume_up.down || volume_down.down ||
+		    power.last || volume_up.last || volume_down.last) ? POLL_HELD_MS : POLL_IDLE_MS;
+		delay_for_interval(interval_ms, NSEC_PER_MSEC);
+		elapsed_ms += interval_ms;
+		since_summary_ms += interval_ms;
 	}
 out:
 	if (steps < 5) {

@@ -88,6 +88,21 @@ goodix_wait_us(uint32_t us)
 #define INTR_DETECTION(v)       ((uint32_t)(v) << 2)    /* 2 with POLARITY: the falling edge */
 #define INTR_DETECTION_MASK     (3u << 2)
 #define INTR_RAW_STATUS_EN      (1u << 4)
+#define INTR_TARGET_SHIFT       5u
+#define INTR_TARGET_MASK        (7u << INTR_TARGET_SHIFT)
+#define INTR_TARGET_KPSS        (3u << INTR_TARGET_SHIFT)       /* SM8350 TLMM target = APSS/KPSS */
+
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_detach(uint32_t intid);
+
+static uint32_t touch_irq_intid;
+static volatile bool touch_irq_active;
+static volatile bool touch_irq_pending;
+static uint64_t touch_irq_count;
+static uint64_t touch_irq_spurious;
+static uint32_t touch_irq_spurious_streak;
+static int touch_irq_event;
 
 /* Which pins, which serial engine and which of its clocks: the board file's touch { } (board/board.h). */
 #define WIRED                   (&darwin_board()->touch)
@@ -1456,35 +1471,87 @@ bring_up(void)
  * (GPIO_INTR_*): the falling edge, raw status on, the interrupt itself left off, as it was.
  */
 static void
+goodix_tlmm_irq(void *context __unused, uint32_t intid)
+{
+	if (tlmm != 0 && (rd(GPIO_INTR_STATUS(PIN_INT)) & 1) != 0) {
+		wr(GPIO_INTR_STATUS(PIN_INT), 0);
+		touch_irq_spurious_streak = 0;
+		__atomic_store_n(&touch_irq_pending, true, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&touch_irq_count, 1, __ATOMIC_RELAXED);
+		thread_wakeup((event_t)&touch_irq_event);
+		return;
+	}
+	/* Shared TLMM summary line asserted by another GPIO: after 4 consecutive misses, mask and fall back. */
+	__atomic_fetch_add(&touch_irq_spurious, 1, __ATOMIC_RELAXED);
+	if (++touch_irq_spurious_streak >= 4) {
+		gic_v3_spi_mask(intid);
+		__atomic_store_n(&touch_irq_active, false, __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&touch_irq_event);
+	}
+}
+
+static void
 touch_latch_on(void)
 {
 	uint32_t cfg = rd(GPIO_INTR_CFG(PIN_INT));
+	uint32_t irq_opt = 1, tlmm_spi = darwin_board()->pins.irq;
 
+	PE_parse_boot_argn("touch_irq", &irq_opt, sizeof(irq_opt));
 	cfg &= ~(INTR_ENABLE | INTR_DETECTION_MASK);
 	cfg |= INTR_DETECTION(2) | INTR_POLARITY | INTR_RAW_STATUS_EN;
 	wr(GPIO_INTR_CFG(PIN_INT), cfg);
 	wr(GPIO_INTR_STATUS(PIN_INT), 0);
+
+	if (irq_opt != 0 && tlmm_spi != 0 && touch_chip == TOUCH_ST_FTS) {
+		uint32_t intid = 32u + tlmm_spi;
+
+		cfg = (cfg & ~INTR_TARGET_MASK) | INTR_TARGET_KPSS;
+		wr(GPIO_INTR_CFG(PIN_INT), cfg);
+		wr(GPIO_INTR_STATUS(PIN_INT), 0);
+		__atomic_store_n(&touch_irq_pending, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&touch_irq_active, true, __ATOMIC_RELEASE);
+		if (gic_v3_spi_attach(intid, false, goodix_tlmm_irq, NULL) == KERN_SUCCESS) {
+			touch_irq_intid = intid;
+			wr(GPIO_INTR_CFG(PIN_INT), cfg | INTR_ENABLE);
+			printf("goodix: TLMM hardware IRQ attached on INTID %u (GPIO %u falling edge)\n", intid, PIN_INT);
+		} else {
+			__atomic_store_n(&touch_irq_active, false, __ATOMIC_RELEASE);
+		}
+	}
 }
 
-/* a report waits: the line low now, or a pulse latched since the last look (taken back here, before the report is read,
- * so that the chip's next pulse is latched anew) */
+/* a report waits: an IRQ arrived, the line is low now, or (when polling) a pulse latched since the last look */
 static bool
-touch_pending(void)
+touch_pending(bool irq_mode)
 {
-	bool latched = (rd(GPIO_INTR_STATUS(PIN_INT)) & 1) != 0;
+	bool from_irq = __atomic_exchange_n(&touch_irq_pending, false, __ATOMIC_ACQ_REL);
+	bool latched = false;
 
-	if (latched) {
-		wr(GPIO_INTR_STATUS(PIN_INT), 0);
+	/* While hardware IRQ mode is active, only the ISR owns and clears GPIO_INTR_STATUS(PIN_INT). */
+	if (!irq_mode) {
+		latched = (rd(GPIO_INTR_STATUS(PIN_INT)) & 1) != 0;
+		if (latched) {
+			wr(GPIO_INTR_STATUS(PIN_INT), 0);
+		}
 	}
-	return latched || !gpio_get(PIN_INT);
+	return from_irq || latched || !gpio_get(PIN_INT);
+}
+
+static bool
+any_touch_down(void)
+{
+	if (touch_chip == TOUCH_ST_FTS) {
+		return st_down_mask != 0;
+	}
+	return contacts_down();
 }
 
 /*
- * Idle look interval while the panel is off (30 ms = ~33 Hz). Short enough that even a quick
- * tap-to-wake is read while the finger is still on the glass; each look is just TLMM register
- * reads with zero SPI traffic unless a falling edge was latched.
+ * Idle look interval while the panel is off (30 ms = ~33 Hz) when polling, or 250 ms safety
+ * timeout when TLMM hardware IRQ is active.
  */
 #define TOUCH_PANEL_OFF_MS      30u
+#define TOUCH_IRQ_IDLE_MS       250u
 
 static volatile bool touch_panel_off;
 
@@ -1494,6 +1561,7 @@ darwin_touch_display_power(bool on)
 	__atomic_store_n(&touch_panel_off, !on, __ATOMIC_RELEASE);
 	if (on) {
 		thread_wakeup((event_t)&touch_panel_off);
+		thread_wakeup((event_t)&touch_irq_event);
 	}
 }
 
@@ -1562,11 +1630,21 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    done ? "acknowledged" : "NOT ACKNOWLEDGED");
 		}
 	}
-	for (unsigned tick = 1; !__atomic_load_n(&leaving, __ATOMIC_SEQ_CST); tick++) {
-		uint64_t looked = micros_now(), read_at;
+	uint64_t last_summary = micros_now();
+	bool irq_fallback_logged = false;
 
-		/* a report waits (the line low, or a pulse latched); look anyway every 80 ms in case one is missed */
-		if (touch_pending()) {
+	while (!__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+		uint64_t looked = micros_now(), read_at;
+		bool irq_mode = __atomic_load_n(&touch_irq_active, __ATOMIC_ACQUIRE);
+
+		if (!irq_mode && touch_irq_intid != 0 && !irq_fallback_logged) {
+			irq_fallback_logged = true;
+			printf("goodix: TLMM IRQ %u saw non-touch GPIO activity (%llu): fell back to polling\n",
+			    touch_irq_intid, __atomic_load_n(&touch_irq_spurious, __ATOMIC_RELAXED));
+		}
+
+		/* a report waits (IRQ, line low, or a pulse latched); when polling, look every 80 ms as safety */
+		if (touch_pending(irq_mode)) {
 			idle = 0;
 			hot = 100000 / fast_us;         /* (looked at quickly for 100 ms after a report: the chip's own pace) */
 			if (!chip_look()) {
@@ -1578,7 +1656,8 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			if (latency) {
 				darwin_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
-		} else if (!__atomic_load_n(&touch_panel_off, __ATOMIC_ACQUIRE) && ++idle >= idle_looks) {
+		} else if (!__atomic_load_n(&touch_panel_off, __ATOMIC_ACQUIRE) &&
+		    ((irq_mode && any_touch_down()) || (!irq_mode && ++idle >= idle_looks))) {
 			idle = 0;
 			if (!chip_look()) {
 				break;
@@ -1587,13 +1666,30 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			reading += micros_now() - looked;
 		}
 		before = looked;
-		if (tick % (60 * (1000000 / poll_us)) == 0 && hot == 0) {
+		if (looked - last_summary >= 60000000ULL && hot == 0) {
+			last_summary = looked;
 			printf("%s: so far %u reports in %u looks (%u bad), %u finger positions, the last at %u, %u; "
-			    "interrupt line %s; a report takes %llu us to read; the line looked at every %u us, reports %s a second\n",
+			    "interrupt line %s (irqs=%llu, mode=%s); a report takes %llu us to read; reports %s a second\n",
 			    chip_name(), seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x, seen.last_y,
-			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0, poll_us, report_rate);
+			    gpio_get(PIN_INT) ? "high" : "low", __atomic_load_n(&touch_irq_count, __ATOMIC_RELAXED),
+			    irq_mode ? "irq" : "poll", reads ? reading / reads : 0, report_rate);
 		}
-		if (hot != 0) {
+		if (irq_mode) {
+			uint32_t wait_us = hot != 0 ? fast_us : (TOUCH_IRQ_IDLE_MS * 1000u);
+
+			if (hot != 0) {
+				hot--;
+			}
+			assert_wait_timeout((event_t)&touch_irq_event, THREAD_UNINT, wait_us, NSEC_PER_USEC);
+			if (__atomic_load_n(&touch_irq_pending, __ATOMIC_ACQUIRE) ||
+			    !__atomic_load_n(&touch_irq_active, __ATOMIC_ACQUIRE) ||
+			    !gpio_get(PIN_INT) ||
+			    __atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		} else if (hot != 0) {
 			hot--;
 			sleep_us(fast_us);
 		} else if (__atomic_load_n(&touch_panel_off, __ATOMIC_ACQUIRE)) {
@@ -1620,6 +1716,15 @@ void
 darwin_goodix_quiesce(void)
 {
 	__atomic_store_n(&leaving, true, __ATOMIC_SEQ_CST);
+	if (touch_irq_intid != 0) {
+		if (tlmm != 0) {
+			wr(GPIO_INTR_CFG(PIN_INT), rd(GPIO_INTR_CFG(PIN_INT)) & ~INTR_ENABLE);
+			wr(GPIO_INTR_STATUS(PIN_INT), 0);
+		}
+		gic_v3_spi_detach(touch_irq_intid);
+		touch_irq_intid = 0;
+		__atomic_store_n(&touch_irq_active, false, __ATOMIC_RELEASE);
+	}
 	/* (nothing switched on, or all of it off again already: a chip that was not found) */
 	if (tlmm == 0 || !(io_voted || avdd_on || int_pulled || bus_taken || gcc_journal.count != 0)) {
 		return;
@@ -1628,8 +1733,9 @@ darwin_goodix_quiesce(void)
 		spin_us(1000);          /* (the thread finishing the report it reads: 100 ms at most, a stopped core's never ends) */
 	}
 	power_down();
-	printf("goodix: at the run's end: %u reports in %u looks; the chip held in reset, its analog supply off, its I/O supply %s\n",
-	    seen.reports, seen.polls, io_voted ? "STILL ASKED FOR" : "off");
+	printf("goodix: at the run's end: %u reports in %u looks (irqs=%llu, spurious=%llu); the chip held in reset, its analog supply off, its I/O supply %s\n",
+	    seen.reports, seen.polls, __atomic_load_n(&touch_irq_count, __ATOMIC_RELAXED),
+	    __atomic_load_n(&touch_irq_spurious, __ATOMIC_RELAXED), io_voted ? "STILL ASKED FOR" : "off");
 }
 
 void
