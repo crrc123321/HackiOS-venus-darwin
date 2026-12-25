@@ -54,20 +54,23 @@ python3 tools/boards.py check
 export IOS=/path/to/ios27
 export PATH="/usr/lib/llvm-20/bin:$PATH"
 
-# 1. 编译 XNU 12377 内核（需 Clang 20，输出至上级 ../xnu-12377-darwin/BUILD/obj/mach.development.bcm2837）
+# 1. 编译 QCA6490 Wi-Fi 驱动对象（自动拉取并打补丁，含上游 ath11k dp_rx.c 1 kHz 轮询修复）
+IOS="$IOS" kernel/lx/build.sh
+
+# 2. 编译 XNU 12377 内核（需 Clang 20，输出至上级 ../xnu-12377-darwin/BUILD/obj/mach.development.bcm2837）
 XNU_CLANG_DIR=/usr/lib/llvm-20/bin IOS="$IOS" kernel/build.sh
 
-# 2. 编译独立 UEFI 加载器与图形双启动菜单（输出 arch/arm64/boot/loader.efi）
+# 3. 编译独立 UEFI 加载器与图形双启动菜单（输出 arch/arm64/boot/loader.efi）
 #    若 8GB 机型修改过 PAYLOAD_BASE，请额外传入 LOADER_CFLAGS="-DPAYLOAD_BASE=0x...ULL"
 IOS="$IOS" arch/arm64/boot/build.sh
 
-# 3. 编译 ArcturusEngine Metal 运行时（arm64e，需 llvm-ar 在 PATH 中）
+# 4. 编译 ArcturusEngine Metal 运行时（arm64e，需 llvm-ar 在 PATH 中）
 IOS="$IOS" darwin/userland/arcturus.sh
 
-# 4. 编译 iOS 用户态注入库（Wi-Fi、SPU、音频、相机、状态栏、壁纸等）
+# 5. 编译 iOS 用户态注入库（Wi-Fi、SPU、lsreg、音频、相机、状态栏、壁纸等）
 IOS="$IOS" darwin/userland/inj26.sh
 
-# 5. 打包小镜像（$IOS/root26-darwin.apfs）与常驻 Loader 镜像（$IOS/flashboot.apfs）
+# 6. 打包小镜像（$IOS/root26-darwin.apfs，含裁剪后 /darwin/xpc/launchd.plist 与 thermald）与常驻 Loader 镜像（$IOS/flashboot.apfs）
 IOS="$IOS" darwin/userland/root26-darwin.sh
 ```
 

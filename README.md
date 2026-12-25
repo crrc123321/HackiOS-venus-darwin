@@ -26,11 +26,11 @@
 ## 1. 核心亮点
 
 - **iPhone 11 Pro Max 点对点级画质**：移植目标规格切换为 iPhone 11 Pro Max，渲染分辨率从 `1792×828` 提升至 `2688×1242`（像素数提升 2.25 倍），在小米 11 2K OLED 屏上接近点对点显示。
-- **APFS 原生数据持久化 & UFS 直启**：采用上游原生 APFS 数据卷方案，直接从 UFS 闪存启动系统，支持正确读取分区容量与跨重启写盘保存应用与设置。
-- **Arcturus Engine 全局 Metal（`metal_all=1`）与多轮深度性能优化**：支持 `Adreno 660` 硬件 Fence IRQ（100% 零轮询）与 5 档按需 DVFS（315–840 MHz，触摸直冲 676 MHz / 50 ms 快速响应）、激活 SM8350 3 MB LLCC 系统缓存（CPUSS 3 MB + GPUHTW 1 MB + GPU SCID 12 1 MB）、实现全格式片上清屏的零 DRAM 延迟分配 `MTLStorageModeMemoryless` 与 ARM64 NEON 16 像素并行 `YCbCr -> RGBA8` 转换，并升级 120 Hz 高优先级无抖动 VSync 与 TE 精准翻页唤醒；300 秒真机实测峰值达 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、P90 **108.3 fps**、**90.1% 帧 `≤ 18 ms`**、GPU 等待中位 `7.95 ms`）。
-- **应用生态与基础 Apple 服务**：修复 App Store、天气等部分 Apple 服务加载；集成 Jailbroken 环境与 TrollStore Lite，可直接安装第三方解密 `.ipa`。
+- **APFS 原生数据持久化 & UFS 直启**：采用上游原生 APFS 数据卷方案，直接从 UFS 闪存启动系统，支持正确读取分区容量与跨重启写盘保存应用与设置；并修复大卷 `apfs_w_queues_full()` 误判导致的写盘提交风暴，`/var/jb` 挂载耗时从 ~35 s 降至 ~2 s，UFS 轮询开销下降 95%+。
+- **Arcturus Engine 全局 Metal（`metal_all=1`）与多轮深度性能优化**：支持 `Adreno 660` 硬件 Fence IRQ（100% 零轮询）、RBBM 硬件时钟门控与 5 档按需 DVFS（315–840 MHz，触摸直冲 676 MHz / 50 ms 快速响应）、激活 SM8350 3 MB LLCC 系统缓存（CPUSS 3 MB + GPUHTW 1 MB + GPU SCID 12 1 MB）、实现全格式片上清屏的零 DRAM 延迟分配 `MTLStorageModeMemoryless` 与 ARM64 NEON 16 像素并行 `YCbCr -> RGBA8` 转换，并升级 120 Hz 高优先级无抖动 VSync 与 TE 精准翻页唤醒；300 秒真机实测峰值达 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、P90 **108.3 fps**、**90.1% 帧 `≤ 18 ms`**、GPU 等待中位 `7.95 ms`）。
+- **应用生态与基础 Apple 服务**：修复 App Store、天气等部分 Apple 服务加载；集成 Jailbroken 环境与 TrollStore Lite，支持开机自动注册 `/var/jb/Applications` 与侧载应用，并在 `libdarwin-lsreg.dylib` 中拦截 **Rebuild Icon Cache** 自动重注册，彻底解决重启或刷新图标缓存后 TrollStore Lite 及侧载应用消失的问题。
 - **完整日常外设与真实断电关机**：触屏（接入 TLMM 硬件中断）、双扬声器、听筒、麦克风、18W 有线充 + 无线充电、线性马达全局触感、自动亮度、手电筒、前后多摄、Wi-Fi、蓝牙音频及 iOS 内真实 PSCI 断电关机均已打通。
-- **温控与底层开销深度治理**：补全 XNU `work_interval` Op 6/7/8 帧周期联动预升频、EL0 时间基 `SVC` 汇编快速陷阱（定时器陷阱归零）、GPU 写面跳过冗余缓存刷出（刷出流量降低 99.8%）、SMMU `dma-coherent` 批映射与 `75°C / 71°C` 平滑温控回滞，不再冲到 100℃ 过热关机，稳态 SoC 温度回落至 ~68–71℃。
+- **CPU 深度休眠、息屏省电与全栈温控治理**：修复 PSCI 24 MHz→19.2 MHz 广播定时器换算与小核 SPI 路由（`CPU_SUSPEND` 从 0 跃升至 **3,300+ 次/10 s**）、修复上游 Linux `ath11k` `dp_rx.c` 空环返回 1 导致的 1 kHz 轮询锁死并加入息屏 10 Hz 退避（PCIe MMIO 写入量降低 **92.5%+**）、新增息屏 GPU 运行时 Slumber（GX/GMU/RSCC 断电休眠、亮屏 ~10 ms 无缝唤醒）、息屏 0 Hz VSync 与 0 Hz 功放休眠、打通 `kern.darwin.thermal_pressure` → `/darwin/bin/thermald` 系统温控压力上报，并参考 iDroid 精简 78 个无效后台守护进程（`497` 任务、`0` `failed lookup`）。真机息屏实测 `kernel_task` CPU 耗时暴降 **92.4%**（`7,433 ms → 567 ms` / 10 s），SoC 回落至 **45–47℃**、电池 **34–36℃**、待机电流 **68–265 mA**。
 - **脱机双系统切换**：内置图形化 UEFI 双启动菜单（`boot_b`，当前支持音量键选择 + 电源键确认，暂不支持触屏），配合 Android 侧 [SwitchToiOS](https://github.com/crrc123321/SwitchToiOS) 实现脱离电脑在 HyperOS 与 iOS 27 之间双向切换。
 
 ## 2. 硬件与功能支持状态
@@ -46,9 +46,9 @@
 | ✅ | 显示与亮度 | 2688×1242 渲染、手动亮度滑块、OLED 平滑亮灭屏渐变、**自动亮度调节**、手电筒可用 |
 | ✅ | 震动与触感 | AW8697 线性马达与 iOS 系统全局触感反馈可用 |
 | ✅ | 运动与姿态 | 陀螺仪、加速度计、自动旋转、抬手亮屏可用 |
-| ✅ | 电源管理与温控 | 温控保护生效；iOS 系统内关机可实现**真实断电**（支持关机充电） |
-| ✅ | 越狱与三方应用 | Jailbroken 环境 + TrollStore Lite，可正常安装第三方应用 |
-| 🟡 | Wi-Fi | 支持普通家用 WPA2/WPA3 搜索、连接与上网，实测峰值约 ~300 Mbps；优化初始化后可在进入锁屏 **18 秒内自动连上已保存 Wi-Fi**。企业级加密（WPA-Enterprise）未实测；设置页中 Wi-Fi 6 仍显示为 Wi-Fi 5 |
+| ✅ | 电源管理与温控 | PSCI 深度休眠（`CPU_SUSPEND` 3,300+ 次/10 s）、息屏 GPU/VSync/功放/Wi-Fi 联合降耗与 `/darwin/bin/thermald` 温控上报生效，息屏 SoC 45–47℃ / 电池 34–36℃ / 电流 68–265 mA；iOS 内关机可实现**真实断电**（支持关机充电） |
+| ✅ | 越狱与三方应用 | Jailbroken 环境 + TrollStore Lite，开机自动注册应用且支持 **Rebuild Icon Cache** 后自动保留图标，可稳定安装第三方 `.ipa` |
+| 🟡 | Wi-Fi | 支持普通家用 WPA2/WPA3 搜索、连接与上网，实测峰值约 ~300 Mbps；可在进入锁屏 **18 秒内自动连上已保存 Wi-Fi**，并已修复上游 `ath11k` 1 kHz 轮询锁死与加入息屏 10 Hz 退避。企业级加密（WPA-Enterprise）未实测；设置页中 Wi-Fi 6 仍显示为 Wi-Fi 5 |
 | 🟡 | 蓝牙 | 支持搜索、配对与蓝牙音频播放，已修复“扬声器发声后再切回蓝牙音频导致蓝牙挂死/反复重启”的 Bug；**蓝牙麦克风不可用** |
 | 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine 2.0 / Adreno 660），完成全栈深度优化（3 MB LLCC、GPU 硬件 Fence IRQ + 50 ms 响应 5 档 DVFS、零 DRAM `Memoryless` 全格式片上清屏、NEON YCbCr 转换、`work_interval` 联动预升频、高优先级无合并抖动 120 Hz VSync/TE 翻页唤醒等）；300 秒实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`），发热较早期明显改善；视频播放仍仅靠 CPU 软解 |
 | 🟡 | 摄像头 | 前摄与后置多摄（主摄/超广角/微距）硬件均已打通，对焦与调色正常，新增 `3.2x` 作为长焦微距镜头入口，预览理想状态约 30 fps；多摄切换方案偏临时，视觉过渡不够平滑 |
@@ -77,7 +77,8 @@
 ```bash
 # 1. 在 HackiOS-UEFI-venus 中编译小米 11 底层 UEFI 三件套，复制到 firmware/venus/uefi/
 # 2. 核对并修改 arch/arm64/boot/dts/venus/board.dts 中的 storage { } 为本机 darwin 分区 GUID/LBA
-# 3. 编译内核、独立 loader.efi、ArcturusEngine 与用户态镜像（每条命令均需带 IOS=...，需 LLVM 20）
+# 3. 编译 Wi-Fi 驱动、内核、独立 loader.efi、ArcturusEngine 与用户态镜像（每条命令均需带 IOS=...，需 LLVM 20）
+IOS=/path/to/ios27 kernel/lx/build.sh
 XNU_CLANG_DIR=/usr/lib/llvm-20/bin IOS=/path/to/ios27 kernel/build.sh
 IOS=/path/to/ios27 arch/arm64/boot/build.sh
 PATH="/usr/lib/llvm-20/bin:$PATH" IOS=/path/to/ios27 darwin/userland/arcturus.sh

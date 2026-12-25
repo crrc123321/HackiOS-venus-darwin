@@ -8,7 +8,7 @@
 
 ## 1. 必须严格遵守的硬性红线
 
-1. **环境变量 `IOS` 与 LLVM 20 必填**：运行 `make`、`./bench`、`kernel/build.sh`、`arch/arm64/boot/build.sh`、`arch/arm64/boot/mkdualboot.sh` 或 `darwin/userland/*.sh` 前，必须传入 `IOS=/path/to/your/ios27-dir`（指向已解包官方 IPSW、固件与 `root26-darwin.apfs` / `flashboot.apfs` 的本地目录）；编译内核需传 `XNU_CLANG_DIR=/usr/lib/llvm-20/bin`（Clang 18 缺少 `__builtin_clzg`），编译 `darwin/userland/arcturus.sh` 需将 `/usr/lib/llvm-20/bin` 加入 `PATH` 以提供 `llvm-ar`。
+1. **环境变量 `IOS` 与 LLVM 20 必填**：运行 `make`、`./bench`、`kernel/lx/build.sh`、`kernel/build.sh`、`arch/arm64/boot/build.sh`、`arch/arm64/boot/mkdualboot.sh` 或 `darwin/userland/*.sh` 前，必须传入 `IOS=/path/to/your/ios27-dir`（指向已解包官方 IPSW、固件与 `root26-darwin.apfs` / `flashboot.apfs` 的本地目录）；编译内核需传 `XNU_CLANG_DIR=/usr/lib/llvm-20/bin`（Clang 18 缺少 `__builtin_clzg`），编译 `darwin/userland/arcturus.sh` 需将 `/usr/lib/llvm-20/bin` 加入 `PATH` 以提供 `llvm-ar`。修改 `kernel/lx/` 后需先运行 `kernel/lx/build.sh` 再编内核。
 2. **`cmdline` 长度绝对不能超过 608 字节（`BOOT_LINE_LENGTH`）**：小米 11 默认启动参数已接近上限；新增任何启动/调试参数前必须核对字节数，超限会触发 `arch/arm64/boot/src/run.c` 拒绝启动并导致看门狗直接将手机复位回 Android。
 3. **临时精简参数时绝对不要删除 `sound_gain=0`**：配合 `BENCH_PLAIN=1` 精简非关键调试参数时，必须保留 `sound_gain=0`，否则启动前 1 分钟 CS35L41 扬声器会出现严重破音/过载。
 4. **每次 `./bench` 跑完后必须复位 Bootloader**：在连续调试轮次之间执行 `fastboot reboot bootloader` 回到干净的 ABL 环境再引导下一轮；否则残留内存状态或双内核叠加会导致第二个内核直接崩溃复位。手机若掉回 Android，可用 `./bench enter` 自动进 Fastboot 并拉起常驻 Loader。
@@ -38,12 +38,15 @@
 | `arch/arm64/boot/dts/venus/` | 小米 11 板级描述（`board.dts`）与 SM8350 SoC 寄存器/时钟基址（`soc.dtsi`） |
 | `arch/arm64/boot/src/bootmenu.c` & `bootmenu_icons.h` | 脱机图形双启动菜单（HyperOS / iOS 27、PMIC SPMI 按键轮询、离屏局部重绘倒计时、LUN4 GPT 切回 A 槽、读取 UFS LBA 2800000 脱机载荷） |
 | `arch/arm64/boot/mkdualboot.sh` | 一键打包 `ios-boot.img`（`boot_b`）与 `ios-payload.bin`（UFS `darwin` LBA 2800000） |
-| `arch/arm64/kernel/psci_smp.c` & `gic_v3_irq.c` | 满血 8 核拉起、SPI 默认路由至小核集群 (Cluster 0) 与真实 PSCI 断电关机 |
-| `drivers/board/` | SM8350/小米 11 板级驱动（`adreno.c` 硬件 Fence IRQ + 5 档 DVFS + `GBIF_SCACHE`、`cpufreq.c` 3 MB LLCC + `work_interval` 联动、`goodix.c` ST FTS TLMM 硬件中断 `INTID 240`、`buttons.c` 自适应轮询、`thermal.c`、`adsp.c`、`ssc.c`、`wifi_pcie`、`bt_*`、`ufs_*` 等） |
-| `drivers/iokit/BoardGPU.cpp`、`MiniIOSurface.cpp` & `MiniIOMobileFramebuffer.cpp` | GPU 提交与事件驱动 `shownWaits`、小 BO 池、GPU 写面跳过冗余缓存刷出、split-pipe 零拷贝显示翻页 |
+| `arch/arm64/kernel/psci_smp.c` & `gic_v3_irq.c` | 满血 8 核拉起、PSCI 深度休眠（24 MHz→19.2 MHz `CNTV` 广播换算 + 5 ms 驻留阈值）、最低 MPIDR 小核 SPI 路由与真实 PSCI 断电关机 |
+| `fs/apfs/apfs_w.c` & `apfs_rw.c` | 原生 APFS 写入引擎（修复大卷 `apfs_w_queues_full()` 误判引发的写盘提交风暴；亮屏 5 s / 息屏 10 s 后台批量提交） |
+| `kernel/lx/build.sh`、`src/lx_base.c` & `src/lx_bus.c` | QCA6490 `ath11k` 补丁构建（含上游 `dp_rx.c` `quota--` 越界 1 kHz 轮询修复）、事件驱动 LinuxKPI 定时器与息屏 10 Hz Wi-Fi 轮询退避 |
+| `drivers/board/` | SM8350/小米 11 板级驱动（`adreno.c` 硬件 Fence IRQ + RBBM 时钟门控 + 息屏 GX/GMU Slumber + 5 档 DVFS、`cpufreq.c` 3 MB LLCC + 息屏小核亲和、`backlight.c` 亮灭屏联动、`adsp.c`/`slpi.c` SMEM 缓存与息屏降频、`sound_venus.inc`/`venus_cs35_output.inc` 静音暂停与息屏 0 Hz 功放休眠、`thermal.c` `kern.darwin.thermal_pressure` 上报、`goodix.c` TLMM 硬中断、`wifi_pcie.c`、`bt_*` 等） |
+| `drivers/iokit/BoardGPU.cpp`、`MiniIOSurface.cpp` & `MiniIOMobileFramebuffer.cpp` | GPU 提交与息屏延迟 Slumber / 唤醒、`shownWaits`、小 BO 池、GPU 写面跳过冗余缓存刷出、split-pipe 零拷贝显示翻页与息屏 0 Hz VSync |
 | `drivers/iokit/BoardSPU.cpp` & `userland/userland/src/spu_fusion.h` | 原生 `AppleSPUHID` 栈与 SLPI 硬件融合传感器（`rotv`/`game_rv`/`mag_cal`） |
-| `graphics/arcturus/` | Arcturus Engine 2.0（Adreno 660 渲染管线、零 DRAM 延迟分配 `MTLStorageModeMemoryless`、NEON YCbCr 转换与 AIR→NIR→IR3 编译器；注意修改时尽量不改动参与 `IOS_CACHE_BUILD` 哈希的头文件，以免令设备持久盘已编译 `.stage` 缓存失效） |
-| `darwin/userland/` | 用户态构建脚本（`arcturus.sh`、`inj26.sh`、`root26-darwin.sh`）与小米 11 独立 shim（`inject_wifid.c`、`inject_lsreg.m`、`inject_mictuning.c`、`apple_spu_shim.c`、`iohidlib_shim.c`） |
+| `graphics/arcturus/` | Arcturus Engine 2.0（Adreno 660 渲染管线、零 DRAM 延迟分配 `MTLStorageModeMemoryless`、NEON YCbCr 转换、0 Hz 空闲 watchdog 退避与 AIR→NIR→IR3 编译器；注意修改时尽量不改动参与 `IOS_CACHE_BUILD` 哈希的头文件，以免令设备持久盘已编译 `.stage` 缓存失效） |
+| `userland/userland/mkjobs.py`、`src/thermald.c` & `init/init.c` | iDroid 参考的 78 守护进程精简（`/darwin/xpc/launchd.plist` bindfs 覆盖，零 `failed lookup`）与用户态温控压力守护进程 `/darwin/bin/thermald` |
+| `darwin/userland/` | 用户态构建脚本（`arcturus.sh`、`inj26.sh`、`root26-darwin.sh` 含一次性越狱初始化与开机 `uicache` 自动注册）与小米 11 独立 shim（`inject_wifid.c`、`inject_lsreg.m` 含 Rebuild Icon Cache 重注册钩子、`inject_mictuning.c`、`apple_spu_shim.c`、`iohidlib_shim.c`、`stage_sysapps.m`） |
 | `kernel/patches/` | 面向 Apple XNU 12377 的内核补丁（含 `locore.s` EL0 时间基快速陷阱、`status.c` EL0 `FEAT_SSBS`、`proc_reg.h` Inner-Shareable、`sched_clutch.c` UI 关键线程组、`sys_work_interval.c` Op 6/7/8 与 `bootargs.c` 内核默认 boot-arg 表） |
 | `tools/fetchlog.py` | 从 UFS `darwin` 分区拉取 96 MiB 环形原始内核日志 |
 
@@ -86,7 +89,7 @@ python3 -m py_compile tools/fetchlog.py arch/arm64/boot/mkboot.py arch/arm64/boo
 详见 [`docs/venus/known-issues.md`](docs/venus/known-issues.md)，优先级较高的方向包括：
 1. **指南针转动方位角跳变**：静置已稳，但转动时受 SLPI `mag_cal` 在线偏置收敛阶跃影响仍存在单帧跳变（入口：`drivers/board/ssc.c`、`userland/userland/src/spu_fusion.h`）。
 2. **1 分钟自动锁屏/熄屏未生效**：已移除 `inject.c` 中每 1 秒重发方向与环境光的定时器，但 `SBBacklightIdleTimer` 仍未稳定触发自动熄屏。
-3. **极限重负载温控与 NativeMetal 评估**：当前全栈优化已实现 300 秒实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 82.1 fps、90.1% 帧 `≤ 18 ms`、中位 SoC 温度 74℃），但视频硬解与持续高负载 3D 场景仍受限于骁龙 888 功耗墙，后续可评估实验性 `NativeMetal` 路线。
+3. **极限重负载温控与 NativeMetal 评估**：息屏待机与基础休眠已彻底打通（`CPU_SUSPEND` 3,300+ 次/10 s、息屏 `kernel_task` 降 92.4% 至 567 ms、SoC 45–47℃、电池 34–36℃、待机电流 68–265 mA），亮屏常规交互峰值达 **123.8 fps**（活跃中位 82.1 fps）；但视频硬解与持续重负载 3D 场景仍受限于骁龙 888 功耗墙，后续可评估实验性 `NativeMetal` 路线。
 4. **图形双启动菜单触屏支持**：目前 `bootmenu.c` 仅支持 PMIC 音量键/电源键交互，可扩展 FTS SPI 触控轮询。
 
 ---

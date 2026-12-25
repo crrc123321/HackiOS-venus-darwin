@@ -19,4 +19,4 @@
 - 底层 UEFI 固件三件套（`SILICIUM_UEFI.fd`、`BootShim.bin`、`device-tree.dtb`）：由 [`HackiOS-UEFI-venus`](https://github.com/crrc123321/HackiOS-UEFI-venus) 本地编译后放入 `firmware/venus/uefi/`。
 - 高通/小米闭源固件（ADSP/SLPI、Adreno 660、WCN685x Wi-Fi/BT、摄像头/音频校准）与 Apple iOS 27 IPSW / `DeviceTree.bin`：由使用者从自己设备与官方渠道本地提取，永不入库。
 
-完整功能状态、编译教程与双启动安装步骤见顶层 [README.md](../../../../README.md) 与 [docs/venus/](../../../../docs/venus/building.md)。
+完整功能状态、编译教程与双启动安装步骤见顶层 [README.md](../../../../../README.md) 与 [docs/venus/](../../../../../docs/venus/building.md)。

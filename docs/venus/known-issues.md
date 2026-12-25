@@ -32,10 +32,12 @@
 
 ## 3. 极限重负载下的功耗墙与视频软解
 
-- **现状**：经过多轮全栈性能与功耗治理（激活 SM8350 3 MB LLCC、Adreno 660 硬件 Fence IRQ 与 50 ms 响应 5 档按需 DVFS、GPU 写面跳过冗余缓存刷出、SMMU `dma-coherent` 批映射、EL0 时间基汇编快速陷阱、`work_interval` Op 6/7/8 帧周期预升频、触摸 TLMM 硬件中断、零 DRAM 延迟分配 `MTLStorageModeMemoryless` 与全格式片上 GMEM 清屏、NEON YCbCr 转换、高优先级无抖动 120 Hz VSync/TE 翻页唤醒及 `75°C / 71°C` 温控回滞），300 秒真机实测常规桌面与高频交互峰值可达 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`、GPU 等待中位 `7.95 ms`），SoC 中位温度维持在 ~74℃。
+- **现状**：
+  - **息屏深度休眠与待机功耗已彻底打通**：完成 PSCI `CPU_SUSPEND`（24 MHz→19.2 MHz 广播定时器换算 + 5 ms 驻留 + 最低 MPIDR 小核 SPI 路由，实测 3,300+ 次/10 s）、APFS `apfs_w_queues_full()` 大卷提交风暴修复、上游 Linux `ath11k` `dp_rx.c` 1 kHz 轮询锁死修复与息屏 10 Hz 退避、息屏 GPU 运行时 Slumber（GX/GMU/RSCC 断电休眠）、息屏 0 Hz VSync 与 0 Hz CS35L41 功放休眠、`kern.darwin.thermal_pressure` → `/darwin/bin/thermald` 压力通知及 78 个无效守护进程精简；真机息屏实测 `kernel_task` CPU 耗时下降 **92.4%**（`7,433 ms → 567 ms` / 10 s），SoC 稳定在 **45–47℃**、电池 **34–36℃**、待机电流 **68–265 mA**。
+  - **亮屏交互性能**：配合 SM8350 3 MB LLCC、Adreno 660 硬件 Fence IRQ + RBBM 时钟门控 + 50 ms 响应 5 档按需 DVFS、GPU 写面跳过冗余刷出、SMMU `dma-coherent`、EL0 时间基快速陷阱、`work_interval` Op 6/7/8 预升频、零 DRAM `MTLStorageModeMemoryless` 与 NEON YCbCr 转换，300 秒真机实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`）。
 - **剩余优化空间**：
   - 长时间运行大型 3D 渲染或高清视频软解时，骁龙 888 在 `2688×1242` 渲染下仍会触及温控回落；
-  - 后续可继续探索更精细的用户态后台功耗管理，以及跟进社区 `NativeMetal` 路线对比评估。
+  - 后续可继续深挖亮屏期后台用户态唤醒与跟进社区 `NativeMetal` 路线对比评估。
 
 ## 4. 图形双启动菜单暂不支持触屏
 

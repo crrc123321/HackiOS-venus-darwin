@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSES/other/MITNC-1.1
+/*
+ * stage_sysapps: one-time boot helper that stages removable Apple system apps from /Applications
+ * into /private/var/containers/Bundle/Application with MobileContainerManager metadata (gated on
+ * .darwin_staged_apps_v1) and clears stale LaunchServices .csstore caches once so lsd rebuilds
+ * cleanly against the persistent Data volume.
+ */
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #include <sys/stat.h>
