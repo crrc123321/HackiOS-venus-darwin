@@ -77,7 +77,9 @@ loader core, and HackiOS userland derivatives; `MIT` for upstream tools and docu
 
 Standalone original files authored by `crrc123321` for the Xiaomi Mi 11 (`venus`) port — including the
 top-level `README.md`, `AGENTS.md`, `docs/venus/*`, `arch/arm64/boot/dts/venus/*`, `arch/arm64/boot/mkdualboot.sh`,
-`tools/fetchlog.py`, `drivers/board/video.c`, `drivers/board/video.h`, `drivers/board/video_hfi_gen1.h`, `workbench/video_hfi_test.c`,
+`tools/fetchlog.py`, `drivers/board/video.c`, `drivers/board/video.h`, `drivers/board/video_hfi_gen1.h`,
+`drivers/iokit/BoardVideoParavirt.cpp`, `drivers/iokit/BoardVideoParavirtWire.h`, `workbench/video_hfi_test.c`,
+`workbench/vtpv_wire_test.c`,
 and standalone userland helper files carrying `SPDX-License-Identifier: LicenseRef-MITNC-1.1` —
 are licensed under the **MIT + No Capture License (MITNC-1.1)** (`LICENSES/other/MITNC-1.1`, Copyright (c) 2026 crrc123321).
 

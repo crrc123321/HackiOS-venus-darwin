@@ -50,12 +50,12 @@
 | ✅ | 越狱与三方应用 | Jailbroken 环境 + TrollStore Lite，开机自动注册应用且支持 **Rebuild Icon Cache** 后自动保留图标，可稳定安装第三方 `.ipa` |
 | 🟡 | Wi-Fi | 支持普通家用 WPA2/WPA3 搜索、连接与上网，实测峰值约 ~300 Mbps；可在进入锁屏 **18 秒内自动连上已保存 Wi-Fi**，并已修复上游 `ath11k` 1 kHz 轮询锁死与加入息屏 10 Hz 退避。企业级加密（WPA-Enterprise）未实测；设置页中 Wi-Fi 6 仍显示为 Wi-Fi 5 |
 | 🟡 | 蓝牙 | 支持搜索、配对与蓝牙音频播放，已修复“扬声器发声后再切回蓝牙音频导致蓝牙挂死/反复重启”的 Bug；**蓝牙麦克风不可用** |
-| 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine 2.0 / Adreno 660），完成全栈深度优化（3 MB LLCC、GPU 硬件 Fence IRQ + 50 ms 响应 5 档 DVFS、零 DRAM `Memoryless` 全格式片上清屏、NEON YCbCr 转换、`work_interval` 联动预升频、高优先级无合并抖动 120 Hz VSync/TE 翻页唤醒等）；300 秒实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`），发热较早期明显改善；视频播放仍仅靠 CPU 软解 |
+| 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine 2.0 / Adreno 660），完成全栈深度优化（3 MB LLCC、GPU 硬件 Fence IRQ + 50 ms 响应 5 档 DVFS、零 DRAM `Memoryless` 全格式片上清屏、NEON YCbCr 转换、`work_interval` 联动预升频、高优先级无合并抖动 120 Hz VSync/TE 翻页唤醒等）；300 秒实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`），发热较早期明显改善 |
 | 🟡 | 摄像头 | 前摄与后置多摄（主摄/超广角/微距）硬件均已打通，对焦与调色正常，新增 `3.2x` 作为长焦微距镜头入口，预览理想状态约 30 fps；多摄切换方案偏临时，视觉过渡不够平滑 |
 | 🟡 | 灵动岛 | 充电、手电筒、铃声调节三个场景可正常上岛；因基于 iPhone 11 Pro Max（无灵动岛硬件机型）移植，固件内缺少完整灵动岛逻辑 |
 | 🟡 | 双启动引导器 | 脱机图形菜单（HyperOS / iOS 27、10 秒无闪烁倒计时）已可用，仅支持音量键/电源键交互，暂不支持触屏 |
 | 🟡 | 指南针与自动锁屏 | 静态方向基本稳定，但转动机身时指南针方位角仍存在跳变；1 分钟自动熄屏/锁屏计时器暂未完全生效（待后续排查） |
-| 🟡 | 视频硬解（VPU 2.0） | **Phase 1 & Phase 2 已真机打通**：自研 SM8350 Venus / Iris2 VPU 2.0 驱动（`video=1/2/3`，`/dev/darwin-video`）已完成 `vpu20_4v` PAS 9 认证、256 MiB `apps_smmu` 4 KiB 离散页动态 IOVA 池、720 MHz `video_pll0`、HFI Gen1 Split Mode（UBWC DPB + 线性 NV12）解码引擎与动态分辨率切换（DRC）；小米 11 真机实测 H.264 720p（含 `320×240 → 1280×720` DRC）与 HEVC 720p（含 B 帧重排）全部帧与 FFmpeg `libavcodec` **100% 逐像素一致**，10× 连续会话压测 0 SMMU 故障 / 0 IOVA 泄漏且 8 核共生干净退出；Phase 3 `AppleVideoToolboxParavirtualizationDriver` 系统级接入开发中 |
+| 🟡 | 视频硬解（VPU 2.0） | **Phase 1–3 已真机端到端打通**：自研 SM8350 Venus / Iris2 VPU 2.0 驱动（`video=1/2/3`，`/dev/darwin-video`，0 Hz 纯中断唤醒 RX）与纯内核 `AppleVideoToolboxParavirtualizationDriver`（`BoardVideoParavirt.cpp`，零用户态 dylib 注入、零 PAC vtable 伪造）已实机跑通原生 `VideoToolbox` / `videocodecd` → SM8350 VPU 2.0 → `MiniIOSurface`（`420v`）全链路；原生 `VTCopyVideoDecoderList` 自动识别 H.264/HEVC，720p H.264/HEVC（含 B 帧重排与 Seek 会话复用）实测 `UsingHardwareAcceleratedVideoDecoder=1` 且全部帧与 FFmpeg `libavcodec` **100% 逐比特一致**，10-bit HEVC 与 `<128×128` 缩略图自动优雅回退软解，0 SMMU 故障 / 0 IOVA 泄漏；待实机验证网页/应用长时播放并推进 Phase 4 GPU 零拷贝渲染 |
 | ❌ | NFC / 接近传感器 / 基带 / LDAC / 蓝牙麦 | 架构或硬件层面限制，详见下方[已知限制与不修复项](#3-已知限制与不修复项) |
 
 ## 3. 已知限制与不修复项
@@ -68,7 +68,7 @@
 - **LDAC**：iOS 原生不支持 LDAC 蓝牙音频编码。
 - **蓝牙麦克风**：高通芯片与 Apple 博通芯片私有指令及 SCO/HFP 专有扩展不互通，修复成本极高且成功率低。
 
-> 注：**视频硬解**已从不修复项移至推进中（Phase 1 硬件点亮与 Phase 2 SM8350 VPU 2.0 / HFI Gen1 H.264 & HEVC 720p 线性 NV12 逐像素硬解及 10× 压测均已真机跑通，下一步推进 Phase 3 `AppleVideoToolboxParavirtualizationDriver` + `MiniIOSurface` 零拷贝全系统接入；SM8350 硬件支持 H.264/HEVC/VP9/VP8，不含 AV1）。
+> 注：**视频硬解**已实现 Phase 1–3 真机端到端打通（SM8350 VPU 2.0 / HFI Gen1 硬件驱动 + 纯内核 `AppleVideoToolboxParavirtualizationDriver` 接入原生 `VideoToolbox` / `videocodecd` → `MiniIOSurface`，720p H.264/HEVC 含 B 帧与 Seek 复用实测 100% 逐比特一致，10-bit HEVC 与小分辨率自动回退软解；SM8350 硬件支持 H.264/HEVC/VP9/VP8，不含 AV1；后续验证真实应用播放并推进 Phase 4 零拷贝渲染）。
 
 更多当前可继续排查优化的待办项（如指南针转动跳变、自动锁屏、视频硬解后续阶段、持续发热优化）见 [`docs/venus/known-issues.md`](docs/venus/known-issues.md)。
 

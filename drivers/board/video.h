@@ -18,6 +18,10 @@
 #include <stdbool.h>
 #endif
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Supported hardware decoder codecs on SM8350 VPU 2.0 (vpu20_4v) */
 #define DARWIN_VIDEO_CODEC_H264         1u
 #define DARWIN_VIDEO_CODEC_HEVC         2u
@@ -96,6 +100,9 @@ struct darwin_video_frame_req {
 #ifdef KERNEL
 struct darwin_video_session;
 
+typedef void (*darwin_video_frame_cb_t)(const uint8_t *nv12, uint32_t nv12_len,
+    const struct darwin_video_frame_info *info, void *ctx);
+
 bool darwin_video_is_ready(void);
 void darwin_video_get_info(struct darwin_video_info *out);
 struct darwin_video_session *darwin_video_session_open(uint32_t codec, uint32_t width, uint32_t height);
@@ -104,7 +111,23 @@ int  darwin_video_session_decode(struct darwin_video_session *s, const uint8_t *
 int  darwin_video_session_drain(struct darwin_video_session *s);
 int  darwin_video_session_pop_frame(struct darwin_video_session *s, uint8_t *dst_nv12, uint32_t dst_cap,
     struct darwin_video_frame_info *info_out, uint32_t timeout_ms);
+/*
+ * Zero-intermediate-buffer pop: invokes cb(nv12_va, avail_len, info, ctx) WITHOUT holding
+ * the session lock (so cb may perform blocking Guest IPC / MiniIOSurface copy), then
+ * immediately recycles the VPU output buffer slot back to hardware.
+ */
+int  darwin_video_session_pop_frame_cb(struct darwin_video_session *s, uint32_t timeout_ms,
+    darwin_video_frame_cb_t cb, void *ctx);
+void darwin_video_session_abort(struct darwin_video_session *s);
 void darwin_video_session_close(struct darwin_video_session *s);
+
+/* Published dynamically by video.c when SM8350 VPU 2.0 is ready (drivers/iokit/BoardVideoParavirt.cpp). */
+int  board_video_paravirt_publish(void);
+void board_video_paravirt_unpublish(void);
 #endif /* KERNEL */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _DARWIN_VIDEO_H */

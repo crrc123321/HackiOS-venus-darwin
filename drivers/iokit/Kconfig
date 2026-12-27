@@ -50,3 +50,9 @@ config IOKIT_FAIRPLAY
 	help
 	  A service named as FairPlay's driver, with its user client, for adid: every selector logged once with the shape of
 	  its arguments and refused -- the instrument for reading what adid asks (MiniFairPlay.cpp).
+
+config IOKIT_VIDEO_PARAVIRT
+	def_bool VIDEO_VPU2
+	help
+	  AppleVideoToolboxParavirtualizationDriver: bridges Apple's stock VideoToolbox paravirtualization decoder
+	  client directly to SM8350 VPU 2.0 (BoardVideoParavirt.cpp, published by board/video.c).

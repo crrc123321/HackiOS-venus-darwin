@@ -167,7 +167,7 @@ extern lck_mtx_t darwin_smmu_lock;      /* board/soc.c: shared apps_smmu match &
 #define VIDEO_MDT_MAX_HEADER            (64u * 1024u)
 
 /* Session limits */
-#define VIDEO_MAX_SESSIONS              4u
+#define VIDEO_MAX_SESSIONS              8u
 #define VIDEO_IN_SLOTS                  4u
 #define VIDEO_IN_DEFAULT_BYTES          (256u * 1024u)
 #define VIDEO_IN_MAX_BYTES              (4u * 1024u * 1024u)
@@ -1809,12 +1809,21 @@ video_rx_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 
 		if (!got_any) {
-			uint64_t nap;
+			/*
+			 * Pure interrupt-driven idle sleep (0 Hz timer wakeups when VPU is idle):
+			 * arm the wait queue BEFORE unmasking GIC SPI 174 and re-check video_irq_count
+			 * so an interrupt arriving right on unmask can never cause a lost wakeup.
+			 */
+			uint32_t seen_irqs = video_irq_count;
+			assert_wait((event_t)&video_irq_count, THREAD_UNINT);
 			if (video_irq_attached && !video_rx_stop) {
 				gic_v3_spi_unmask(32u + darwin_board()->video.irq);
 			}
-			clock_interval_to_deadline(25u, NSEC_PER_MSEC, &nap);
-			assert_wait_deadline((event_t)&video_irq_count, THREAD_UNINT, nap);
+			darwin_barrier();
+			if (video_irq_count != seen_irqs || video_wd_count != 0 || video_rx_stop || video_stopping) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				continue;
+			}
 			thread_block(THREAD_CONTINUE_NULL);
 		}
 	}
@@ -2555,6 +2564,115 @@ darwin_video_session_drain(struct darwin_video_session *s)
 }
 
 /*
+ * Zero-intermediate-buffer pop: invokes cb(nv12_va, avail_len, &info, ctx) while holding
+ * the VPU output slot (without holding s->lock so cb may safely perform Guest IPC and
+ * MiniIOSurface copies), then recycles the output slot back to VPU hardware.
+ * Returns:
+ *   1  : decoded frame delivered to cb
+ *   0  : EOS reached (no more frames)
+ *  <0  : negative errno (-ETIMEDOUT, -EIO, -EINVAL)
+ */
+int
+darwin_video_session_pop_frame_cb(struct darwin_video_session *s, uint32_t timeout_ms,
+    darwin_video_frame_cb_t cb, void *ctx)
+{
+	uint64_t deadline;
+
+	if (s == NULL) {
+		return -EINVAL;
+	}
+
+	lck_mtx_lock(&s->lock);
+	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+
+	for (;;) {
+		if (s->drc_pending) {
+			int drc_rc = video_sess_handle_drc_locked(s);
+			if (drc_rc != 0) {
+				lck_mtx_unlock(&s->lock);
+				return -drc_rc;
+			}
+		}
+		if (s->ready_head != s->ready_tail) {
+			uint32_t tag = s->ready_fifo[s->ready_head];
+			s->ready_head = (s->ready_head + 1u) % VIDEO_READY_FIFO_CAP;
+			struct video_out_slot *os = &s->out_slots[tag];
+			struct darwin_video_frame_info info;
+
+			bzero(&info, sizeof(info));
+			darwin_cache_invalidate(os->buf.va, os->buf.va + os->buf.alloc_size);
+
+			info.width = s->width;
+			info.height = s->height;
+			info.y_stride = s->nv12.y_stride;
+			info.y_scanlines = s->nv12.y_scanlines;
+			info.uv_stride = s->nv12.uv_stride;
+			info.uv_scanlines = s->nv12.uv_scanlines;
+			info.crop_left = s->crop_left;
+			info.crop_top = s->crop_top;
+			info.crop_width = s->crop_width;
+			info.crop_height = s->crop_height;
+			info.filled_len = os->filled_len;
+			info.pic_type = os->pic_type;
+			info.flags = os->flags;
+			info.pts = os->pts;
+
+			const uint8_t *nv12_ptr = NULL;
+			uint32_t avail = 0;
+			if (os->offset < os->buf.alloc_size) {
+				nv12_ptr = (const uint8_t *)(os->buf.va + os->offset);
+				avail = os->buf.alloc_size - os->offset;
+			}
+
+			/* Unlock s->lock while cb copies into MiniIOSurface / runs Guest IPC. */
+			lck_mtx_unlock(&s->lock);
+			if (cb != NULL && nv12_ptr != NULL) {
+				cb(nv12_ptr, avail, &info, ctx);
+			}
+			lck_mtx_lock(&s->lock);
+
+			os->ready = false;
+			if (!s->stopping && !s->flushing && !s->eos_reached && s->fatal_err == 0 && os->buf.iova != 0) {
+				struct video_hfi_session_ftb_pkt rq;
+				darwin_cache_flush(os->buf.va, os->buf.va + os->buf.alloc_size);
+				video_hfi_build_session_ftb(&rq, s->session_id, 1u,
+				    os->buf.iova, os->buf.req_size, tag);
+				if (video_hfi_send(&rq, sizeof(rq))) {
+					os->queued = true;
+				}
+			}
+			lck_mtx_unlock(&s->lock);
+			return 1;
+		}
+		if (s->eos_reached) {
+			lck_mtx_unlock(&s->lock);
+			return 0;
+		}
+		if (s->fatal_err != 0 || s->stopping || video_stopping) {
+			lck_mtx_unlock(&s->lock);
+			return -EIO;
+		}
+		if (timeout_ms == 0 || mach_absolute_time() >= deadline) {
+			lck_mtx_unlock(&s->lock);
+			return -ETIMEDOUT;
+		}
+		lck_mtx_sleep_deadline(&s->lock, LCK_SLEEP_DEFAULT, (event_t)s, THREAD_UNINT, deadline);
+	}
+}
+
+void
+darwin_video_session_abort(struct darwin_video_session *s)
+{
+	if (s == NULL) {
+		return;
+	}
+	lck_mtx_lock(&s->lock);
+	s->stopping = true;
+	thread_wakeup((event_t)s);
+	lck_mtx_unlock(&s->lock);
+}
+
+/*
  * Dequeue one decoded linear NV12 frame into dst_nv12 (if non-NULL).
  * Returns:
  *   1  : decoded frame copied & metadata written to info_out
@@ -3023,6 +3141,7 @@ video_teardown_locked(bool leaving)
 
 	video_ready = false;
 	if (!leaving) {
+		board_video_paravirt_unpublish();
 		video_close_all_sessions();
 	}
 	video_rx_shutdown();
@@ -3092,6 +3211,7 @@ video_bringup_locked(void)
 	video_ready = true;
 	video_running = true;
 	video_dev_register();
+	(void)board_video_paravirt_publish();
 	video_set_status("ready:%s", video_fw_ver_ok ? video_fw_version : "ok");
 	return true;
 
