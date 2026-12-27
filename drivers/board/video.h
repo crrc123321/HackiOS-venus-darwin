@@ -37,6 +37,7 @@ extern "C" {
 #define DARWIN_VIDEO_FLAG_EOS           0x01u
 #define DARWIN_VIDEO_FLAG_CORRUPT       0x08u
 #define DARWIN_VIDEO_FLAG_NO_PTS        0x100u
+#define DARWIN_VIDEO_FLAG_P010          0x1000u /* output frame is 10-bit linear P010 (16-bit MSB-aligned samples) */
 
 /* Driver capabilities & firmware version (DARWIN_VIDEO_IOC_INFO) */
 struct darwin_video_info {

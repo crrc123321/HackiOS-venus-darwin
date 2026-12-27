@@ -160,6 +160,10 @@ public:
     // thread in any order, and are appended in the order they were made. OTHER is left empty and is not committed; an
     // error it ended in is this one's. False after commit (of either).
     bool append(CommandBuffer& other);
+    // OTHER's recorded work BEFORE this one's (for example, GPU-native YCbCr -> RGB conversion passes that must
+    // finish and flush CCU/UCHE before any pass already encoded on this command buffer samples their output).
+    // OTHER is left empty and uncommitted; an error it ended in is this one's. False after commit (of either).
+    bool prepend(CommandBuffer& other);
     // What becomes of a draw, dispatch, copy or clear the encoder refuses (a binding it cannot serve, a shape it does not
     // take): by default the command buffer ends in error with the reason, as every test here expects; with skipRefused
     // that one piece of work is left out, counted and its reason kept, and the rest of the buffer still runs. Apple's

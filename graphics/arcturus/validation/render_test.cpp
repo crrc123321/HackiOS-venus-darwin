@@ -5714,6 +5714,38 @@ TEST(append_runs_another_command_buffers_work_after_this_ones) {
     CHECK(parent->error().find("a draw of 0 vertices") != std::string::npos);
 }
 
+// prepend(prefix) runs PREFIX's recorded passes ahead of work already encoded on this command buffer (with CCU/UCHE
+// flushed between them): used to insert GPU-native YCbCr -> RGB conversion passes before compositor draws in the same
+// submission. The twin verifies execution order (prefix 3 vertices runs before main 6 vertices, leaving 6 last).
+TEST(prepend_runs_prefix_work_before_existing_passes) {
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Program p = handProgram();
+    auto mainCb = r.queue->commandBuffer();
+    auto prefixCb = r.queue->commandBuffer();
+    CHECK(mainCb->draw(p, pass, wholeDraw(6), Bindings{}, Bindings{}));
+    CHECK(prefixCb->draw(p, pass, wholeDraw(3), Bindings{}, Bindings{}));
+    CHECK(mainCb->prepend(*prefixCb));
+    const uint64_t before = r.fake->stats().draws;
+    mainCb->commit();
+    mainCb->waitUntilCompleted();
+    CHECK(mainCb->status() == CommandBuffer::kCompleted);
+    FakeGpu::Stats s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK_EQ(s.draws - before, 2u);
+    CHECK_EQ(s.lastDraw.numIndices, 6u);
+    CHECK_EQ(mainCb->counts().draws, 2u);
+    auto bad = r.queue->commandBuffer();
+    Draw zero = wholeDraw(3);
+    zero.vertexCount = 0;
+    CHECK(!bad->draw(p, pass, zero, Bindings{}, Bindings{}));
+    auto parent = r.queue->commandBuffer();
+    CHECK(!parent->prepend(*bad));
+    CHECK(parent->error().find("a draw of 0 vertices") != std::string::npos);
+}
+
 // generateMipmaps of a cube: every face's levels from its own level 0 (a blit addresses slice 0 alone, so each
 // (level, slice) goes through its one-level 2D view). Face 3 holds a checkerboard of 0x60 and 0x20, which averages to
 // 0x40 at level 1; face 0 holds zeros and keeps them -- the twin that says the faces were not mixed.

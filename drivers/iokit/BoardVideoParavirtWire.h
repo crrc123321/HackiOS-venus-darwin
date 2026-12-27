@@ -113,6 +113,8 @@ extern "C" {
 #define VTPV_CODEC_VP09                 VTPV_4CC('v','p','0','9')
 #define VTPV_PIXFMT_420V                VTPV_4CC('4','2','0','v') /* kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange */
 #define VTPV_PIXFMT_420F                VTPV_4CC('4','2','0','f') /* kCVPixelFormatType_420YpCbCr8BiPlanarFullRange */
+#define VTPV_PIXFMT_X420                VTPV_4CC('x','4','2','0') /* kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange */
+#define VTPV_PIXFMT_XF20                VTPV_4CC('x','f','2','0') /* kCVPixelFormatType_420YpCbCr10BiPlanarFullRange */
 
 /* VideoToolbox OSStatus error codes */
 #define VTPV_ERR_NONE                   0
@@ -1169,12 +1171,13 @@ vtpv_avcc_to_annexb(const uint8_t *avcc, size_t len, uint8_t *dst, size_t dst_ca
 
 /*
  * Parse an ISO/IEC 14496-15 HEVCDecoderConfigurationRecord ('hvcC') into Annex-B VPS/SPS/PPS.
- * Sets *nal_len_size_out (1..4) and *unsupported_profile_out (true for 10-bit or non-4:2:0).
+ * Accepts 8-bit 4:2:0 (Main) and 10-bit 4:2:0 (Main 10 -> linear P010 on SM8350 VPU 2.0);
+ * sets *is_10bit_out and rejects 12-bit / non-4:2:0 via *unsupported_profile_out for SW fallback.
  * Returns Annex-B prefix byte length, or 0 on error.
  */
 static inline size_t
 vtpv_hvcc_to_annexb(const uint8_t *hvcc, size_t len, uint8_t *dst, size_t dst_cap,
-    uint8_t *nal_len_size_out, bool *unsupported_profile_out)
+    uint8_t *nal_len_size_out, bool *is_10bit_out, bool *unsupported_profile_out)
 {
 	if (hvcc == NULL || len < 23u || hvcc[0] != 1u) {
 		return 0;
@@ -1186,10 +1189,12 @@ vtpv_hvcc_to_annexb(const uint8_t *hvcc, size_t len, uint8_t *dst, size_t dst_ca
 	uint8_t nal_len_size = (uint8_t)((hvcc[21] & 0x03u) + 1u);
 	uint8_t num_arrays = hvcc[22];
 
-	/* Phase 3 outputs 8-bit NV12 ('420v'/'420f'): cleanly reject Main 10 / 10-bit for SW fallback. */
-	bool unsup = (luma_depth_m8 != 0 || chroma_depth_m8 != 0 || chroma_fmt != 1u ||
-	    profile_idc == 2u);
+	bool is_8bit = (luma_depth_m8 == 0 && chroma_depth_m8 == 0);
+	bool is_10bit = (luma_depth_m8 == 2u && chroma_depth_m8 == 2u) ||
+	    (profile_idc == 2u && luma_depth_m8 <= 2u && chroma_depth_m8 <= 2u && (luma_depth_m8 == 2u || chroma_depth_m8 == 2u));
+	bool unsup = (chroma_fmt != 1u) || (!is_8bit && !is_10bit);
 	if (nal_len_size_out != NULL) *nal_len_size_out = nal_len_size;
+	if (is_10bit_out != NULL) *is_10bit_out = is_10bit;
 	if (unsupported_profile_out != NULL) *unsupported_profile_out = unsup;
 
 	size_t pos = 23u, out_len = 0;
@@ -1346,9 +1351,9 @@ vtpv_build_decoder_list_bplist(uint8_t *dst, size_t cap, bool enable_h264, bool 
 	return vtpv_bp_finish(&w, root);
 }
 
-/* Build ',pba' binary plist for 'Dpba' (SetPixelBufferAttributes): NV12 ('420v'/'420f') IOSurface. */
+/* Build ',pba' binary plist for 'Dpba' (SetPixelBufferAttributes): NV12 ('420v'/'420f') or P010 ('x420'/'xf20'). */
 static inline size_t
-vtpv_build_pba_bplist(uint8_t *dst, size_t cap, int32_t width, int32_t height, bool full_range)
+vtpv_build_pba_bplist(uint8_t *dst, size_t cap, int32_t width, int32_t height, bool full_range, bool is_10bit)
 {
 	struct vtpv_bplist_writer w;
 	vtpv_bp_init(&w, dst, cap);
@@ -1359,13 +1364,15 @@ vtpv_build_pba_bplist(uint8_t *dst, size_t cap, int32_t width, int32_t height, b
 	uint32_t k_align = vtpv_bp_str(&w, "BytesPerRowAlignment");
 	uint32_t k_ios   = vtpv_bp_str(&w, "IOSurfaceProperties");
 
-	uint32_t f0 = vtpv_bp_int(&w, full_range ? (int64_t)VTPV_PIXFMT_420F : (int64_t)VTPV_PIXFMT_420V);
-	uint32_t f1 = vtpv_bp_int(&w, full_range ? (int64_t)VTPV_PIXFMT_420V : (int64_t)VTPV_PIXFMT_420F);
+	uint32_t p_vid = is_10bit ? VTPV_PIXFMT_X420 : VTPV_PIXFMT_420V;
+	uint32_t p_ful = is_10bit ? VTPV_PIXFMT_XF20 : VTPV_PIXFMT_420F;
+	uint32_t f0 = vtpv_bp_int(&w, full_range ? (int64_t)p_ful : (int64_t)p_vid);
+	uint32_t f1 = vtpv_bp_int(&w, full_range ? (int64_t)p_vid : (int64_t)p_ful);
 	uint32_t fmts[2] = { f0, f1 };
 	uint32_t v_fmt   = vtpv_bp_array(&w, fmts, 2u);
 	uint32_t v_w     = vtpv_bp_int(&w, width);
 	uint32_t v_h     = vtpv_bp_int(&w, height);
-	uint32_t v_align = vtpv_bp_int(&w, 128);
+	uint32_t v_align = vtpv_bp_int(&w, is_10bit ? 256 : 128);
 	uint32_t v_ios   = vtpv_bp_dict(&w, NULL, NULL, 0);
 
 	uint32_t ks[5] = { k_fmt, k_w, k_h, k_align, k_ios };

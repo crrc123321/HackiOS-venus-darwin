@@ -27,7 +27,8 @@
 
 - **iPhone 11 Pro Max 点对点级画质**：移植目标规格切换为 iPhone 11 Pro Max，渲染分辨率从 `1792×828` 提升至 `2688×1242`（像素数提升 2.25 倍），在小米 11 2K OLED 屏上接近点对点显示。
 - **APFS 原生数据持久化 & UFS 直启**：采用上游原生 APFS 数据卷方案，直接从 UFS 闪存启动系统，支持正确读取分区容量与跨重启写盘保存应用与设置；并修复大卷 `apfs_w_queues_full()` 误判导致的写盘提交风暴，`/var/jb` 挂载耗时从 ~35 s 降至 ~2 s，UFS 轮询开销下降 95%+。
-- **Arcturus Engine 全局 Metal（`metal_all=1`）与多轮深度性能优化**：支持 `Adreno 660` 硬件 Fence IRQ（100% 零轮询）、RBBM 硬件时钟门控与 5 档按需 DVFS（315–840 MHz，触摸直冲 676 MHz / 50 ms 快速响应）、激活 SM8350 3 MB LLCC 系统缓存（CPUSS 3 MB + GPUHTW 1 MB + GPU SCID 12 1 MB）、实现全格式片上清屏的零 DRAM 延迟分配 `MTLStorageModeMemoryless` 与 ARM64 NEON 16 像素并行 `YCbCr -> RGBA8` 转换，并升级 120 Hz 高优先级无抖动 VSync 与 TE 精准翻页唤醒；300 秒真机实测峰值达 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、P90 **108.3 fps**、**90.1% 帧 `≤ 18 ms`**、GPU 等待中位 `7.95 ms`）。
+- **Arcturus Engine 全局 Metal（`metal_all=1`）与多轮深度性能优化**：支持 `Adreno 660` 硬件 Fence IRQ（100% 零轮询）、RBBM 硬件时钟门控与 5 档按需 DVFS（315–840 MHz，触摸直冲 676 MHz / 50 ms 快速响应）、激活 SM8350 3 MB LLCC 系统缓存（CPUSS 3 MB + GPUHTW 1 MB + GPU SCID 12 1 MB）、实现全格式片上清屏的零 DRAM 延迟分配 `MTLStorageModeMemoryless`、**Adreno 660 GPU 原生 2-plane YCbCr（`NV12`/`P010`）直转 UBWC `RGBA8`/`RGBA16F`（零 CPU 拷贝、零 `IOSurfaceLock`、`format 540` 硬件直采）**，并升级 120 Hz 高优先级无抖动 VSync 与 TE 精准翻页唤醒；300 秒真机实测峰值达 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、P90 **108.3 fps**、**90.1% 帧 `≤ 18 ms`**、GPU 等待中位 `7.95 ms`）。
+- **SM8350 VPU 2.0 原生硬件视频解码（8-bit H.264/HEVC + 10-bit HEVC Main 10）**：自研 SM8350 Venus / Iris2 VPU 2.0 驱动（`/dev/darwin-video`，0 Hz 纯中断唤醒）与纯内核 `AppleVideoToolboxParavirtualizationDriver`（零用户态 dylib 注入）直连原版 `VideoToolbox` / `videocodecd` → `MiniIOSurface`（`420v`/`420f`/`x420`/`xf20`）→ Adreno 660 GPU 原生 2-plane UBWC 渲染全链路；实测 Safari / B 站多视频连续硬解 100% 帧吐出、10-bit HEVC Main 10 P010 逐像素与 FFmpeg 比特级一致、零 SMMU 故障与零 IOVA 泄漏，默认开启 `video=1`。
 - **应用生态与基础 Apple 服务**：修复 App Store、天气等部分 Apple 服务加载；集成 Jailbroken 环境与 TrollStore Lite，支持开机自动注册 `/var/jb/Applications` 与侧载应用，并在 `libdarwin-lsreg.dylib` 中拦截 **Rebuild Icon Cache** 自动重注册，彻底解决重启或刷新图标缓存后 TrollStore Lite 及侧载应用消失的问题。
 - **完整日常外设与真实断电关机**：触屏（接入 TLMM 硬件中断）、双扬声器、听筒、麦克风、18W 有线充 + 无线充电、线性马达全局触感、自动亮度、手电筒、前后多摄、Wi-Fi、蓝牙音频及 iOS 内真实 PSCI 断电关机均已打通。
 - **CPU 深度休眠、息屏省电与全栈温控治理**：修复 PSCI 24 MHz→19.2 MHz 广播定时器换算与小核 SPI 路由（`CPU_SUSPEND` 从 0 跃升至 **3,300+ 次/10 s**）、修复上游 Linux `ath11k` `dp_rx.c` 空环返回 1 导致的 1 kHz 轮询锁死并加入息屏 10 Hz 退避（PCIe MMIO 写入量降低 **92.5%+**）、新增息屏 GPU 运行时 Slumber（GX/GMU/RSCC 断电休眠、亮屏 ~10 ms 无缝唤醒）、息屏 0 Hz VSync 与 0 Hz 功放休眠、打通 `kern.darwin.thermal_pressure` → `/darwin/bin/thermald` 系统温控压力上报，并参考 iDroid 精简 78 个无效后台守护进程（`497` 任务、`0` `failed lookup`）。真机息屏实测 `kernel_task` CPU 耗时暴降 **92.4%**（`7,433 ms → 567 ms` / 10 s），SoC 回落至 **45–47℃**、电池 **34–36℃**、待机电流 **68–265 mA**。
@@ -50,12 +51,12 @@
 | ✅ | 越狱与三方应用 | Jailbroken 环境 + TrollStore Lite，开机自动注册应用且支持 **Rebuild Icon Cache** 后自动保留图标，可稳定安装第三方 `.ipa` |
 | 🟡 | Wi-Fi | 支持普通家用 WPA2/WPA3 搜索、连接与上网，实测峰值约 ~300 Mbps；可在进入锁屏 **18 秒内自动连上已保存 Wi-Fi**，并已修复上游 `ath11k` 1 kHz 轮询锁死与加入息屏 10 Hz 退避。企业级加密（WPA-Enterprise）未实测；设置页中 Wi-Fi 6 仍显示为 Wi-Fi 5 |
 | 🟡 | 蓝牙 | 支持搜索、配对与蓝牙音频播放，已修复“扬声器发声后再切回蓝牙音频导致蓝牙挂死/反复重启”的 Bug；**蓝牙麦克风不可用** |
-| 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine 2.0 / Adreno 660），完成全栈深度优化（3 MB LLCC、GPU 硬件 Fence IRQ + 50 ms 响应 5 档 DVFS、零 DRAM `Memoryless` 全格式片上清屏、NEON YCbCr 转换、`work_interval` 联动预升频、高优先级无合并抖动 120 Hz VSync/TE 翻页唤醒等）；300 秒实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`），发热较早期明显改善 |
+| 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine 2.0 / Adreno 660），完成全栈深度优化（3 MB LLCC、GPU 硬件 Fence IRQ + 50 ms 响应 5 档 DVFS、零 DRAM `Memoryless` 全格式片上清屏、GPU 原生 2-plane NV12/P010 → UBWC `RGBA8`/`RGBA16F` 零 CPU 拷贝转换、`work_interval` 联动预升频、高优先级无合并抖动 120 Hz VSync/TE 翻页唤醒等）；300 秒实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`），发热较早期明显改善 |
 | 🟡 | 摄像头 | 前摄与后置多摄（主摄/超广角/微距）硬件均已打通，对焦与调色正常，新增 `3.2x` 作为长焦微距镜头入口，预览理想状态约 30 fps；多摄切换方案偏临时，视觉过渡不够平滑 |
 | 🟡 | 灵动岛 | 充电、手电筒、铃声调节三个场景可正常上岛；因基于 iPhone 11 Pro Max（无灵动岛硬件机型）移植，固件内缺少完整灵动岛逻辑 |
 | 🟡 | 双启动引导器 | 脱机图形菜单（HyperOS / iOS 27、10 秒无闪烁倒计时）已可用，仅支持音量键/电源键交互，暂不支持触屏 |
 | 🟡 | 指南针与自动锁屏 | 静态方向基本稳定，但转动机身时指南针方位角仍存在跳变；1 分钟自动熄屏/锁屏计时器暂未完全生效（待后续排查） |
-| 🟡 | 视频硬解（VPU 2.0） | **Phase 1–3 已实机长测稳定可用（默认开启 `video=1`）**：自研 SM8350 Venus / Iris2 VPU 2.0 驱动（`/dev/darwin-video`，0 Hz 纯中断唤醒 RX）与纯内核 `AppleVideoToolboxParavirtualizationDriver`（`BoardVideoParavirt.cpp`，零用户态 dylib 注入、零 PAC vtable 伪造）已实机跑通原生 `VideoToolbox` / `videocodecd` → SM8350 VPU 2.0 → `MiniIOSurface`（`420v`）全链路；实测 Safari / B 站多视频连续硬解（2,533 / 2,276 帧 100% 精确吐出，含 `VTPVDataQueue` 队列唤醒防卡死与 `dfin` 排水后 GOP 静默回灌消除起播前 5 秒灰屏/花屏），0 超时 / 0 SMMU 故障 / 0 IOVA 泄漏，10-bit HEVC 与 `<128×128` 缩略图自动优雅回退软解；待推进 Phase 4（Arcturus GPU 2-plane YCbCr 零拷贝渲染与 10-bit P010） |
+| ✅ | 视频硬解（VPU 2.0） | **Phase 1–4 全链路实机验证通过（默认开启 `video=1`）**：自研 SM8350 Venus / Iris2 VPU 2.0 驱动（`/dev/darwin-video`，0 Hz 纯中断唤醒、并发 DRC 序列化保护）与纯内核 `AppleVideoToolboxParavirtualizationDriver`（`BoardVideoParavirt.cpp`，零用户态注入）完整打通 **8-bit H.264 / HEVC（NV12 `420v`/`420f`）** 及 **10-bit HEVC Main 10（`TP10_UBWC` DPB + 线性 P010 `x420`/`xf20`）** 原生 `VideoToolbox` 硬解，并接入 **Adreno 660 GPU 原生 2-plane YCbCr/P010 → UBWC `RGBA8`/`RGBA16F` 零 CPU 拷贝渲染**（`backboardd` 实测零回落、96.5 fps 流畅合成，10-bit HEVC 6/6 帧 P010 与 FFmpeg 逐像素比特级一致，0 超时 / 0 SMMU 故障 / 0 IOVA 泄漏）；`<128×128` 缩略图及 12-bit/4:4:4 自动回退软解（SM8350 硬件不含 AV1；VP9/硬编待选扩展） |
 | ❌ | NFC / 接近传感器 / 基带 / LDAC / 蓝牙麦 | 架构或硬件层面限制，详见下方[已知限制与不修复项](#3-已知限制与不修复项) |
 
 ## 3. 已知限制与不修复项
@@ -68,7 +69,7 @@
 - **LDAC**：iOS 原生不支持 LDAC 蓝牙音频编码。
 - **蓝牙麦克风**：高通芯片与 Apple 博通芯片私有指令及 SCO/HFP 专有扩展不互通，修复成本极高且成功率低。
 
-> 注：**视频硬解**已完成 Phase 1–3 真机验证并默认启用 `video=1`（SM8350 VPU 2.0 / HFI Gen1 硬件驱动 + 纯内核 `AppleVideoToolboxParavirtualizationDriver` 接入原生 `VideoToolbox` / `videocodecd` → `MiniIOSurface`，实测 Safari / B 站多视频连续硬解 100% 帧吐出、0 超时、无起播灰屏/花屏，10-bit HEVC 与小分辨率自动回退软解；SM8350 硬件支持 H.264/HEVC/VP9/VP8，不含 AV1；下一步推进 Phase 4 零拷贝渲染与 10-bit P010）。
+> 注：**视频硬解**已完成 Phase 1–4 全链路真机验证并默认启用 `video=1`（SM8350 VPU 2.0 / HFI Gen1 硬件驱动 + 纯内核 `AppleVideoToolboxParavirtualizationDriver` + Adreno 660 GPU 原生 2-plane YCbCr/P010 → UBWC `RGBA8`/`RGBA16F` 零 CPU 拷贝渲染，支持 8-bit H.264/HEVC 与 10-bit HEVC Main 10 P010 硬解；SM8350 硬件支持 H.264/HEVC/VP9/VP8，不含 AV1）。
 
 更多当前可继续排查优化的待办项（如指南针转动跳变、自动锁屏、视频硬解后续阶段、持续发热优化）见 [`docs/venus/known-issues.md`](docs/venus/known-issues.md)。
 

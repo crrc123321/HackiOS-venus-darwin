@@ -170,7 +170,7 @@ test_fdsc_and_avcc_hvcc_converters(void)
 	assert(is_key && alen == plen + 4u + 3u);
 	assert(annexb[plen + 3] == 1 && annexb[plen + 4] == 0x65);
 
-	/* Verify hvcC 8-bit acceptance vs 10-bit Main 10 rejection */
+	/* Verify hvcC 8-bit Main & 10-bit Main 10 acceptance vs 12-bit / 4:4:4 rejection */
 	uint8_t hvcc8[32] = { 0 };
 	hvcc8[0] = 1; hvcc8[1] = 1; /* Main */
 	hvcc8[16] = 1; /* 4:2:0 */
@@ -180,12 +180,28 @@ test_fdsc_and_avcc_hvcc_converters(void)
 	hvcc8[22] = 1; /* 1 array */
 	hvcc8[23] = 33; hvcc8[24] = 0; hvcc8[25] = 1; /* 1 SPS */
 	hvcc8[26] = 0; hvcc8[27] = 3; hvcc8[28] = 0x42; hvcc8[29] = 0x01; hvcc8[30] = 0xaa;
-	size_t hlen = vtpv_hvcc_to_annexb(hvcc8, 31u, prefix, sizeof(prefix), &nls, &unsup);
-	assert(hlen == 7u && nls == 4u && !unsup);
+	bool is_10bit = true;
+	size_t hlen = vtpv_hvcc_to_annexb(hvcc8, 31u, prefix, sizeof(prefix), &nls, &is_10bit, &unsup);
+	assert(hlen == 7u && nls == 4u && !is_10bit && !unsup);
 
-	hvcc8[1] = 2; hvcc8[17] = 2; /* Main 10, 10-bit */
-	hlen = vtpv_hvcc_to_annexb(hvcc8, 31u, prefix, sizeof(prefix), &nls, &unsup);
+	hvcc8[1] = 2; hvcc8[17] = 2; hvcc8[18] = 2; /* Main 10, 10-bit 4:2:0 -> hardware P010 */
+	hlen = vtpv_hvcc_to_annexb(hvcc8, 31u, prefix, sizeof(prefix), &nls, &is_10bit, &unsup);
+	assert(hlen == 7u && is_10bit == true && unsup == false);
+
+	hvcc8[17] = 4; hvcc8[18] = 4; /* 12-bit -> still rejected for SW fallback */
+	hlen = vtpv_hvcc_to_annexb(hvcc8, 31u, prefix, sizeof(prefix), &nls, &is_10bit, &unsup);
 	assert(hlen == 7u && unsup == true);
+
+	/* Verify 10-bit PBA plist advertises 'x420'/'xf20' and 256-byte row alignment */
+	uint8_t pba10[512];
+	size_t pba10_len = vtpv_build_pba_bplist(pba10, sizeof(pba10), 1920, 1080, false, true);
+	assert(pba10_len > 32u);
+	struct vtpv_bplist_reader pr;
+	assert(vtpv_bp_parse(pba10, pba10_len, &pr));
+	uint64_t align_idx = 0;
+	int64_t align_val = 0;
+	assert(vtpv_bp_dict_lookup(&pr, pr.top_object, "BytesPerRowAlignment", &align_idx));
+	assert(vtpv_bp_get_int(&pr, align_idx, &align_val) && align_val == 256);
 
 	/* Also verify Big-Endian QuickTime ImageDescription (86B header + avcC + colr nclx) */
 	uint8_t imds[256];
@@ -224,7 +240,7 @@ main(int argc, char **argv)
 	}
 	if (argc == 3 && strcmp(argv[1], "--dump-pba") == 0) {
 		uint8_t bp[2048];
-		size_t n = vtpv_build_pba_bplist(bp, sizeof(bp), 1280, 720, false);
+		size_t n = vtpv_build_pba_bplist(bp, sizeof(bp), 1280, 720, false, false);
 		FILE *f = fopen(argv[2], "wb");
 		assert(f != NULL && fwrite(bp, 1, n, f) == n);
 		fclose(f);

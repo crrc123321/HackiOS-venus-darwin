@@ -305,8 +305,9 @@ struct darwin_video_session {
 	uint32_t                    crop_top;
 	uint32_t                    crop_width;
 	uint32_t                    crop_height;
-	struct video_vpu2_nv12_geom nv12;
-	uint32_t                    qc08c_bytes;
+	struct video_vpu2_nv12_geom nv12;               /* linear output layout (NV12 8-bit or P010 10-bit) */
+	uint32_t                    qc08c_bytes;        /* internal UBWC DPB size (QC08C 8-bit or TP10_UBWC 10-bit) */
+	bool                        is_10bit;           /* true after 10-bit SEQ_CHANGED (TP10_UBWC DPB + linear P010) */
 
 	bool                        hfi_opened;
 	bool                        resources_loaded;
@@ -327,6 +328,7 @@ struct darwin_video_session {
 
 	/* Pending Dynamic Resolution Change parsed by RX thread */
 	bool                        drc_pending;
+	bool                        drc_in_progress;    /* serializes concurrent decode/pop/drain across DRC command sleeps */
 	uint32_t                    drc_event_data1;
 	struct video_hfi_seq_info   pending_seq;
 
@@ -1596,7 +1598,7 @@ video_dispatch_session_msg(struct darwin_video_session *s, const uint8_t *pkt, u
 				s->pending_seq = si;
 				s->drc_event_data1 = ev.event_data1;
 				s->drc_pending = true;
-				say("video: sess %#x SEQ_CHANGED: %ux%u (crop %u,%u %ux%u) dpb_min=%u bit_depth=%u data1=%#x\n",
+				say("video: sess %#x SEQ_CHANGED: %ux%u (crop %u,%u %ux%u) dpb_min=%u bit_depth=%#x data1=%#x\n",
 				    s->session_id, si.width, si.height, si.crop_left, si.crop_top,
 				    si.crop_width, si.crop_height, si.fw_min_count, si.bit_depth, ev.event_data1);
 			} else {
@@ -1635,7 +1637,7 @@ video_dispatch_session_msg(struct darwin_video_session *s, const uint8_t *pkt, u
 			if (ftb.output_tag < s->dpb_count) {
 				struct video_dpb_slot *ds = &s->dpb_slots[ftb.output_tag];
 				ds->queued = false;
-				if (!s->stopping && !s->flushing && !s->drc_pending && s->fatal_err == 0 &&
+				if (!s->stopping && !s->flushing && !s->drc_pending && !s->drc_in_progress && s->fatal_err == 0 &&
 				    ds->buf.iova != 0) {
 					struct video_hfi_session_ftb_pkt rq;
 					video_hfi_build_session_ftb(&rq, s->session_id, 0u,
@@ -1676,7 +1678,7 @@ video_dispatch_session_msg(struct darwin_video_session *s, const uint8_t *pkt, u
 						say("video: sess %#x FTB(out) err=%#x flags=%#x len=%u\n",
 						    s->session_id, ftb.error_type, ftb.flags, ftb.filled_len);
 					}
-					if (!s->stopping && !s->flushing && !s->drc_pending &&
+					if (!s->stopping && !s->flushing && !s->drc_pending && !s->drc_in_progress &&
 					    !s->eos_reached && s->fatal_err == 0 && os->buf.iova != 0) {
 						struct video_hfi_session_ftb_pkt rq;
 						video_hfi_build_session_ftb(&rq, s->session_id, 1u,
@@ -2046,13 +2048,19 @@ video_sess_send_config_props(struct darwin_video_session *s, bool include_input)
 		if (!video_hfi_send(&u32p, sizeof(u32p))) return false;
 	}
 
-	/* Split-mode color formats: OUTPUT = NV12_UBWC (internal DPB), OUTPUT2 = NV12 (linear host output) */
-	video_hfi_build_session_set_uncomp_fmt(&fmtp, s->session_id, VIDEO_HFI_BUF_OUTPUT, VIDEO_HFI_FMT_NV12_UBWC);
+	/* Split-mode color formats: 8-bit NV12_UBWC+NV12 or 10-bit TP10_UBWC+P010. */
+	uint32_t dpb_fmt = s->is_10bit ? VIDEO_HFI_FMT_YUV420_TP10_UBWC : VIDEO_HFI_FMT_NV12_UBWC;
+	uint32_t opb_fmt = s->is_10bit ? VIDEO_HFI_FMT_P010 : VIDEO_HFI_FMT_NV12;
+	video_hfi_build_session_set_uncomp_fmt(&fmtp, s->session_id, VIDEO_HFI_BUF_OUTPUT, dpb_fmt);
 	if (!video_hfi_send(&fmtp, sizeof(fmtp))) return false;
-	video_hfi_build_session_set_uncomp_fmt(&fmtp, s->session_id, VIDEO_HFI_BUF_OUTPUT2, VIDEO_HFI_FMT_NV12);
+	video_hfi_build_session_set_uncomp_fmt(&fmtp, s->session_id, VIDEO_HFI_BUF_OUTPUT2, opb_fmt);
 	if (!video_hfi_send(&fmtp, sizeof(fmtp))) return false;
 
-	video_hfi_build_session_set_nv12_constraints(&conp, s->session_id);
+	if (s->is_10bit) {
+		video_hfi_build_session_set_p010_constraints(&conp, s->session_id);
+	} else {
+		video_hfi_build_session_set_nv12_constraints(&conp, s->session_id);
+	}
 	if (!video_hfi_send(&conp, sizeof(conp))) return false;
 
 	video_hfi_build_session_set_buf_count(&cntp, s->session_id, VIDEO_HFI_BUF_INPUT, 32u, 32u);
@@ -2188,23 +2196,50 @@ video_sess_free_output_pools_locked(struct darwin_video_session *s)
 static int
 video_sess_handle_drc_locked(struct darwin_video_session *s)
 {
-	struct video_hfi_seq_info si = s->pending_seq;
+	struct video_hfi_seq_info si;
 	struct video_hfi_session_cmd_pkt cont_pkt;
 	struct video_hfi_session_ftb_pkt ftb_pkt;
-	uint32_t want_dpb, want_out;
+	uint32_t want_dpb, want_out, ev_data1;
+	int rc = 0;
 
-	if (!s->drc_pending) {
-		return 0;
+	/*
+	 * Serialize concurrent decode/pop/drain threads: DRC sleeps inside flush and
+	 * RELEASE_BUFFERS (dropping s->lock), so a second thread must wait until the
+	 * first finishes reconfiguring internal + DPB/OUT pools rather than running a
+	 * duplicate DRC that overwrites live IOVAs under VPU DMA.
+	 */
+	while (s->drc_in_progress && !s->stopping && !video_stopping && s->fatal_err == 0) {
+		uint64_t dl;
+		clock_interval_to_deadline(50u, NSEC_PER_MSEC, &dl);
+		lck_mtx_sleep_deadline(&s->lock, LCK_SLEEP_DEFAULT, (event_t)s, THREAD_UNINT, dl);
 	}
-	if (si.bit_depth != 0) {
-		say("video: sess %#x unsupported bit_depth=%u (Phase 2 supports 8-bit NV12)\n",
-		    s->session_id, si.bit_depth);
+	if (!s->drc_pending || s->stopping || video_stopping || s->fatal_err != 0) {
+		return s->fatal_err ? EIO : 0;
+	}
+
+	/* Claim this DRC atomically before any sleeping HFI command releases s->lock. */
+	si = s->pending_seq;
+	ev_data1 = s->drc_event_data1;
+	s->drc_pending = false;
+	s->drc_in_progress = true;
+
+	uint32_t luma_bd = si.bit_depth & 0xffffu;
+	uint32_t chroma_bd = (si.bit_depth >> 16) & 0xffffu;
+	bool want_10bit = false;
+	if (luma_bd == VIDEO_HFI_BITDEPTH_8 && chroma_bd == VIDEO_HFI_BITDEPTH_8) {
+		want_10bit = false;
+	} else if (luma_bd == VIDEO_HFI_BITDEPTH_10 &&
+	    (chroma_bd == VIDEO_HFI_BITDEPTH_10 || chroma_bd == VIDEO_HFI_BITDEPTH_8)) {
+		want_10bit = true;
+	} else {
+		say("video: sess %#x unsupported bit_depth=%#x (luma=%u chroma=%u)\n",
+		    s->session_id, si.bit_depth, luma_bd, chroma_bd);
 		s->fatal_err = 0xdead0010u;
-		s->drc_pending = false;
-		return ENOTSUP;
+		rc = ENOTSUP;
+		goto out;
 	}
 
-	/* On a mid-stream resolution change (after initial DRC), flush output buffers first. */
+	/* On a mid-stream resolution/bitdepth change (after initial DRC), flush output buffers first. */
 	if (s->first_drc_done) {
 		struct video_hfi_session_flush_pkt fp;
 		uint32_t fseq = s->flush_seq;
@@ -2217,14 +2252,20 @@ video_sess_handle_drc_locked(struct darwin_video_session *s)
 		video_sess_free_output_pools_locked(s);
 	}
 
+	s->is_10bit = want_10bit;
 	s->width = si.width;
 	s->height = si.height;
 	s->crop_left = si.crop_left;
 	s->crop_top = si.crop_top;
 	s->crop_width = si.crop_width ? si.crop_width : si.width;
 	s->crop_height = si.crop_height ? si.crop_height : si.height;
-	video_vpu2_nv12_layout(s->width, s->height, &s->nv12);
-	s->qc08c_bytes = video_vpu2_qc08c_size(s->width, s->height);
+	if (s->is_10bit) {
+		video_vpu2_p010_layout(s->width, s->height, &s->nv12);
+		s->qc08c_bytes = video_vpu2_tp10_ubwc_size(s->width, s->height);
+	} else {
+		video_vpu2_nv12_layout(s->width, s->height, &s->nv12);
+		s->qc08c_bytes = video_vpu2_qc08c_size(s->width, s->height);
+	}
 
 	want_dpb = video_u32_max(si.fw_min_count, 6u);
 	if (want_dpb > VIDEO_MAX_DPB_SLOTS) {
@@ -2237,14 +2278,16 @@ video_sess_handle_drc_locked(struct darwin_video_session *s)
 	s->dpb_count = want_dpb;
 	s->out_count = want_out;
 
-	bool insufficient = (s->drc_event_data1 == VIDEO_HFI_EVENT_SEQ_INSUFFICIENT);
+	bool insufficient = (ev_data1 == VIDEO_HFI_EVENT_SEQ_INSUFFICIENT);
 	if (!video_sess_send_config_props(s, insufficient)) {
 		s->fatal_err = 0xdead0011u;
-		return EIO;
+		rc = EIO;
+		goto out;
 	}
 	if (!video_sess_ensure_internal_locked(s, insufficient)) {
 		s->fatal_err = 0xdead0012u;
-		return ENOMEM;
+		rc = ENOMEM;
+		goto out;
 	}
 
 	/* Re-assert STAGE_2 work mode and 4 VPP pipes before SESSION_CONTINUE (matches VPU 2.0 DRC order). */
@@ -2254,13 +2297,15 @@ video_sess_handle_drc_locked(struct darwin_video_session *s)
 		    VIDEO_HFI_PROP_PARAM_WORK_MODE, VIDEO_HFI_WORK_MODE_STAGE_2);
 		if (!video_hfi_send(&u32p, sizeof(u32p))) {
 			s->fatal_err = 0xdead0012u;
-			return EIO;
+			rc = EIO;
+			goto out;
 		}
 		video_hfi_build_session_set_u32(&u32p, s->session_id,
 		    VIDEO_HFI_PROP_PARAM_WORK_ROUTE, VIDEO_HFI_SM8350_VPP_PIPES);
 		if (!video_hfi_send(&u32p, sizeof(u32p))) {
 			s->fatal_err = 0xdead0012u;
-			return EIO;
+			rc = EIO;
+			goto out;
 		}
 	}
 
@@ -2268,29 +2313,30 @@ video_sess_handle_drc_locked(struct darwin_video_session *s)
 		if (!video_sg_alloc(&s->dpb_slots[i].buf, s->qc08c_bytes)) {
 			s->dpb_count = i;
 			s->fatal_err = 0xdead0013u;
-			return ENOMEM;
+			rc = ENOMEM;
+			goto out;
 		}
 	}
 	for (uint32_t i = 0; i < s->out_count; i++) {
 		if (!video_sg_alloc(&s->out_slots[i].buf, s->nv12.total_bytes)) {
 			s->out_count = i;
 			s->fatal_err = 0xdead0014u;
-			return ENOMEM;
+			rc = ENOMEM;
+			goto out;
 		}
 	}
 
 	/*
-	 * Clear drc_pending and send HFI_CMD_SESSION_CONTINUE FIRST so firmware exits the
-	 * port-settings-changed pause state, then queue DPB (stream_id 0) and linear NV12
-	 * OUTPUT2 (stream_id 1) buffers.
+	 * Send HFI_CMD_SESSION_CONTINUE FIRST so firmware exits the port-settings-changed
+	 * pause state, then queue DPB (stream_id 0) and linear OUTPUT2 (stream_id 1) buffers.
 	 */
-	s->drc_pending = false;
 	s->first_drc_done = true;
 
 	video_hfi_build_session_cmd(&cont_pkt, s->session_id, VIDEO_HFI_CMD_SESSION_CONTINUE);
 	if (!video_hfi_send(&cont_pkt, sizeof(cont_pkt))) {
 		s->fatal_err = 0xdead0017u;
-		return EIO;
+		rc = EIO;
+		goto out;
 	}
 
 	for (uint32_t i = 0; i < s->dpb_count; i++) {
@@ -2298,7 +2344,8 @@ video_sess_handle_drc_locked(struct darwin_video_session *s)
 		    s->dpb_slots[i].buf.iova, s->dpb_slots[i].buf.req_size, i);
 		if (!video_hfi_send(&ftb_pkt, sizeof(ftb_pkt))) {
 			s->fatal_err = 0xdead0015u;
-			return EIO;
+			rc = EIO;
+			goto out;
 		}
 		s->dpb_slots[i].queued = true;
 	}
@@ -2307,15 +2354,21 @@ video_sess_handle_drc_locked(struct darwin_video_session *s)
 		    s->out_slots[i].buf.iova, s->out_slots[i].buf.req_size, i);
 		if (!video_hfi_send(&ftb_pkt, sizeof(ftb_pkt))) {
 			s->fatal_err = 0xdead0016u;
-			return EIO;
+			rc = EIO;
+			goto out;
 		}
 		s->out_slots[i].queued = true;
 	}
 
-	say("video: sess %#x DRC ready: %ux%u NV12(stride=%u scan=%u sz=%u) CONTINUE -> DPB=%ux%u OUT=%u\n",
-	    s->session_id, s->width, s->height, s->nv12.y_stride, s->nv12.y_scanlines,
+	say("video: sess %#x DRC ready: %ux%u %s(stride=%u scan=%u sz=%u) CONTINUE -> DPB=%ux%u OUT=%u\n",
+	    s->session_id, s->width, s->height, s->is_10bit ? "P010" : "NV12",
+	    s->nv12.y_stride, s->nv12.y_scanlines,
 	    s->nv12.total_bytes, s->dpb_count, s->qc08c_bytes, s->out_count);
-	return 0;
+
+out:
+	s->drc_in_progress = false;
+	thread_wakeup((event_t)s);
+	return rc;
 }
 
 bool
@@ -2464,7 +2517,7 @@ darwin_video_session_decode(struct darwin_video_session *s, const uint8_t *data,
 
 	clock_interval_to_deadline(VIDEO_CMD_TIMEOUT_MS, NSEC_PER_MSEC, &deadline);
 	for (;;) {
-		if (s->drc_pending) {
+		if (s->drc_pending || s->drc_in_progress) {
 			rc = video_sess_handle_drc_locked(s);
 			if (rc != 0) {
 				lck_mtx_unlock(&s->lock);
@@ -2539,14 +2592,15 @@ darwin_video_session_drain(struct darwin_video_session *s)
 	 */
 	if (!s->first_drc_done) {
 		clock_interval_to_deadline(300u, NSEC_PER_MSEC, &deadline);
-		while (!s->drc_pending && !s->first_drc_done && s->fatal_err == 0 && !s->stopping && !video_stopping) {
+		while (!s->drc_pending && !s->drc_in_progress && !s->first_drc_done &&
+		    s->fatal_err == 0 && !s->stopping && !video_stopping) {
 			if (mach_absolute_time() >= deadline) {
 				break;
 			}
 			lck_mtx_sleep_deadline(&s->lock, LCK_SLEEP_DEFAULT, (event_t)s, THREAD_UNINT, deadline);
 		}
 	}
-	if (s->drc_pending) {
+	if (s->drc_pending || s->drc_in_progress) {
 		int rc = video_sess_handle_drc_locked(s);
 		if (rc != 0) {
 			lck_mtx_unlock(&s->lock);
@@ -2588,7 +2642,7 @@ darwin_video_session_pop_frame_cb(struct darwin_video_session *s, uint32_t timeo
 	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
 
 	for (;;) {
-		if (s->drc_pending) {
+		if (s->drc_pending || s->drc_in_progress) {
 			int drc_rc = video_sess_handle_drc_locked(s);
 			if (drc_rc != 0) {
 				lck_mtx_unlock(&s->lock);
@@ -2616,7 +2670,7 @@ darwin_video_session_pop_frame_cb(struct darwin_video_session *s, uint32_t timeo
 			info.crop_height = s->crop_height;
 			info.filled_len = os->filled_len;
 			info.pic_type = os->pic_type;
-			info.flags = os->flags;
+			info.flags = os->flags | (s->is_10bit ? DARWIN_VIDEO_FLAG_P010 : 0u);
 			info.pts = os->pts;
 
 			const uint8_t *nv12_ptr = NULL;
@@ -2696,7 +2750,7 @@ darwin_video_session_pop_frame(struct darwin_video_session *s, uint8_t *dst_nv12
 	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
 
 	for (;;) {
-		if (s->drc_pending) {
+		if (s->drc_pending || s->drc_in_progress) {
 			int drc_rc = video_sess_handle_drc_locked(s);
 			if (drc_rc != 0) {
 				lck_mtx_unlock(&s->lock);
@@ -2722,7 +2776,7 @@ darwin_video_session_pop_frame(struct darwin_video_session *s, uint8_t *dst_nv12
 			info_out->crop_height = s->crop_height;
 			info_out->filled_len = os->filled_len;
 			info_out->pic_type = os->pic_type;
-			info_out->flags = os->flags;
+			info_out->flags = os->flags | (s->is_10bit ? DARWIN_VIDEO_FLAG_P010 : 0u);
 			info_out->pts = os->pts;
 
 			if (dst_nv12 != NULL && dst_cap > 0 && os->offset < os->buf.alloc_size) {

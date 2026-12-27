@@ -4558,6 +4558,60 @@ bool CommandBuffer::append(CommandBuffer& other) {
     return true;
 }
 
+bool CommandBuffer::prepend(CommandBuffer& other) {
+    if (status_ > kEnqueued || other.status_ > kEnqueued) {
+        return fail("prepend after commit");
+    }
+    if (!other.error_.empty()) {
+        return fail(other.error_);
+    }
+    closePass(true);
+    other.closePass(true);
+    if (!error_.empty()) return false;
+    if (!other.error_.empty()) return fail(other.error_);
+    if (other.stream_.size() == 0) return true;
+
+    // Prefix stream runs first (ending with flushed CCU + invalidated UCHE via other.closePass(true)),
+    // followed immediately by this command buffer's own stream (which already starts from hwInited_=false).
+    pm4::Stream combined;
+    appendStream(combined, other.stream_);
+    appendStream(combined, stream_);
+    stream_ = std::move(combined);
+    other.stream_ = pm4::Stream{};
+
+    for (const BoUse& u : other.uses_) {
+        const size_t h = (reinterpret_cast<uintptr_t>(u.bo) >> 5) & (kUseHash - 1);
+        UseSlot& s = useHash_[h];
+        if (s.bo == u.bo && s.idx < uses_.size() && uses_[s.idx].bo == u.bo) {
+            if (u.write) uses_[s.idx].write = true;
+        } else {
+            s.bo = u.bo;
+            s.idx = static_cast<uint32_t>(uses_.size());
+            uses_.push_back(u);
+        }
+    }
+    kept_.insert(kept_.end(), other.kept_.begin(), other.kept_.end());
+    keptAny_.insert(keptAny_.end(), other.keptAny_.begin(), other.keptAny_.end());
+    slabs_.insert(slabs_.end(), other.slabs_.begin(), other.slabs_.end());
+    other.clearCaches();
+    other.uses_.clear();
+    other.kept_.clear();
+    other.keptAny_.clear();
+    other.slabs_.clear();
+    other.slab_.reset();
+    other.groupSlab_.reset();
+    counts_.passes += other.counts_.passes;
+    counts_.draws += other.counts_.draws;
+    counts_.dispatches += other.counts_.dispatches;
+    counts_.copies += other.counts_.copies;
+    counts_.clears += other.counts_.clears;
+    counts_.gmemPasses += other.counts_.gmemPasses;
+    counts_.binnedPasses += other.counts_.binnedPasses;
+    counts_.tiles += other.counts_.tiles;
+    other.counts_ = Counts{};
+    return true;
+}
+
 void CommandBuffer::closePass(bool flushCache) {
     if (open_ == nullptr) {
         if (flushCache && (!dirtyCcu_.empty() || needEndCcuFlush_)) {

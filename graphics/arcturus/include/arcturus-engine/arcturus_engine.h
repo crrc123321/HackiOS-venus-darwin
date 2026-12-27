@@ -652,6 +652,9 @@ void arcturus_engine_cb_set_indirect(arcturus_engine_cb *cb, arcturus_engine_buf
  * order they were made): OTHER is left empty, to be freed uncommitted. -1 with the reason, the error OTHER ended in
  * among them (CB ends in it too). */
 int arcturus_engine_cb_append(arcturus_engine_cb *cb, arcturus_engine_cb *other);
+/* OTHER's recorded work BEFORE CB's (with CCU/UCHE flushed between them): used to prepend GPU-native YCbCr -> RGB
+ * conversion passes ahead of passes already encoded on CB in the same GPU submission. OTHER is left empty. */
+int arcturus_engine_cb_prepend(arcturus_engine_cb *cb, arcturus_engine_cb *other);
 /* setThreadgroupMemoryLength:atIndex: 0 for the dispatches that follow on CB: LENGTH bytes for a kernel's
  * [[threadgroup(0)]] argument, given past its static threadgroup arrays (a kernel without the argument ignores it) */
 void arcturus_engine_cb_set_threadgroup_length(arcturus_engine_cb *cb, unsigned length);

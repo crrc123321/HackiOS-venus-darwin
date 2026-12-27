@@ -115,6 +115,7 @@
 
 #include "arcturus-engine/arcturus_engine.h"
 #include "ca_paths.h"
+#include "../validation/fixtures/ycbcr_shaders_bc.hpp"
 
 static void hm_prewarm_start(void);
 
@@ -585,8 +586,16 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	id _architecture;                        /* iOS 26 and later: -targetDeviceArchitecture's object, made once */
 	NSString *_name;
+	/* Lazy-compiled GPU-native YCbCr -> RGB conversion programs & linear clamp sampler (zero CPU pixel copy). */
+	os_unfair_lock _ycbcrLock;
+	BOOL _ycbcrProgTried;
+	arcturus_engine_program *_ycbcrNv12Prog8;
+	arcturus_engine_program *_ycbcrP010Prog16;
+	arcturus_engine_program *_ycbcrP010Prog8;
+	arcturus_engine_sampler *_ycbcrSampler;
 }
 - (arcturus_engine_device *)darwinDevice;
+- (arcturus_engine_program *)darwinYCbCrProgramForP010:(BOOL)p010 targetFormat:(unsigned)fmt sampler:(arcturus_engine_sampler **)samplerOut;
 @end
 
 @interface ArcturusBuffer : _MTLResource {
@@ -639,9 +648,17 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	BOOL _swizzled;                     /* a swizzled view: _texture is the core's, read through _swizzle */
 	MTLTextureSwizzleChannels _swizzle;
 	void (^_deallocator)(void *, NSUInteger);   /* a no-copy texture's: its caller's bytes are given back at dealloc */
-	int _ycbcr;                         /* a two-plane surface read as RGBA8 converted from it: 0 not, 1 BT.601, 2 BT.709 */
-	BOOL _ycbcrFull;                    /* ... '420f' (full range) rather than '420v' (video range) */
-	MTLPixelFormat _ycbcrFormat;        /* ... and the private format it was asked as (500, 540), which it answers */
+	int _ycbcr;                         /* a two-plane surface read as RGB(A) converted from it: 0 not, 1 BT.601, 2 BT.709, 3 BT.2020 */
+	BOOL _ycbcrFull;                    /* ... '420f'/'xf20' (full range) rather than '420v'/'x420' (video range) */
+	BOOL _ycbcrMatrixSeen;              /* IOSurfaceYCbCrMatrix attachment was already read from _iosurface */
+	BOOL _ycbcrGpu;                     /* GPU-native 2-plane conversion into UBWC target (zero CPU NEON/malloc/replace) */
+	BOOL _ycbcrP010;                    /* 10-bit P010 ('x420'/'xf20') via R16Unorm + RG16Unorm planes */
+	BOOL _ycbcrConvertedOnce;           /* at least one GPU conversion pass has been encoded for _shadowSeed */
+	unsigned _ycbcrTargetFormat;        /* destination render target format (70 RGBA8Unorm or 115 RGBA16Float) */
+	arcturus_engine_texture *_ycbcrSrc0; /* native IOSurface 2-plane NV12 texture (or P010 R16Unorm luma plane) */
+	arcturus_engine_texture *_ycbcrSrc1; /* P010 RG16Unorm chroma plane (NULL for NV12 2-plane hardware sampler) */
+	arcturus_engine_texture *_ycbcrRenderTarget; /* separate linear-format RT when _texture is an sRGB view (520/525) */
+	MTLPixelFormat _ycbcrFormat;        /* ... and the private format it was asked as (500/505/520/525/540/543) */
 	void *_deallocBytes;
 	NSUInteger _deallocLength;
 	NSUInteger _askedSamples;           /* a multisample texture given fewer samples than asked (hm_target_samples): what it answers */
@@ -679,7 +696,12 @@ static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: t
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
 static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N: tile cap for single-sample GMEM */
 - (void)darwinShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
+- (void)darwinGpuYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format src0:(arcturus_engine_texture *)src0
+		  src1:(arcturus_engine_texture *)src1 renderTarget:(arcturus_engine_texture *)rt
+	  targetFormat:(unsigned)rtFmt p010:(BOOL)p010;
 - (void)darwinRefreshShadow;
+- (void)darwinRefreshShadowOnCommandBuffer:(id)commandBuffer;
+- (BOOL)darwinEncodeYCbCrInto:(arcturus_engine_cb *)preCb commandBuffer:(id)commandBuffer;
 - (void)darwinSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (unsigned)darwinStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)darwinMemoryless;         /* asked for with MTLStorageModeMemoryless */
@@ -2140,6 +2162,7 @@ HM_REFUSES_OUT_LOUD
 	NSMutableArray *_signals, *_waits;       /* { ArcturusEvent, value }: applied at completion / met before the GPU sees it */
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
 	NSMutableArray *_turned;                 /* ArcturusTexture: turned framebuffers drawn here, copied into their surfaces at commit */
+	NSMutableArray *_ycbcrRefresh;           /* ArcturusTexture: dirty GPU-YCbCr surfaces converted in a prepended pass at commit */
 	NSMutableArray *_arenas;                 /* ArcturusBuffer: the arenas its encoders' small bytes are in (hm_arena_*) */
 	NSUInteger _arenaUsed;                   /* ...of the last of them */
 	struct hm_canary *_canary;               /* metal_canary: the draws' buffer bytes, fingerprinted at commit (hm_canary_*) */
@@ -2151,6 +2174,7 @@ HM_REFUSES_OUT_LOUD
 - (void)darwinCanaryNote:(id)buffer offset:(uint64_t)offset stage:(unsigned)stage index:(unsigned)index;
 - (ArcturusBuffer *)darwinArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)darwinTurnAtCommit:(id)texture;
+- (void)darwinRefreshYCbCrAtCommit:(id)texture;
 - (arcturus_engine_cb *)darwinCommandBuffer;
 - (double)darwinCreatedAt;
 @end
@@ -3466,6 +3490,10 @@ hm_shared_cache_parent(const char *dir)
 
 - (void)dealloc
 {
+	if (_ycbcrNv12Prog8 != NULL) arcturus_engine_program_free(_ycbcrNv12Prog8);
+	if (_ycbcrP010Prog16 != NULL) arcturus_engine_program_free(_ycbcrP010Prog16);
+	if (_ycbcrP010Prog8 != NULL) arcturus_engine_program_free(_ycbcrP010Prog8);
+	if (_ycbcrSampler != NULL) arcturus_engine_sampler_free(_ycbcrSampler);
 	if (_gpu != NULL) {
 		arcturus_engine_close(_gpu);
 	}
@@ -3478,6 +3506,59 @@ hm_shared_cache_parent(const char *dir)
 }
 
 - (arcturus_engine_device *)darwinDevice { return _gpu; }
+
+/* Lazy-compiled GPU-native YCbCr -> RGB conversion programs (NV12 2-plane HW sampler & P010 dual-plane) + bilinear sampler. */
+- (arcturus_engine_program *)darwinYCbCrProgramForP010:(BOOL)p010 targetFormat:(unsigned)fmt sampler:(arcturus_engine_sampler **)samplerOut
+{
+	arcturus_engine_program *prog = NULL;
+	arcturus_engine_sampler *smp = NULL;
+
+	os_unfair_lock_lock(&_ycbcrLock);
+	if (!_ycbcrProgTried) {
+		_ycbcrProgTried = YES;
+		if (arcturus_engine_has_compiler()) {
+			struct arcturus_engine_sampler_desc sd;
+			memset(&sd, 0, sizeof(sd));
+			sd.min_filter = 1; /* MTLSamplerMinMagFilterLinear (hardware bilinear chroma upsampling) */
+			sd.mag_filter = 1;
+			sd.mip_filter = 0; /* MTLSamplerMipFilterNotMipmapped */
+			sd.s_address = 0;  /* MTLSamplerAddressModeClampToEdge */
+			sd.t_address = 0;
+			sd.r_address = 0;
+			sd.normalized_coordinates = 1;
+			sd.max_anisotropy = 1;
+			_ycbcrSampler = arcturus_engine_sampler_new(_gpu, &sd);
+			if (_ycbcrSampler == NULL) {
+				hm_print("ycbcr-gpu: failed to create sampler: %s\n", arcturus_engine_error());
+			} else {
+				_ycbcrNv12Prog8 = arcturus_engine_program_new_bitcode(hm_ycbcr_vs_bc, sizeof(hm_ycbcr_vs_bc),
+				    hm_ycbcr_nv12_fs_bc, sizeof(hm_ycbcr_nv12_fs_bc), 70);
+				if (_ycbcrNv12Prog8 == NULL) {
+					hm_print("ycbcr-gpu: failed to compile NV12 program: %s\n", arcturus_engine_error());
+				}
+				_ycbcrP010Prog16 = arcturus_engine_program_new_bitcode(hm_ycbcr_vs_bc, sizeof(hm_ycbcr_vs_bc),
+				    hm_ycbcr_p010_fs_bc, sizeof(hm_ycbcr_p010_fs_bc), 115);
+				if (_ycbcrP010Prog16 == NULL) {
+					hm_print("ycbcr-gpu: failed to compile P010-16F program: %s\n", arcturus_engine_error());
+				}
+				_ycbcrP010Prog8 = arcturus_engine_program_new_bitcode(hm_ycbcr_vs_bc, sizeof(hm_ycbcr_vs_bc),
+				    hm_ycbcr_p010_fs_bc, sizeof(hm_ycbcr_p010_fs_bc), 70);
+				if (_ycbcrP010Prog8 == NULL) {
+					hm_print("ycbcr-gpu: failed to compile P010-8 program: %s\n", arcturus_engine_error());
+				}
+			}
+		}
+	}
+	smp = _ycbcrSampler;
+	if (!p010) {
+		prog = (fmt == 70) ? _ycbcrNv12Prog8 : NULL;
+	} else {
+		prog = (fmt == 115) ? _ycbcrP010Prog16 : (fmt == 70 ? _ycbcrP010Prog8 : NULL);
+	}
+	os_unfair_lock_unlock(&_ycbcrLock);
+	if (samplerOut != NULL) *samplerOut = smp;
+	return (smp != NULL) ? prog : NULL;
+}
 
 /* The profile is what -[_MTLDevice initLimits] switches on: measured on the phone, 0, 1 and 4 to 9 fill the limits
  * table and 2, 3 and 10 to 12 abort inside Apple on _limits.maxColorAttachments > 0. 0 claims only Apple1 and Common1
@@ -5436,8 +5517,10 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	 * 30.11). The plane where the surface's own description puts it, at the GPU's alignment or refused by name. (The
 	 * private two-plane formats, 500 and 540, below: both planes as one texture, sampled.)
 	 */
-	if (IOSurfaceGetPlaneCount(surface) > 1 && plane < IOSurfaceGetPlaneCount(surface) && [descriptor pixelFormat] != 500 &&
-	    [descriptor pixelFormat] != 540) {
+	const MTLPixelFormat pf = [descriptor pixelFormat];
+	const BOOL isPrivYCbCr8 = (pf == (MTLPixelFormat)500 || pf == (MTLPixelFormat)520 || pf == (MTLPixelFormat)540);
+	const BOOL isPrivYCbCr10 = (pf == (MTLPixelFormat)505 || pf == (MTLPixelFormat)525 || pf == (MTLPixelFormat)543);
+	if (IOSurfaceGetPlaneCount(surface) > 1 && plane < IOSurfaceGetPlaneCount(surface) && !isPrivYCbCr8 && !isPrivYCbCr10) {
 		const uint8_t *base = IOSurfaceGetBaseAddress(surface), *at = IOSurfaceGetBaseAddressOfPlane(surface, plane);
 		arcturus_engine_texture *one = base != NULL && at != NULL && at >= base ?
 			arcturus_engine_texture_new_iosurface_plane(_gpu, IOSurfaceGetID(surface), (unsigned)[descriptor pixelFormat],
@@ -5463,34 +5546,130 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		[t darwinSetIOSurface:surface plane:plane];
 		return t;
 	}
-	if (([descriptor pixelFormat] == 500 || [descriptor pixelFormat] == 540) && IOSurfaceGetPlaneCount(surface) == 2 && plane == 0) {
-		/* the private two-plane formats a decoded picture is sampled through, read and never drawn into: 500,
-		 * CoreAnimation's for a photo, sampled as RGB; and 540 (MTLPixelFormatRGB8_420_2P by the descriptor's own
-		 * description), VideoToolbox's for the live wallpaper's 512x512 '420f' frames, sampled as the planes'
-		 * own values (-darwinConvertYCbCr) */
-		/* as an RGBA8 copy converted from the planes (-darwinShadowYCbCr:): the texture unit here does not convert
-		 * as Apple's does */
-		/* (compressed where it is large enough, as hm_compress decides for a texture of its own: the copy is sampled
-		 * and only ever written through replace, and SpringBoard's heavy frames read a 1105x1160 one most after the
-		 * wallpaper) */
-		arcturus_engine_texture *copy = NULL;
-		if (hm_compress_ok() && [descriptor width] * [descriptor height] >= 65536) {
-			copy = arcturus_engine_texture_new_compressed(_gpu, 70, (unsigned)[descriptor width], (unsigned)[descriptor height],
-								   (unsigned)MTLTextureUsageShaderRead);
+	if ((isPrivYCbCr8 || isPrivYCbCr10) && IOSurfaceGetPlaneCount(surface) == 2 && plane == 0) {
+		/*
+		 * Private two-plane 4:2:0 YCbCr formats (500/520/540 for 8-bit '420v'/'420f',
+		 * 505/525/543 for 10-bit P010 'x420'/'xf20'):
+		 *   1) Format 540 (RGB8_420_2P) wants raw (Cr, Y, Cb, 1) with no CSC: bind Adreno 660's
+		 *      native 2-plane FMT6_R8_G8B8_2PLANE_420_UNORM directly with a hardware swizzle
+		 *      (B, R, G, 1) — 100% zero-copy, zero extra pass, zero CPU touch.
+		 *   2) Formats 500/520 (YCBCR8_420_2P[_sRGB]) and 505/525/543 (10-bit P010): wrap the
+		 *      IOSurface planes directly for the GPU and run a 1-triangle GPU CSC pass into a
+		 *      UBWC RenderTarget (prepended to the reading command buffer at commit), eliminating
+		 *      all CPU IOSurfaceLock/NEON/malloc/replace traffic and giving hardware bilinear chroma.
+		 *   3) Unaligned (<64B) surfaces or non-Mesa host builds fall back cleanly to CPU NEON.
+		 */
+		const unsigned w = (unsigned)[descriptor width], h = (unsigned)[descriptor height];
+		const uint32_t fourcc = IOSurfaceGetPixelFormat(surface);
+		const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+		const uint8_t *p0 = IOSurfaceGetBaseAddressOfPlane(surface, 0);
+		const uint8_t *p1 = IOSurfaceGetBaseAddressOfPlane(surface, 1);
+		const size_t r0 = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
+		const size_t r1 = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
+		const BOOL isP010Surf = (fourcc == 0x78343230u || fourcc == 0x78663230u); /* 'x420', 'xf20' */
+		const BOOL isNv12Surf = (fourcc == 0x34323076u || fourcc == 0x34323066u); /* '420v', '420f' */
+
+		if (pf == (MTLPixelFormat)540 && isNv12Surf && base != NULL && p1 != NULL && p1 >= base) {
+			arcturus_engine_texture *raw = arcturus_engine_texture_new_iosurface2(_gpu, IOSurfaceGetID(surface), 0, 500, w, h,
+			    (unsigned)MTLTextureUsageShaderRead, (uint64_t)(p1 - base), (unsigned)r1);
+			if (raw != NULL) {
+				/* Format 540 samples (Cr, Y, Cb, 1) -> swizzle (Blue=4, Red=2, Green=3, One=1) over (Y, Cb, Cr, 1). */
+				arcturus_engine_texture *swiz = arcturus_engine_texture_new_swizzled(raw, 4, 2, 3, 1);
+				arcturus_engine_texture_free(raw);
+				if (swiz != NULL) {
+					HM_ONCE("a two-plane YCbCr surface sampled as format 540 is bound zero-copy through Adreno 660's "
+						"hardware 2-plane NV12 sampler\n");
+					t = [[ArcturusTexture alloc] initWithDarwinDevice:self texture:swiz descriptor:descriptor
+										    usage:MTLTextureUsageShaderRead];
+					[t darwinSetIOSurface:surface plane:0];
+					[t darwinAskedFormat:pf];
+					return t;
+				}
+			}
 		}
-		if (copy == NULL) {
-			copy = arcturus_engine_texture_new_levels(_gpu, 2, 70, (unsigned)[descriptor width], (unsigned)[descriptor height], 1,
-								(unsigned)MTLTextureUsageShaderRead);
+
+		if (base != NULL && p0 != NULL && p1 != NULL && p0 >= base && p1 >= base &&
+		    ((isPrivYCbCr8 && isNv12Surf) || (isPrivYCbCr10 && isP010Surf))) {
+			arcturus_engine_texture *src0 = NULL, *src1 = NULL, *rt = NULL, *sampled = NULL;
+			arcturus_engine_sampler *smp = NULL;
+			const BOOL useP010 = isP010Surf;
+			unsigned rtFmt = useP010 ? 115u : 70u; /* RGBA16Float for 10-bit P010, RGBA8Unorm for 8-bit NV12 */
+			const BOOL needSrgbView = (!useP010 && pf == (MTLPixelFormat)520);
+
+			if (!useP010) {
+				src0 = arcturus_engine_texture_new_iosurface2(_gpu, IOSurfaceGetID(surface), 0, 500, w, h,
+				    (unsigned)MTLTextureUsageShaderRead, (uint64_t)(p1 - base), (unsigned)r1);
+			} else {
+				const unsigned yW = (unsigned)IOSurfaceGetWidthOfPlane(surface, 0);
+				const unsigned yH = (unsigned)IOSurfaceGetHeightOfPlane(surface, 0);
+				const unsigned cW = (unsigned)IOSurfaceGetWidthOfPlane(surface, 1);
+				const unsigned cH = (unsigned)IOSurfaceGetHeightOfPlane(surface, 1);
+				src0 = arcturus_engine_texture_new_iosurface_plane(_gpu, IOSurfaceGetID(surface), 20 /*R16Unorm*/,
+				    w, h, (unsigned)MTLTextureUsageShaderRead, (uint64_t)(p0 - base), (unsigned)r0, yW, yH, 2);
+				if (src0 != NULL) {
+					src1 = arcturus_engine_texture_new_iosurface_plane(_gpu, IOSurfaceGetID(surface), 60 /*RG16Unorm*/,
+					    cW, cH, (unsigned)MTLTextureUsageShaderRead, (uint64_t)(p1 - base), (unsigned)r1, cW, cH, 4);
+				}
+			}
+
+			if (src0 != NULL && (!useP010 || src1 != NULL)) {
+				const unsigned rtUsage = (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+				if (hm_compress_ok() && (uint64_t)w * h >= 65536) {
+					rt = arcturus_engine_texture_new_compressed(_gpu, rtFmt, w, h, rtUsage);
+				}
+				if (rt == NULL) {
+					rt = arcturus_engine_texture_new_levels(_gpu, 2, rtFmt, w, h, 1, rtUsage);
+				}
+				if (rt == NULL && useP010) {
+					rtFmt = 70u;
+					rt = arcturus_engine_texture_new_levels(_gpu, 2, rtFmt, w, h, 1, rtUsage);
+				}
+				if (rt != NULL && [self darwinYCbCrProgramForP010:useP010 targetFormat:rtFmt sampler:&smp] != NULL) {
+					if (needSrgbView) {
+						sampled = arcturus_engine_texture_new_view(rt, 71 /*RGBA8Unorm_sRGB*/, 2, 0, 1, 0, 1);
+					} else {
+						sampled = rt;
+					}
+					if (sampled != NULL) {
+						HM_ONCE("a two-plane YCbCr surface ('%c%c%c%c') sampled as format %lu is converted on the GPU "
+							"into UBWC %s (zero CPU copy)\n", (char)(fourcc >> 24), (char)(fourcc >> 16),
+							(char)(fourcc >> 8), (char)fourcc, (unsigned long)pf,
+							rtFmt == 115u ? "RGBA16F" : "RGBA8");
+						t = [[ArcturusTexture alloc] initWithDarwinDevice:self texture:sampled descriptor:descriptor
+											    usage:MTLTextureUsageShaderRead];
+						[t darwinGpuYCbCr:surface format:pf src0:src0 src1:src1
+							 renderTarget:(sampled == rt ? NULL : rt) targetFormat:rtFmt p010:useP010];
+						return t;
+					}
+				}
+			}
+			if (rt != NULL) arcturus_engine_texture_free(rt);
+			if (src1 != NULL) arcturus_engine_texture_free(src1);
+			if (src0 != NULL) arcturus_engine_texture_free(src0);
 		}
-		if (copy == NULL) {
-			return hm_refuse_texture([NSString stringWithFormat:@"a %lux%lu RGBA8 copy of a two-plane surface: %s",
-							    (unsigned long)[descriptor width], (unsigned long)[descriptor height], arcturus_engine_error()]);
+
+		/* CPU NEON fallback for unaligned 8-bit surfaces or non-Mesa host builds */
+		if (isPrivYCbCr8) {
+			arcturus_engine_texture *copy = NULL;
+			if (hm_compress_ok() && (uint64_t)w * h >= 65536) {
+				copy = arcturus_engine_texture_new_compressed(_gpu, 70, w, h, (unsigned)MTLTextureUsageShaderRead);
+			}
+			if (copy == NULL) {
+				copy = arcturus_engine_texture_new_levels(_gpu, 2, 70, w, h, 1, (unsigned)MTLTextureUsageShaderRead);
+			}
+			if (copy == NULL) {
+				return hm_refuse_texture([NSString stringWithFormat:@"a %ux%u RGBA8 copy of a two-plane surface: %s",
+								    w, h, arcturus_engine_error()]);
+			}
+			HM_ONCE("a two-plane YCbCr surface sampled as format %lu is read through an RGBA8 copy converted from it, made again "
+				"when the surface changes\n", (unsigned long)pf);
+			t = [[ArcturusTexture alloc] initWithDarwinDevice:self texture:copy descriptor:descriptor usage:MTLTextureUsageShaderRead];
+			[t darwinShadowYCbCr:surface format:pf];
+			return t;
 		}
-		HM_ONCE("a two-plane YCbCr surface sampled as format %lu is read through an RGBA8 copy converted from it, made again "
-			"when the surface changes\n", (unsigned long)[descriptor pixelFormat]);
-		t = [[ArcturusTexture alloc] initWithDarwinDevice:self texture:copy descriptor:descriptor usage:MTLTextureUsageShaderRead];
-		[t darwinShadowYCbCr:surface format:[descriptor pixelFormat]];
-		return t;
+		return hm_refuse_texture([NSString stringWithFormat:@"a %ux%u 10-bit two-plane surface ('%c%c%c%c') as format %lu: %s",
+						    w, h, (char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc,
+						    (unsigned long)pf, arcturus_engine_error()]);
 	} else {
 		/* A surface is drawn into whatever usage its texture was asked with: CoreAnimation renders a material's
 		 * snapshot (the App Library's blurred wallpaper) into a texture it made with ShaderRead alone, and Apple's
@@ -6023,6 +6202,15 @@ HM_REFUSES_OUT_LOUD
 	if (_turnedSurface != NULL) {
 		arcturus_engine_texture_free(_turnedSurface);
 	}
+	if (_ycbcrRenderTarget != NULL && _ycbcrRenderTarget != _texture) {
+		arcturus_engine_texture_free(_ycbcrRenderTarget);
+	}
+	if (_ycbcrSrc1 != NULL) {
+		arcturus_engine_texture_free(_ycbcrSrc1);
+	}
+	if (_ycbcrSrc0 != NULL) {
+		arcturus_engine_texture_free(_ycbcrSrc0);
+	}
 	[_parent release];
 	if (_deallocator != nil) {
 		_deallocator(_deallocBytes, _deallocLength);
@@ -6227,18 +6415,111 @@ hm_surface_plane_info(IOSurfaceRef s, NSUInteger plane, void **base, size_t *row
  * here, from the surface's matrix (its IOSurfaceYCbCrMatrix attachment: BT.709 when it says so, BT.601 otherwise,
  * which is what the wallpaper's own HEIC declares) and range, made again when the surface's seed moves as the other
  * copies are. Each 2x2 block of luma takes its one chroma sample (the 4:2:0 siting). */
-- (void)darwinShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format
+static int
+hm_read_ycbcr_matrix(IOSurfaceRef surface, BOOL *seenOut)
 {
 	CFTypeRef matrix = IOSurfaceCopyValue(surface, CFSTR("IOSurfaceYCbCrMatrix"));
+	int kind = 1; /* default BT.601 */
 
-	_ycbcr = 1;
-	_ycbcrFormat = format;
+	if (seenOut != NULL) *seenOut = (matrix != NULL);
 	if (matrix != NULL) {
-		if (CFGetTypeID(matrix) == CFStringGetTypeID() && CFStringFind((CFStringRef)matrix, CFSTR("709"), 0).location != kCFNotFound) {
-			_ycbcr = 2;
+		if (CFGetTypeID(matrix) == CFStringGetTypeID()) {
+			if (CFStringFind((CFStringRef)matrix, CFSTR("2020"), 0).location != kCFNotFound) {
+				kind = 3;
+			} else if (CFStringFind((CFStringRef)matrix, CFSTR("709"), 0).location != kCFNotFound) {
+				kind = 2;
+			}
 		}
 		CFRelease(matrix);
 	}
+	return kind;
+}
+
+static void
+hm_fill_ycbcr_matrix(float mat[12], int matrixKind, BOOL fullRange, BOOL p010, MTLPixelFormat privFmt)
+{
+	if (privFmt == (MTLPixelFormat)543) {
+		/* RGB10_420_2P: raw (Cr, Y, Cb, 1.0) normalized from MSB-aligned 10-bit P010 */
+		const float s10 = 65535.0f / (1023.0f * 64.0f);
+		memset(mat, 0, 12 * sizeof(float));
+		mat[2] = s10;  /* R = Cr */
+		mat[4] = s10;  /* G = Y  */
+		mat[9] = s10;  /* B = Cb */
+		return;
+	}
+	float kr = 0.2990f, kb = 0.1140f; /* BT.601 */
+	if (matrixKind == 2) {
+		kr = 0.2126f; kb = 0.0722f;   /* BT.709 */
+	} else if (matrixKind == 3) {
+		kr = 0.2627f; kb = 0.0593f;   /* BT.2020 */
+	}
+	const float kg = 1.0f - kr - kb;
+	const float cr_r = 2.0f * (1.0f - kr);
+	const float cb_b = 2.0f * (1.0f - kb);
+	const float cb_g = -2.0f * kb * (1.0f - kb) / kg;
+	const float cr_g = -2.0f * kr * (1.0f - kr) / kg;
+
+	float y_scale, y_off, c_scale, c_off;
+	if (!p010) {
+		if (fullRange) {
+			y_scale = 1.0f;           y_off = 0.0f;
+			c_scale = 1.0f;           c_off = 128.0f / 255.0f;
+		} else {
+			y_scale = 255.0f / 219.0f; y_off = 16.0f / 255.0f;
+			c_scale = 255.0f / 224.0f; c_off = 128.0f / 255.0f;
+		}
+	} else {
+		/* P010: 10-bit sample V sits in upper 10 bits of uint16_t -> UNORM = (V * 64) / 65535. */
+		if (fullRange) {
+			y_scale = 65535.0f / (1023.0f * 64.0f); y_off = 0.0f;
+			c_scale = 65535.0f / (1023.0f * 64.0f); c_off = (512.0f * 64.0f) / 65535.0f;
+		} else {
+			y_scale = 65535.0f / (876.0f * 64.0f);  y_off = (64.0f * 64.0f) / 65535.0f;
+			c_scale = 65535.0f / (896.0f * 64.0f);  c_off = (512.0f * 64.0f) / 65535.0f;
+		}
+	}
+
+	mat[0] = y_scale;
+	mat[1] = 0.0f;
+	mat[2] = cr_r * c_scale;
+	mat[3] = -y_scale * y_off - cr_r * c_scale * c_off;
+
+	mat[4] = y_scale;
+	mat[5] = cb_g * c_scale;
+	mat[6] = cr_g * c_scale;
+	mat[7] = -y_scale * y_off - (cb_g + cr_g) * c_scale * c_off;
+
+	mat[8] = y_scale;
+	mat[9] = cb_b * c_scale;
+	mat[10] = 0.0f;
+	mat[11] = -y_scale * y_off - cb_b * c_scale * c_off;
+}
+
+- (void)darwinGpuYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format src0:(arcturus_engine_texture *)src0
+		  src1:(arcturus_engine_texture *)src1 renderTarget:(arcturus_engine_texture *)rt
+	  targetFormat:(unsigned)rtFmt p010:(BOOL)p010
+{
+	const uint32_t fourcc = IOSurfaceGetPixelFormat(surface);
+
+	[self darwinSetIOSurface:surface plane:0];
+	_ycbcr = hm_read_ycbcr_matrix(surface, &_ycbcrMatrixSeen);
+	_ycbcrFull = (fourcc != 0x34323076u && fourcc != 0x78343230u); /* '420v'/'x420' are video range */
+	_ycbcrFormat = format;
+	_ycbcrGpu = YES;
+	_ycbcrP010 = p010;
+	_ycbcrConvertedOnce = NO;
+	_ycbcrTargetFormat = rtFmt;
+	_ycbcrSrc0 = src0;
+	_ycbcrSrc1 = src1;
+	_ycbcrRenderTarget = rt;
+	_shadow = NO;
+	_shadowSeed = 0;
+}
+
+- (void)darwinShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format
+{
+	_ycbcr = hm_read_ycbcr_matrix(surface, &_ycbcrMatrixSeen);
+	_ycbcrFormat = format;
 	_ycbcrFull = IOSurfaceGetPixelFormat(surface) != 0x34323076;   /* not '420v' */
 	[self darwinShadow:surface];
 }
@@ -6396,6 +6677,67 @@ hm_clamp8_int(int32_t v)
 		}
 	}
 	(void)arcturus_engine_texture_replace(_texture, 0, 0, (unsigned)w, (unsigned)h, rows, (uint64_t)w * 4);
+}
+
+- (void)darwinRefreshShadowOnCommandBuffer:(id)commandBuffer
+{
+	if (_parent != nil) {
+		[_parent darwinRefreshShadowOnCommandBuffer:commandBuffer];
+		return;
+	}
+	if (_ycbcrGpu && _iosurface != NULL && commandBuffer != nil) {
+		const uint32_t seed = IOSurfaceGetSeed(_iosurface);
+		if (!_ycbcrConvertedOnce || seed != _shadowSeed) {
+			[(ArcturusCommandBuffer *)commandBuffer darwinRefreshYCbCrAtCommit:self];
+		}
+		return;
+	}
+	[self darwinRefreshShadow];
+}
+
+- (BOOL)darwinEncodeYCbCrInto:(arcturus_engine_cb *)preCb commandBuffer:(id)commandBuffer
+{
+	if (!_ycbcrGpu || _iosurface == NULL || _ycbcrSrc0 == NULL || preCb == NULL) {
+		return NO;
+	}
+	const uint32_t seed = IOSurfaceGetSeed(_iosurface);
+	if (_ycbcrConvertedOnce && seed == _shadowSeed) {
+		return NO;
+	}
+	if (!_ycbcrMatrixSeen) {
+		_ycbcr = hm_read_ycbcr_matrix(_iosurface, &_ycbcrMatrixSeen);
+	}
+	arcturus_engine_sampler *smp = NULL;
+	arcturus_engine_program *prog = [_device darwinYCbCrProgramForP010:_ycbcrP010 targetFormat:_ycbcrTargetFormat sampler:&smp];
+	if (prog == NULL || smp == NULL) {
+		return NO;
+	}
+	float mat[12];
+	hm_fill_ycbcr_matrix(mat, _ycbcr, _ycbcrFull, _ycbcrP010, _ycbcrFormat);
+	NSUInteger matOff = 0;
+	ArcturusBuffer *arena = [(ArcturusCommandBuffer *)commandBuffer darwinArenaBytes:mat length:sizeof(mat) offset:&matOff];
+	if (arena == nil) {
+		return NO;
+	}
+	arcturus_engine_buffer *fsBuf = [arena darwinBuffer];
+	const uint64_t fsOff = (uint64_t)matOff;
+	arcturus_engine_texture *fsTex[2] = { _ycbcrSrc0, _ycbcrSrc1 };
+	const unsigned fsTexCount = _ycbcrP010 ? 2u : 1u;
+
+	struct arcturus_engine_render_pass pass;
+	memset(&pass, 0, sizeof(pass));
+	pass.color0 = _ycbcrRenderTarget != NULL ? _ycbcrRenderTarget : _texture;
+	pass.load_action = 0;  /* MTLLoadActionDontCare (fullscreen triangle overwrites every pixel) */
+	pass.store_action = 1; /* MTLStoreActionStore */
+
+	if (arcturus_engine_cb_draw2(preCb, prog, &pass, NULL, NULL, 3 /*MTLPrimitiveTypeTriangle*/, 0, 3, 1,
+				     NULL, NULL, 0, &fsBuf, &fsOff, 1, fsTex, fsTexCount, &smp, 1) != 0) {
+		HM_ONCE("ycbcr-gpu: conversion draw refused: %s\n", arcturus_engine_error());
+		return NO;
+	}
+	_shadowSeed = seed;
+	_ycbcrConvertedOnce = YES;
+	return YES;
 }
 
 - (void)darwinRefreshShadow
@@ -7466,6 +7808,7 @@ hm_touch_lat_on(void)
 	[_completed release];
 	[_signals release];
 	[_turned release];
+	[_ycbcrRefresh release];
 	[_waits release];
 	if (_sent != NULL) {
 		dispatch_release(_sent);
@@ -8937,6 +9280,14 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	if (![_turned containsObject:texture]) [_turned addObject:texture];
 }
 
+- (void)darwinRefreshYCbCrAtCommit:(id)texture
+{
+	@synchronized (self) {
+		if (_ycbcrRefresh == nil) _ycbcrRefresh = [[NSMutableArray alloc] init];
+		if (![_ycbcrRefresh containsObject:texture]) [_ycbcrRefresh addObject:texture];
+	}
+}
+
 - (void)commit
 {
 	HM_MAIN_TIMED("commit");
@@ -8974,6 +9325,23 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	}
 	_commitSeq = __atomic_add_fetch(&hm_commit_seq, 1, __ATOMIC_RELAXED);
 	if (_canaryCount != 0) [self darwinCanaryCommit];
+	/* GPU-native 2-plane YCbCr -> UBWC RGB conversion passes: run ahead of every pass already recorded in _cb. */
+	if (_ycbcrRefresh != nil && [_ycbcrRefresh count] > 0) {
+		arcturus_engine_cb *preCb = arcturus_engine_cb_new([_queue darwinQueue]);
+		if (preCb != NULL) {
+			unsigned encoded = 0;
+			arcturus_engine_cb_set_gmem(preCb, 0); /* 1 fullscreen triangle: direct sysmem -> UBWC beats tiling */
+			for (ArcturusTexture *t in _ycbcrRefresh) {
+				if ([t darwinEncodeYCbCrInto:preCb commandBuffer:self]) {
+					encoded++;
+				}
+			}
+			if (encoded > 0 && arcturus_engine_cb_prepend(_cb, preCb) != 0) {
+				HM_ONCE("ycbcr-gpu: prepend failed: %s\n", arcturus_engine_error());
+			}
+			arcturus_engine_cb_free(preCb);
+		}
+	}
 	/* each turned framebuffer drawn into, laid into its surface by the 2D engine after everything that drew it */
 	for (ArcturusTexture *t in _turned) {
 		[t darwinTurnInto:_cb];
@@ -9536,6 +9904,7 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 	if (to == NULL) {
 		return;
 	}
+	[(ArcturusTexture *)sourceTexture darwinRefreshShadowOnCommandBuffer:_commandBuffer];
 	if (sourceSlice != 0 || destinationSlice != 0 || sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
 		char why[160];
 
@@ -9784,6 +10153,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		arcturus_engine_cb_refuse(cb, "a texture-to-buffer copy named a buffer that is not this device's");
 		return;
 	}
+	[(ArcturusTexture *)sourceTexture darwinRefreshShadowOnCommandBuffer:_commandBuffer];
 	if (sourceSlice != 0 || sourceOrigin.z != 0 || sourceSize.depth != 1 || sourceSize.width == 0 || sourceSize.height == 0) {
 		char why[160];
 
@@ -10005,9 +10375,8 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	[texture retain];
 	[_textures[index] release];
 	_textures[index] = texture;
-	/* a surface read through a copy: the copy as the surface is now, and what a kernel writes back into the surface
-	 * once the command buffer is done */
-	[(ArcturusTexture *)texture darwinRefreshShadow];
+	/* a surface read through a copy (or GPU-native YCbCr conversion): refresh before the dispatch reads it */
+	[(ArcturusTexture *)texture darwinRefreshShadowOnCommandBuffer:_commandBuffer];
 	if ([(ArcturusTexture *)texture darwinIsShadow] && ([(ArcturusTexture *)texture usage] & MTLTextureUsageShaderWrite) != 0) {
 		ArcturusTexture *written = [(ArcturusTexture *)texture retain];
 		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
@@ -11387,7 +11756,7 @@ hm_prewarm_start(void)
 	if (vertex) {
 		_vsTexDirty = YES;
 	}
-	[(ArcturusTexture *)texture darwinRefreshShadow];
+	[(ArcturusTexture *)texture darwinRefreshShadowOnCommandBuffer:_commandBuffer];
 	if (texture != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}

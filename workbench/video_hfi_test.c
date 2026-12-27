@@ -215,6 +215,20 @@ test_vpu2_buffer_sizes(void)
 	assert(video_vpu2_bin_size(VIDEO_HFI_CODEC_HEVC, 1920u, 1080u, 4u) >= 8u * 1024u * 1024u);
 	assert(video_vpu2_scratch1_size(VIDEO_HFI_CODEC_H264, 1920u, 1080u, 16u, 4u) >= 4u * 1024u * 1024u);
 	assert(video_vpu2_scratch1_size(VIDEO_HFI_CODEC_HEVC, 1920u, 1080u, 16u, 4u) >= 4u * 1024u * 1024u);
+
+	/* 10-bit P010 & TP10 UBWC DPB geometry checks (1280x720 and 1920x1080) */
+	struct video_vpu2_nv12_geom p10;
+	video_vpu2_p010_layout(1280u, 720u, &p10);
+	assert(p10.y_stride == 2560u && p10.y_scanlines == 736u);
+	assert(p10.uv_stride == 2560u && p10.uv_scanlines == 368u);
+	assert(p10.total_bytes == video_align_up(2560u * (736u + 368u), 4096u));
+	uint32_t tp10_720 = video_vpu2_tp10_ubwc_size(1280u, 720u);
+	uint32_t tp10_1080 = video_vpu2_tp10_ubwc_size(1920u, 1080u);
+	assert(tp10_720 > video_vpu2_qc08c_size(1280u, 720u));
+	assert(tp10_1080 > video_vpu2_qc08c_size(1920u, 1080u));
+	struct video_hfi_session_set_constraints_pkt p10c;
+	video_hfi_build_session_set_p010_constraints(&p10c, 0x101u);
+	assert(p10c.info.plane[0].stride_multiples == 256u && p10c.info.plane[1].stride_multiples == 256u);
 }
 
 static void

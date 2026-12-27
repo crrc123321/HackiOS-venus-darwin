@@ -48,6 +48,7 @@ void darwin_tl(const char *format, ...) __printflike(1, 2);
 #define DARWIN_VIDEO_CODEC_H264         1u
 #define DARWIN_VIDEO_CODEC_HEVC         2u
 #define DARWIN_VIDEO_CODEC_VP9          3u
+#define DARWIN_VIDEO_FLAG_P010          0x1000u
 #define VPU_HFI_CODEC_H264              0x0002u
 #define VPU_HFI_CODEC_HEVC              0x2000u
 
@@ -137,9 +138,10 @@ vtpv_clamp_u8(int32_t v)
 }
 
 /*
- * Copy VPU 2.0 decoded linear NV12 plane into a MiniIOSurface ('420v', '420f', or fallback 'BGRA'),
- * respecting exact crop coordinates, plane offsets, and bytesPerRow strides, then flush CPU cache
- * and advance shared()->seed so CoreAnimation / ArcturusEngine immediately sees the new frame.
+ * Copy VPU 2.0 decoded linear NV12 (8-bit) or P010 (10-bit MSB-aligned) frame into a
+ * MiniIOSurface ('420v'/'420f', 'x420'/'xf20', or fallback 'BGRA'), respecting exact crop
+ * coordinates, plane offsets, and bytesPerRow strides, then flush CPU cache and advance
+ * shared()->seed so CoreAnimation / ArcturusEngine immediately sees the new frame.
  */
 static bool
 vtpv_copy_nv12_to_surface(MiniIOSurface *surf, const uint8_t *nv12, uint32_t nv12_len,
@@ -156,9 +158,104 @@ vtpv_copy_nv12_to_surface(MiniIOSurface *surf, const uint8_t *nv12, uint32_t nv1
 		return false;
 	}
 
+	bool is_p010 = (fi->flags & DARWIN_VIDEO_FLAG_P010) != 0;
+	uint32_t fmt = surf->info.pixelFormat;
+
+	if (is_p010) {
+		const uint8_t *src_y = nv12 + fi->crop_top * fi->y_stride + fi->crop_left * 2u;
+		const uint8_t *src_uv = nv12 + y_plane_bytes + (fi->crop_top / 2u) * fi->uv_stride + (fi->crop_left & ~1u) * 2u;
+
+		if ((fmt == VTPV_PIXFMT_X420 || fmt == VTPV_PIXFMT_XF20) && surf->info.planeCount >= 2u) {
+			uint32_t dst_y_off = surf->planes[0].offset;
+			uint32_t dst_y_bpr = surf->planes[0].bytesPerRow;
+			uint32_t dst_uv_off = surf->planes[1].offset;
+			uint32_t dst_uv_bpr = surf->planes[1].bytesPerRow;
+
+			uint32_t copy_w = src_w < surf->planes[0].width ? src_w : surf->planes[0].width;
+			uint32_t copy_h = src_h < surf->planes[0].height ? src_h : surf->planes[0].height;
+			uint32_t copy_y_bytes = copy_w * 2u;
+			if (copy_y_bytes > dst_y_bpr) copy_y_bytes = dst_y_bpr;
+			uint32_t copy_uv_h = copy_h / 2u;
+			uint32_t copy_uv_bytes = ((copy_w + 1u) & ~1u) * 2u;
+			if (copy_uv_bytes > dst_uv_bpr) copy_uv_bytes = dst_uv_bpr;
+
+			if (!surf->holds(dst_y_off, (uint64_t)copy_h * dst_y_bpr) ||
+			    !surf->holds(dst_uv_off, (uint64_t)copy_uv_h * dst_uv_bpr)) {
+				return false;
+			}
+			if ((uint64_t)(fi->crop_top + copy_h) * fi->y_stride > y_plane_bytes ||
+			    y_plane_bytes + (uint64_t)(fi->crop_top / 2u + copy_uv_h) * fi->uv_stride > nv12_len) {
+				return false;
+			}
+
+			uint8_t *dst_y = surf->pixels() + dst_y_off;
+			uint8_t *dst_uv = surf->pixels() + dst_uv_off;
+			if (fi->crop_left == 0 && dst_y_bpr == fi->y_stride && copy_y_bytes == dst_y_bpr) {
+				memcpy(dst_y, src_y, (size_t)copy_h * dst_y_bpr);
+			} else {
+				for (uint32_t r = 0; r < copy_h; r++) {
+					memcpy(dst_y + (size_t)r * dst_y_bpr, src_y + (size_t)r * fi->y_stride, copy_y_bytes);
+				}
+			}
+			if (fi->crop_left == 0 && dst_uv_bpr == fi->uv_stride && copy_uv_bytes == dst_uv_bpr) {
+				memcpy(dst_uv, src_uv, (size_t)copy_uv_h * dst_uv_bpr);
+			} else {
+				for (uint32_t r = 0; r < copy_uv_h; r++) {
+					memcpy(dst_uv + (size_t)r * dst_uv_bpr, src_uv + (size_t)r * fi->uv_stride, copy_uv_bytes);
+				}
+			}
+			vtpv_cache_clean_range(surf->pixels(), surf->info.allocSize - surf->info.offset);
+			surf->gpuWrittenSeed = 0;
+			surf->shared()->seed++;
+			return true;
+		}
+
+		/* Graceful 10-bit P010 -> 8-bit NV12 ('420v'/'420f') MSB conversion when caller insists on 8-bit surface */
+		if ((fmt == VTPV_PIXFMT_420V || fmt == VTPV_PIXFMT_420F) && surf->info.planeCount >= 2u) {
+			uint32_t dst_y_off = surf->planes[0].offset;
+			uint32_t dst_y_bpr = surf->planes[0].bytesPerRow;
+			uint32_t dst_uv_off = surf->planes[1].offset;
+			uint32_t dst_uv_bpr = surf->planes[1].bytesPerRow;
+
+			uint32_t copy_w = src_w < surf->planes[0].width ? src_w : surf->planes[0].width;
+			uint32_t copy_h = src_h < surf->planes[0].height ? src_h : surf->planes[0].height;
+			if (copy_w > dst_y_bpr) copy_w = dst_y_bpr;
+			uint32_t copy_uv_h = copy_h / 2u;
+			uint32_t copy_uv_w = (copy_w + 1u) & ~1u;
+			if (copy_uv_w > dst_uv_bpr) copy_uv_w = dst_uv_bpr;
+
+			if (!surf->holds(dst_y_off, (uint64_t)copy_h * dst_y_bpr) ||
+			    !surf->holds(dst_uv_off, (uint64_t)copy_uv_h * dst_uv_bpr) ||
+			    (uint64_t)(fi->crop_top + copy_h) * fi->y_stride > y_plane_bytes ||
+			    y_plane_bytes + (uint64_t)(fi->crop_top / 2u + copy_uv_h) * fi->uv_stride > nv12_len) {
+				return false;
+			}
+			uint8_t *dst_y = surf->pixels() + dst_y_off;
+			uint8_t *dst_uv = surf->pixels() + dst_uv_off;
+			for (uint32_t r = 0; r < copy_h; r++) {
+				const uint16_t *sy = (const uint16_t *)(src_y + (size_t)r * fi->y_stride);
+				uint8_t *dy = dst_y + (size_t)r * dst_y_bpr;
+				for (uint32_t x = 0; x < copy_w; x++) {
+					dy[x] = (uint8_t)(sy[x] >> 8);
+				}
+			}
+			for (uint32_t r = 0; r < copy_uv_h; r++) {
+				const uint16_t *sc = (const uint16_t *)(src_uv + (size_t)r * fi->uv_stride);
+				uint8_t *dc = dst_uv + (size_t)r * dst_uv_bpr;
+				for (uint32_t x = 0; x < copy_uv_w; x++) {
+					dc[x] = (uint8_t)(sc[x] >> 8);
+				}
+			}
+			vtpv_cache_clean_range(surf->pixels(), surf->info.allocSize - surf->info.offset);
+			surf->gpuWrittenSeed = 0;
+			surf->shared()->seed++;
+			return true;
+		}
+		return false;
+	}
+
 	const uint8_t *src_y = nv12 + fi->crop_top * fi->y_stride + fi->crop_left;
 	const uint8_t *src_uv = nv12 + y_plane_bytes + (fi->crop_top / 2u) * fi->uv_stride + (fi->crop_left & ~1u);
-	uint32_t fmt = surf->info.pixelFormat;
 
 	if ((fmt == VTPV_PIXFMT_420V || fmt == VTPV_PIXFMT_420F) && surf->info.planeCount >= 2u) {
 		uint32_t dst_y_off = surf->planes[0].offset;
@@ -280,6 +377,7 @@ struct vtpv_decoder_session {
 	int32_t                 width;
 	int32_t                 height;
 	bool                    full_range;
+	bool                    is_10bit;
 	bool                    real_time;
 	bool                    max_power_eff;
 	bool                    started;
@@ -621,19 +719,16 @@ vtpv_sess_gop_record(struct vtpv_decoder_session *s, const uint8_t *au, uint32_t
 	s->gop_count++;
 }
 
+/* Caller MUST hold s->lock. */
 static bool
-vtpv_sess_is_frame_still_inflight(struct vtpv_decoder_session *s, int64_t frame_ref)
+vtpv_sess_is_frame_still_inflight_locked(struct vtpv_decoder_session *s, int64_t frame_ref)
 {
-	bool active = false;
-	IOLockLock(s->lock);
 	for (uint32_t i = 0; i < VTPV_MAX_INFLIGHT_FRAMES; i++) {
 		if (s->inflight[i].active && s->inflight[i].frame_ref == frame_ref) {
-			active = true;
-			break;
+			return true;
 		}
 	}
-	IOLockUnlock(s->lock);
-	return active;
+	return false;
 }
 
 /* Host -> Guest 'Demt' (EmitDecodedFrame) */
@@ -890,11 +985,15 @@ vtpv_sess_apply_fdsc(struct vtpv_decoder_session *s, const struct vtpv_fdsc_info
 	    fi->width > (int32_t)VTPV_MAX_HW_WIDTH || fi->height > (int32_t)VTPV_MAX_HW_HEIGHT) {
 		return false;
 	}
-	if (fi->bits_per_comp > 8) {
+	if (fi->codec_type == VTPV_CODEC_AVC1 && fi->bits_per_comp > 8) {
+		return false;
+	}
+	if (fi->codec_type == VTPV_CODEC_HVC1 && fi->bits_per_comp > 10) {
 		return false;
 	}
 
 	uint8_t nls = 4u;
+	bool is_10bit = false;
 	bool unsup = false;
 	size_t plen = 0;
 
@@ -905,7 +1004,7 @@ vtpv_sess_apply_fdsc(struct vtpv_decoder_session *s, const struct vtpv_fdsc_info
 	} else if (fi->codec_type == VTPV_CODEC_HVC1) {
 		if (fi->hvcc == NULL || fi->hvcc_len < 23u) return false;
 		plen = vtpv_hvcc_to_annexb(fi->hvcc, fi->hvcc_len, s->param_prefix,
-		    sizeof(s->param_prefix), &nls, &unsup);
+		    sizeof(s->param_prefix), &nls, &is_10bit, &unsup);
 	} else {
 		return false;
 	}
@@ -917,6 +1016,7 @@ vtpv_sess_apply_fdsc(struct vtpv_decoder_session *s, const struct vtpv_fdsc_info
 	s->width = fi->width;
 	s->height = fi->height;
 	s->full_range = fi->full_range;
+	s->is_10bit = is_10bit;
 	s->nal_len_size = nls;
 	s->param_prefix_len = (uint32_t)plen;
 	s->need_prefix = true;
@@ -926,9 +1026,10 @@ vtpv_sess_apply_fdsc(struct vtpv_decoder_session *s, const struct vtpv_fdsc_info
 static void
 vtpv_sess_send_pba(struct vtpv_decoder_session *s)
 {
-	/* Notify Guest of hardware NV12 ('420v'/'420f') output pool requirements via 'Dpba' (flags=0, no reply). */
+	/* Notify Guest of hardware NV12 ('420v'/'420f') or P010 ('x420'/'xf20') output pool via 'Dpba'. */
 	uint8_t pba_bp[512];
-	size_t pba_len = vtpv_build_pba_bplist(pba_bp, sizeof(pba_bp), s->width, s->height, s->full_range);
+	size_t pba_len = vtpv_build_pba_bplist(pba_bp, sizeof(pba_bp), s->width, s->height,
+	    s->full_range, s->is_10bit);
 	if (pba_len > 0) {
 		uint8_t dpba[640];
 		struct vtpv_msg_builder mb;
@@ -973,7 +1074,8 @@ vtpv_sess_handle_dsta(struct vtpv_decoder_session *s, const struct vtpv_hdr *hdr
 	vtpv_log("vtpv: %s[%d] session started (%s %dx%d %s, prefix=%uB nls=%u)\n",
 	    s->owner->fProcName, s->owner->fPid,
 	    s->codec_4cc == VTPV_CODEC_AVC1 ? "H.264" : "HEVC",
-	    s->width, s->height, s->full_range ? "420f" : "420v",
+	    s->width, s->height,
+	    s->is_10bit ? (s->full_range ? "xf20" : "x420") : (s->full_range ? "420f" : "420v"),
 	    s->param_prefix_len, s->nal_len_size);
 	vtpv_sess_send_err_reply(s->owner, hdr, VTPV_ERR_NONE);
 }
@@ -1003,6 +1105,7 @@ vtpv_sess_handle_dfrm_complete(struct vtpv_decoder_session *s, const struct vtpv
 		int32_t old_w = s->width;
 		int32_t old_h = s->height;
 		bool old_fr = s->full_range;
+		bool old_10 = s->is_10bit;
 		if (!vtpv_sess_apply_fdsc(s, &sb.fdsc)) {
 			uint8_t rep[128];
 			struct vtpv_msg_builder mb;
@@ -1012,7 +1115,10 @@ vtpv_sess_handle_dfrm_complete(struct vtpv_decoder_session *s, const struct vtpv
 			s->owner->sendH2G(rep, (uint32_t)mb.len);
 			return;
 		}
-		if (s->width != old_w || s->height != old_h || s->full_range != old_fr) {
+		if (s->width != old_w || s->height != old_h || s->full_range != old_fr || s->is_10bit != old_10) {
+			if (s->is_10bit != old_10 && s->vpu != NULL) {
+				vtpv_sess_stop_vpu(s, true);
+			}
 			vtpv_sess_gop_reset(s);
 			vtpv_sess_send_pba(s);
 		}
@@ -1115,18 +1221,22 @@ vtpv_sess_handle_dfrm_complete(struct vtpv_decoder_session *s, const struct vtpv
 	/*
 	 * For synchronous decode requests (no kVTDecodeFrame_EnableAsynchronousDecompression),
 	 * wait briefly if this frame can be emitted immediately (e.g. non-reordered / I-frame).
-	 * B-frame streams using synchronous decode still receive delayed frames on later calls/FinishDelayedFrames.
+	 * If a B-frame stream still holds the reference frame in DPB past the wait window,
+	 * report VTPV_DECODE_INFO_ASYNC so VideoToolbox keeps the frame_ref alive until 'Demt'
+	 * arrives on a later frame or FinishDelayedFrames instead of dropping it with -12911.
 	 */
+	bool still_inflight = false;
 	if (!is_async) {
 		uint64_t deadline;
 		clock_interval_to_deadline(40u, NSEC_PER_MSEC, &deadline);
 		IOLockLock(s->lock);
-		while (s->emit_running && !s->stopping && vtpv_sess_is_frame_still_inflight(s, frame_ref)) {
+		while (s->emit_running && !s->stopping && vtpv_sess_is_frame_still_inflight_locked(s, frame_ref)) {
 			if (mach_absolute_time() >= deadline) {
 				break;
 			}
 			IOLockSleepDeadline(s->lock, &s->frames_emitted, deadline, THREAD_UNINT);
 		}
+		still_inflight = vtpv_sess_is_frame_still_inflight_locked(s, frame_ref);
 		IOLockUnlock(s->lock);
 	}
 
@@ -1134,7 +1244,7 @@ vtpv_sess_handle_dfrm_complete(struct vtpv_decoder_session *s, const struct vtpv
 	struct vtpv_msg_builder mb;
 	vtpv_msg_begin(&mb, rep, sizeof(rep), hdr->msg_type, VTPV_FLAG_H2G_REPLY, hdr->guest_uuid, hdr->reply_id);
 	vtpv_msg_add_s32(&mb, VTPV_PARAM_ERR, VTPV_ERR_NONE);
-	vtpv_msg_add_u32(&mb, VTPV_PARAM_INF, is_async ? VTPV_DECODE_INFO_ASYNC : 0u);
+	vtpv_msg_add_u32(&mb, VTPV_PARAM_INF, (is_async || still_inflight) ? VTPV_DECODE_INFO_ASYNC : 0u);
 	s->owner->sendH2G(rep, (uint32_t)mb.len);
 }
 
@@ -1385,13 +1495,20 @@ vtpv_sess_handle_dcan(struct vtpv_decoder_session *s, const struct vtpv_hdr *hdr
 	    fi.codec_type == s->codec_4cc &&
 	    fi.width >= (int32_t)VTPV_MIN_HW_DIM && fi.height >= (int32_t)VTPV_MIN_HW_DIM &&
 	    fi.width <= (int32_t)VTPV_MAX_HW_WIDTH && fi.height <= (int32_t)VTPV_MAX_HW_HEIGHT &&
-	    fi.bits_per_comp <= 8) {
+	    fi.bits_per_comp <= (fi.codec_type == VTPV_CODEC_HVC1 ? 10 : 8)) {
 		bool unsup = false;
+		bool is_10bit = false;
 		uint8_t tmp[4096];
 		if (fi.codec_type == VTPV_CODEC_AVC1 && fi.avcc != NULL) {
 			can = (vtpv_avcc_to_annexb(fi.avcc, fi.avcc_len, tmp, sizeof(tmp), NULL, &unsup) > 0 && !unsup) ? 1 : 0;
 		} else if (fi.codec_type == VTPV_CODEC_HVC1 && fi.hvcc != NULL) {
-			can = (vtpv_hvcc_to_annexb(fi.hvcc, fi.hvcc_len, tmp, sizeof(tmp), NULL, &unsup) > 0 && !unsup) ? 1 : 0;
+			/*
+			 * Require bit-depth parity with an already-started session so 8-bit <-> 10-bit
+			 * transitions rebuild the VPU session and CVPixelBufferPool cleanly
+			 * ('420v'/'420f' <-> 'x420'/'xf20').
+			 */
+			can = (vtpv_hvcc_to_annexb(fi.hvcc, fi.hvcc_len, tmp, sizeof(tmp), NULL, &is_10bit, &unsup) > 0 &&
+			    !unsup && (!s->started || is_10bit == s->is_10bit)) ? 1 : 0;
 		}
 	}
 

@@ -1369,6 +1369,16 @@ int arcturus_engine_cb_append(arcturus_engine_cb* cb, arcturus_engine_cb* other)
     return 0;
 }
 
+int arcturus_engine_cb_prepend(arcturus_engine_cb* cb, arcturus_engine_cb* other) {
+    syncAll(cb);
+    syncAll(other);
+    if (!cb->cb->prepend(*other->cb)) {
+        failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+        return -1;
+    }
+    return 0;
+}
+
 void arcturus_engine_cb_set_indirect(arcturus_engine_cb* cb, arcturus_engine_buffer* args, uint64_t offset) {
     if (deferring(cb)) {
         std::shared_ptr<Buffer> b = args != nullptr ? args->buffer : nullptr;

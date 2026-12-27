@@ -150,9 +150,16 @@ _Static_assert(sizeof(struct video_hfi_qtable) == 192, "HFI queue table must be 
 #define VIDEO_HFI_BUF_INTERNAL_SCRATCH_1        0x7u    /* COMV + NON_COMV + LINE */
 #define VIDEO_HFI_BUF_INTERNAL_SCRATCH_2        0x8u
 
-/* Uncompressed pixel formats */
+/* Uncompressed pixel formats (verified against SM8350 vpu20_4v.mbn firmware) */
 #define VIDEO_HFI_FMT_NV12                      0x0002u
-#define VIDEO_HFI_FMT_NV12_UBWC                 0x8002u
+#define VIDEO_HFI_FMT_P010                      0x4003u /* 10-bit linear semi-planar P010 (OUTPUT2) */
+#define VIDEO_HFI_FMT_NV12_UBWC                 0x8002u /* 8-bit UBWC DPB (OUTPUT) */
+#define VIDEO_HFI_FMT_YUV420_TP10_UBWC          0xc002u /* 10-bit TP10 UBWC DPB (OUTPUT) */
+
+/* HFI_PROPERTY_PARAM_VDEC_PIXEL_BITDEPTH values (packed as luma in [15:0], chroma in [31:16]) */
+#define VIDEO_HFI_BITDEPTH_8                    0u
+#define VIDEO_HFI_BITDEPTH_9                    1u
+#define VIDEO_HFI_BITDEPTH_10                   2u
 
 /* Buffer & flush flags */
 #define VIDEO_HFI_BUF_FLAG_EOS                  0x00000001u
@@ -910,6 +917,26 @@ video_hfi_build_session_set_nv12_constraints(struct video_hfi_session_set_constr
 }
 
 static inline void
+video_hfi_build_session_set_p010_constraints(struct video_hfi_session_set_constraints_pkt *pkt, uint32_t session_id)
+{
+	pkt->shdr.hdr.size = sizeof(*pkt);
+	pkt->shdr.hdr.pkt_type = VIDEO_HFI_CMD_SESSION_SET_PROPERTY;
+	pkt->shdr.session_id = session_id;
+	pkt->num_properties = 1u;
+	pkt->property = VIDEO_HFI_PROP_PARAM_PLANE_CONSTRAINTS;
+	pkt->info.buffer_type = VIDEO_HFI_BUF_OUTPUT2;
+	pkt->info.num_planes = 2u;
+	pkt->info.plane[0].stride_multiples = 256u;
+	pkt->info.plane[0].max_stride = 16384u;
+	pkt->info.plane[0].min_plane_buffer_height_multiple = 32u;
+	pkt->info.plane[0].buffer_alignment = 256u;
+	pkt->info.plane[1].stride_multiples = 256u;
+	pkt->info.plane[1].max_stride = 16384u;
+	pkt->info.plane[1].min_plane_buffer_height_multiple = 16u;
+	pkt->info.plane[1].buffer_alignment = 256u;
+}
+
+static inline void
 video_hfi_build_session_set_buf_count(struct video_hfi_session_set_buf_count_pkt *pkt, uint32_t session_id,
     uint32_t buf_type, uint32_t actual, uint32_t min_host)
 {
@@ -1275,6 +1302,19 @@ video_vpu2_nv12_layout(uint32_t width, uint32_t height, struct video_vpu2_nv12_g
 	g->total_bytes = video_align_up(g->y_bytes + g->uv_bytes, 4096u);
 }
 
+/* Linear P010 10-bit output layout (HFI_BUFFER_OUTPUT2): 256B stride, 32-line Y, 16-line UV, 4 KiB total. */
+static inline void
+video_vpu2_p010_layout(uint32_t width, uint32_t height, struct video_vpu2_nv12_geom *g)
+{
+	g->y_stride = video_align_up(width * 2u, 256u);
+	g->uv_stride = video_align_up(width * 2u, 256u);
+	g->y_scanlines = video_align_up(height, 32u);
+	g->uv_scanlines = video_align_up((height + 1u) >> 1, 16u);
+	g->y_bytes = g->y_stride * g->y_scanlines;
+	g->uv_bytes = g->uv_stride * g->uv_scanlines;
+	g->total_bytes = video_align_up(g->y_bytes + g->uv_bytes, 4096u);
+}
+
 /* UBWC 8-bit NV12 DPB layout (HFI_BUFFER_OUTPUT / QC08C) required by VPU 2.0 split mode. */
 static inline uint32_t
 video_vpu2_qc08c_size(uint32_t width, uint32_t height)
@@ -1288,6 +1328,24 @@ video_vpu2_qc08c_size(uint32_t width, uint32_t height)
 	uint32_t uv_meta_plane = video_align_up(uv_meta_stride * video_align_up(video_div_up(height / 2u, 8u), 16u), 4096u);
 	uint32_t uv_stride = video_align_up(width, 128u);
 	uint32_t uv_plane = video_align_up(uv_stride * video_align_up(height / 2u, 32u), 4096u);
+
+	return video_align_up(y_meta_plane + y_plane + uv_meta_plane + uv_plane, 4096u);
+}
+
+/* UBWC 10-bit TP10 DPB layout (HFI_BUFFER_OUTPUT / QC10C, 48x4 Y tiles, 24x4 UV tiles, 192px * 4/3 stride). */
+static inline uint32_t
+video_vpu2_tp10_ubwc_size(uint32_t width, uint32_t height)
+{
+	uint32_t y_meta_stride = video_align_up(video_div_up(width, 48u), 64u);
+	uint32_t y_meta_plane = video_align_up(y_meta_stride * video_align_up(video_div_up(height, 4u), 16u), 4096u);
+	uint32_t y_stride = video_align_up((video_align_up(width, 192u) * 4u) / 3u, 256u);
+	uint32_t y_plane = video_align_up(y_stride * video_align_up(height, 32u), 4096u);
+
+	uint32_t cw = (width + 1u) >> 1;
+	uint32_t ch = (height + 1u) >> 1;
+	uint32_t uv_meta_stride = video_align_up(video_div_up(cw, 24u), 64u);
+	uint32_t uv_meta_plane = video_align_up(uv_meta_stride * video_align_up(video_div_up(ch, 4u), 16u), 4096u);
+	uint32_t uv_plane = video_align_up(y_stride * video_align_up(ch, 32u), 4096u);
 
 	return video_align_up(y_meta_plane + y_plane + uv_meta_plane + uv_plane, 4096u);
 }

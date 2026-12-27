@@ -1880,8 +1880,17 @@ DarwinGPUUserClient::surfaceBuffer(struct darwin_surface * request)
 	uint64_t mapped = round_page_64(size + 4 * (uint64_t)s->info.bytesPerRow) + PAGE_SIZE;
 
 	request->size = mapped;
-	request->offset = s->info.offset;
-	request->rowBytes = s->info.bytesPerRow;
+	/*
+	 * Multi-plane surfaces (e.g. CoreVideo '420v'/'420f' CVPixelBuffers) may place a
+	 * CVPlanarPixelBufferInfo header before plane 0 (e.g. planes[0].offset == 512) and
+	 * store an aggregate stride in top-level bytesPerRow. Report plane 0's actual offset
+	 * and rowBytes so Adreno's 2-plane NV12 sampler (Texture::wrapTwoPlanes) binds luma
+	 * at the exact 64B-aligned start and pitch. Single-plane surfaces keep info.offset /
+	 * info.bytesPerRow, and Texture::wrapSurfacePlane uses explicit per-plane parameters.
+	 */
+	request->offset = (s->info.planeCount >= 2) ? (s->info.offset + s->planes[0].offset) : s->info.offset;
+	request->rowBytes = (s->info.planeCount >= 2 && s->planes[0].bytesPerRow != 0) ?
+	    s->planes[0].bytesPerRow : s->info.bytesPerRow;
 	request->width = s->info.width;
 	request->height = s->info.height;
 	request->pixelFormat = s->info.pixelFormat;
@@ -1945,12 +1954,13 @@ DarwinGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct darwin_surfac
 		return kIOReturnNoMemory;
 	}
 	request->size = size;
-	request->offset = (uint32_t) (s->info.offset + shift);
+	request->offset = (uint32_t) (s->info.offset + shift + (s->info.planeCount >= 2 ? s->planes[0].offset : 0u));
 	if (gGPUClientSnapshot && s->kpixels != NULL) {          /* (as the copy below will be) */
 		request->size = round_page_64(length + 4 * (uint64_t) s->info.bytesPerRow) + PAGE_SIZE;
-		request->offset = (uint32_t) s->info.offset;
+		request->offset = (uint32_t) (s->info.offset + (s->info.planeCount >= 2 ? s->planes[0].offset : 0u));
 	}
-	request->rowBytes = s->info.bytesPerRow;
+	request->rowBytes = (s->info.planeCount >= 2 && s->planes[0].bytesPerRow != 0) ?
+	    s->planes[0].bytesPerRow : s->info.bytesPerRow;
 	request->width = s->info.width;
 	request->height = s->info.height;
 	request->pixelFormat = s->info.pixelFormat;
