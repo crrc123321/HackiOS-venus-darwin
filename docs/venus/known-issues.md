@@ -35,9 +35,9 @@
 - **现状**：
   - **息屏深度休眠与待机功耗已彻底打通**：完成 PSCI `CPU_SUSPEND`（24 MHz→19.2 MHz 广播定时器换算 + 5 ms 驻留 + 最低 MPIDR 小核 SPI 路由，实测 3,300+ 次/10 s）、APFS `apfs_w_queues_full()` 大卷提交风暴修复、上游 Linux `ath11k` `dp_rx.c` 1 kHz 轮询锁死修复与息屏 10 Hz 退避、息屏 GPU 运行时 Slumber（GX/GMU/RSCC 断电休眠）、息屏 0 Hz VSync 与 0 Hz CS35L41 功放休眠、`kern.darwin.thermal_pressure` → `/darwin/bin/thermald` 压力通知及 78 个无效守护进程精简；真机息屏实测 `kernel_task` CPU 耗时下降 **92.4%**（`7,433 ms → 567 ms` / 10 s），SoC 稳定在 **45–47℃**、电池 **34–36℃**、待机电流 **68–265 mA**。
   - **亮屏交互性能**：配合 SM8350 3 MB LLCC、Adreno 660 硬件 Fence IRQ + RBBM 时钟门控 + 50 ms 响应 5 档按需 DVFS、GPU 写面跳过冗余刷出、SMMU `dma-coherent`、EL0 时间基快速陷阱、`work_interval` Op 6/7/8 预升频、零 DRAM `MTLStorageModeMemoryless` 与 NEON YCbCr 转换，300 秒真机实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`）。
-  - **视频硬解（SM8350 VPU 2.0 / Iris2）**：Phase 1（硬件起振与 HFI Gen1 握手）、Phase 2（HFI Gen1 Split Mode H.264/HEVC 线性 NV12 硬解、DRC 与 10× 压测）与 Phase 3（`drivers/iokit/BoardVideoParavirt.cpp` + `BoardVideoParavirtWire.h` 纯内核 `AppleVideoToolboxParavirtualizationDriver`，零用户态注入，直连 VPU 零中间拷贝回调与 `MiniIOSurface`，0 Hz 中断驱动 RX；实机原生 `VTCopyVideoDecoderList` + `videocodecd` 720p H.264/HEVC 含 B 帧与 Seek 复用 100% 逐比特一致，10-bit HEVC 与 `<128×128` 缩略图优雅回退软解，0 SMMU 故障 / 0 IOVA 泄漏）均已真机验收通过；下一步先进行真实网页/App 视频播放验证，再推进 Phase 4（Arcturus GPU 2-plane YCbCr 零拷贝采样与 10-bit P010 支持）。
+  - **视频硬解（SM8350 VPU 2.0 / Iris2）**：Phase 1（硬件起振与 HFI Gen1 握手）、Phase 2（HFI Gen1 Split Mode H.264/HEVC 线性 NV12 硬解、DRC 与 10× 压测）与 Phase 3（`drivers/iokit/BoardVideoParavirt.cpp` + `BoardVideoParavirtWire.h` 纯内核 `AppleVideoToolboxParavirtualizationDriver`，零用户态注入，直连 VPU 零中间拷贝回调与 `MiniIOSurface`，0 Hz 中断驱动 RX；实机 Safari / B 站多视频连续硬解 2,533 / 2,276 帧 100% 精确吐出，已解决 `dfin` 超时触发 `IOSharedDataQueue` 永久卡死及起播前 5 秒丢 DPB 灰屏问题，10-bit HEVC 与 `<128×128` 缩略图优雅回退软解，0 SMMU 故障 / 0 IOVA 泄漏，并已加入 `DARWIN_BOOT_DEFAULTS` 默认启用 `video=1`）均已真机验收通过；下一步推进 Phase 4（Arcturus GPU 2-plane YCbCr 零拷贝采样与 10-bit P010 支持）。
 - **剩余优化空间**：
-  - 当前 `video=1` 尚未写入默认 `board.dts`（待真实网页/App 播放压测稳定后启用），且 ArcturusEngine 显示端对 `'420v'` 仍走 CPU NEON 转换（Phase 4 目标改为 GPU 直接采样）；长时间运行大型 3D 渲染时，骁龙 888 在 `2688×1242` 渲染下仍会触及温控回落；
+  - 当前 ArcturusEngine 显示端对 `'420v'` 仍走 CPU NEON 转换（Phase 4 目标改为 Adreno 660 GPU 直接采样并补齐 10-bit P010）；长时间运行大型 3D 渲染时，骁龙 888 在 `2688×1242` 渲染下仍会触及温控回落；
   - 后续可继续深挖亮屏期后台用户态唤醒与跟进社区 `NativeMetal` 路线对比评估。
 
 ## 4. 图形双启动菜单暂不支持触屏

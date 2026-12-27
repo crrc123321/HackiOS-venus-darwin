@@ -55,7 +55,7 @@
 | 🟡 | 灵动岛 | 充电、手电筒、铃声调节三个场景可正常上岛；因基于 iPhone 11 Pro Max（无灵动岛硬件机型）移植，固件内缺少完整灵动岛逻辑 |
 | 🟡 | 双启动引导器 | 脱机图形菜单（HyperOS / iOS 27、10 秒无闪烁倒计时）已可用，仅支持音量键/电源键交互，暂不支持触屏 |
 | 🟡 | 指南针与自动锁屏 | 静态方向基本稳定，但转动机身时指南针方位角仍存在跳变；1 分钟自动熄屏/锁屏计时器暂未完全生效（待后续排查） |
-| 🟡 | 视频硬解（VPU 2.0） | **Phase 1–3 已真机端到端打通**：自研 SM8350 Venus / Iris2 VPU 2.0 驱动（`video=1/2/3`，`/dev/darwin-video`，0 Hz 纯中断唤醒 RX）与纯内核 `AppleVideoToolboxParavirtualizationDriver`（`BoardVideoParavirt.cpp`，零用户态 dylib 注入、零 PAC vtable 伪造）已实机跑通原生 `VideoToolbox` / `videocodecd` → SM8350 VPU 2.0 → `MiniIOSurface`（`420v`）全链路；原生 `VTCopyVideoDecoderList` 自动识别 H.264/HEVC，720p H.264/HEVC（含 B 帧重排与 Seek 会话复用）实测 `UsingHardwareAcceleratedVideoDecoder=1` 且全部帧与 FFmpeg `libavcodec` **100% 逐比特一致**，10-bit HEVC 与 `<128×128` 缩略图自动优雅回退软解，0 SMMU 故障 / 0 IOVA 泄漏；待实机验证网页/应用长时播放并推进 Phase 4 GPU 零拷贝渲染 |
+| 🟡 | 视频硬解（VPU 2.0） | **Phase 1–3 已实机长测稳定可用（默认开启 `video=1`）**：自研 SM8350 Venus / Iris2 VPU 2.0 驱动（`/dev/darwin-video`，0 Hz 纯中断唤醒 RX）与纯内核 `AppleVideoToolboxParavirtualizationDriver`（`BoardVideoParavirt.cpp`，零用户态 dylib 注入、零 PAC vtable 伪造）已实机跑通原生 `VideoToolbox` / `videocodecd` → SM8350 VPU 2.0 → `MiniIOSurface`（`420v`）全链路；实测 Safari / B 站多视频连续硬解（2,533 / 2,276 帧 100% 精确吐出，含 `VTPVDataQueue` 队列唤醒防卡死与 `dfin` 排水后 GOP 静默回灌消除起播前 5 秒灰屏/花屏），0 超时 / 0 SMMU 故障 / 0 IOVA 泄漏，10-bit HEVC 与 `<128×128` 缩略图自动优雅回退软解；待推进 Phase 4（Arcturus GPU 2-plane YCbCr 零拷贝渲染与 10-bit P010） |
 | ❌ | NFC / 接近传感器 / 基带 / LDAC / 蓝牙麦 | 架构或硬件层面限制，详见下方[已知限制与不修复项](#3-已知限制与不修复项) |
 
 ## 3. 已知限制与不修复项
@@ -68,7 +68,7 @@
 - **LDAC**：iOS 原生不支持 LDAC 蓝牙音频编码。
 - **蓝牙麦克风**：高通芯片与 Apple 博通芯片私有指令及 SCO/HFP 专有扩展不互通，修复成本极高且成功率低。
 
-> 注：**视频硬解**已实现 Phase 1–3 真机端到端打通（SM8350 VPU 2.0 / HFI Gen1 硬件驱动 + 纯内核 `AppleVideoToolboxParavirtualizationDriver` 接入原生 `VideoToolbox` / `videocodecd` → `MiniIOSurface`，720p H.264/HEVC 含 B 帧与 Seek 复用实测 100% 逐比特一致，10-bit HEVC 与小分辨率自动回退软解；SM8350 硬件支持 H.264/HEVC/VP9/VP8，不含 AV1；后续验证真实应用播放并推进 Phase 4 零拷贝渲染）。
+> 注：**视频硬解**已完成 Phase 1–3 真机验证并默认启用 `video=1`（SM8350 VPU 2.0 / HFI Gen1 硬件驱动 + 纯内核 `AppleVideoToolboxParavirtualizationDriver` 接入原生 `VideoToolbox` / `videocodecd` → `MiniIOSurface`，实测 Safari / B 站多视频连续硬解 100% 帧吐出、0 超时、无起播灰屏/花屏，10-bit HEVC 与小分辨率自动回退软解；SM8350 硬件支持 H.264/HEVC/VP9/VP8，不含 AV1；下一步推进 Phase 4 零拷贝渲染与 10-bit P010）。
 
 更多当前可继续排查优化的待办项（如指南针转动跳变、自动锁屏、视频硬解后续阶段、持续发热优化）见 [`docs/venus/known-issues.md`](docs/venus/known-issues.md)。
 

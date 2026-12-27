@@ -28,6 +28,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODataQueueShared.h>
 #include <IOKit/IOSharedDataQueue.h>
 #include <kern/clock.h>
 #include <kern/kalloc.h>
@@ -106,6 +107,12 @@ void board_video_paravirt_unpublish(void);
 #define VTPV_MAX_PENDING_RPCS           16u
 #define VTPV_MAX_INFLIGHT_FRAMES        64u
 #define VTPV_RPC_TIMEOUT_MS             5000u
+#define VTPV_RPC_KICK_INTERVAL_MS       250u
+#define VTPV_DRAIN_WAIT_MS              700u
+#define VTPV_DFIN_SETTLE_MS             40u
+#define VTPV_GOP_CACHE_MAX_AUS          64u
+#define VTPV_GOP_CACHE_MAX_BYTES        (1536u * 1024u)
+#define VTPV_PRIME_PTS                  0x7fffffffffffffffULL
 #define VTPV_MIN_HW_DIM                 128u
 #define VTPV_MAX_HW_WIDTH               4096u
 #define VTPV_MAX_HW_HEIGHT              2176u
@@ -247,6 +254,8 @@ struct vtpv_queued_msg {
 struct vtpv_rpc_waiter {
 	bool      in_use;
 	bool      done;
+	bool      canceled;
+	uint8_t   session_uuid[16];
 	uint64_t  reply_id;
 	uint8_t  *reply_data;
 	uint32_t  reply_len;
@@ -286,6 +295,21 @@ struct vtpv_decoder_session {
 	uint8_t                *annexb_buf;
 	uint32_t                annexb_cap;
 
+	/*
+	 * Per-GOP Annex-B reference-frame cache (AUs since the most recent IDR/IRAP).
+	 * Real-world AVPlayer frequently calls FinishDelayedFrames ('dfin') right after
+	 * preroll Frame 1 (IDR) and then feeds Frame 2..N (P/B-frames) of the same GOP.
+	 * If draining via EOS had to close VPU 2.0, replaying this cache with
+	 * VTPV_PRIME_PTS reconstructs the exact DPB before decoding subsequent P/B frames.
+	 */
+	uint8_t                *gop_buf;
+	uint32_t                gop_cap;
+	uint32_t                gop_used;
+	uint32_t                gop_off[VTPV_GOP_CACHE_MAX_AUS];
+	uint32_t                gop_len[VTPV_GOP_CACHE_MAX_AUS];
+	uint32_t                gop_count;
+	bool                    gop_overflow;
+
 	/* Multi-fragment 'dfrm' accumulation state (for >2 MiB frames) */
 	uint8_t                *frag_first_msg;
 	uint32_t                frag_first_len;
@@ -307,9 +331,64 @@ struct vtpv_decoder_session {
 	/* In-flight frame tracking (for do_not_output, sync decode, and orphan cleanup on drain) */
 	struct vtpv_inflight_frame inflight[VTPV_MAX_INFLIGHT_FRAMES];
 	uint32_t                inflight_count;
+	uint64_t                vpu_frames_fed; /* frames fed to current s->vpu instance */
 	uint64_t                frames_decoded;
 	uint64_t                frames_emitted;
 };
+
+/*
+ * Thin IOSharedDataQueue subclass exposing hasPendingData() / kickIfPending().
+ *
+ * iOS 27.2's VideoToolboxParavirtualizationSupport dequeue loop aborts early if any
+ * delivered message returns a non-zero status (for example, a stale reply after a
+ * 1.1 s guest timeout causes ReplyClerkDeliverReply to return an error), then calls
+ * Selector 4 (AckHostToGuestQueueDrained) while unread entries still sit in the ring
+ * (head != tail). Because XNU's IOSharedDataQueue::enqueue() only sends a Mach wakeup
+ * notification on empty->non-empty transitions (tail == head), leaving head != tail
+ * without re-kicking would permanently wedge H2G delivery for the entire process.
+ */
+class VTPVDataQueue : public IOSharedDataQueue
+{
+	OSDeclareDefaultStructors(VTPVDataQueue);
+
+public:
+	static VTPVDataQueue *withCapacity(UInt32 size);
+	bool hasPendingData(void) const;
+	void kickIfPending(void);
+};
+
+OSDefineMetaClassAndStructors(VTPVDataQueue, IOSharedDataQueue);
+
+VTPVDataQueue *
+VTPVDataQueue::withCapacity(UInt32 size)
+{
+	VTPVDataQueue *dq = OSTypeAlloc(VTPVDataQueue);
+	if (dq != NULL && !dq->initWithCapacity(size)) {
+		dq->release();
+		return NULL;
+	}
+	return dq;
+}
+
+bool
+VTPVDataQueue::hasPendingData(void) const
+{
+	if (dataQueue == NULL) {
+		return false;
+	}
+	UInt32 tail = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->tail, __ATOMIC_RELAXED);
+	__c11_atomic_thread_fence(__ATOMIC_SEQ_CST);
+	UInt32 head = __c11_atomic_load((_Atomic UInt32 *)&dataQueue->head, __ATOMIC_ACQUIRE);
+	return head != tail;
+}
+
+void
+VTPVDataQueue::kickIfPending(void)
+{
+	if (hasPendingData()) {
+		sendDataAvailableNotification();
+	}
+}
 
 /* ---- IOService & IOUserClient declarations ---------------------------------------------- */
 
@@ -341,7 +420,7 @@ public:
 	uint32_t                   fG2HSize;
 
 	IOLock                    *fQueueLock;
-	IOSharedDataQueue         *fH2GQueue;
+	VTPVDataQueue             *fH2GQueue;
 	IOMemoryDescriptor        *fH2GMemDesc;
 	IOMemoryMap               *fH2GMap;
 	mach_port_t                fNotifyPort;
@@ -369,8 +448,11 @@ public:
 	/* Transport helpers used by session worker & emitter threads */
 	bool sendH2G(const uint8_t *data, uint32_t len);
 	void flushOverflowLocked(void);
-	bool sendH2GAndWaitReply(const uint8_t *req_data, uint32_t req_len, uint64_t reply_id,
-	    uint8_t **reply_out, uint32_t *reply_len_out, uint32_t surface_ids_out[5]);
+	void kickH2GIfPending(void);
+	void cancelSessionWaiters(const uint8_t uuid[16]);
+	bool sendH2GAndWaitReply(const uint8_t session_uuid[16], const uint8_t *req_data,
+	    uint32_t req_len, uint64_t reply_id, uint8_t **reply_out, uint32_t *reply_len_out,
+	    uint32_t surface_ids_out[5]);
 	uint64_t allocReplyId(void);
 
 	/* Selector & message handlers */
@@ -425,6 +507,24 @@ vtpv_sess_record_inflight(struct vtpv_decoder_session *s, int64_t frame_ref, boo
 }
 
 static bool
+vtpv_sess_peek_inflight(struct vtpv_decoder_session *s, int64_t frame_ref, bool *do_not_output_out)
+{
+	bool found = false;
+	IOLockLock(s->lock);
+	for (uint32_t i = 0; i < VTPV_MAX_INFLIGHT_FRAMES; i++) {
+		if (s->inflight[i].active && s->inflight[i].frame_ref == frame_ref) {
+			if (do_not_output_out != NULL) {
+				*do_not_output_out = s->inflight[i].do_not_output;
+			}
+			found = true;
+			break;
+		}
+	}
+	IOLockUnlock(s->lock);
+	return found;
+}
+
+static bool
 vtpv_sess_take_inflight(struct vtpv_decoder_session *s, int64_t frame_ref, bool *do_not_output_out)
 {
 	bool found = false;
@@ -442,6 +542,83 @@ vtpv_sess_take_inflight(struct vtpv_decoder_session *s, int64_t frame_ref, bool 
 	}
 	IOLockUnlock(s->lock);
 	return found;
+}
+
+/* Mark frame fully delivered to Guest (after 'Demt' returns) and wake waiters ('dfin'/sync 'dfrm'). */
+static void
+vtpv_sess_finish_inflight(struct vtpv_decoder_session *s, int64_t frame_ref)
+{
+	IOLockLock(s->lock);
+	for (uint32_t i = 0; i < VTPV_MAX_INFLIGHT_FRAMES; i++) {
+		if (s->inflight[i].active && s->inflight[i].frame_ref == frame_ref) {
+			s->inflight[i].active = false;
+			if (s->inflight_count > 0) s->inflight_count--;
+			break;
+		}
+	}
+	s->frames_emitted++;
+	thread_wakeup((event_t)&s->frames_emitted);
+	IOLockUnlock(s->lock);
+}
+
+static void
+vtpv_sess_gop_reset(struct vtpv_decoder_session *s)
+{
+	s->gop_used = 0;
+	s->gop_count = 0;
+	s->gop_overflow = false;
+}
+
+static void
+vtpv_sess_gop_free(struct vtpv_decoder_session *s)
+{
+	vtpv_sess_gop_reset(s);
+	if (s->gop_buf != NULL) {
+		kfree_data(s->gop_buf, s->gop_cap);
+		s->gop_buf = NULL;
+		s->gop_cap = 0;
+	}
+}
+
+static void
+vtpv_sess_gop_record(struct vtpv_decoder_session *s, const uint8_t *au, uint32_t au_len, bool is_key)
+{
+	if (is_key) {
+		vtpv_sess_gop_reset(s);
+	} else if (s->gop_overflow || s->gop_count == 0) {
+		return;
+	}
+	if (au == NULL || au_len == 0 ||
+	    s->gop_count >= VTPV_GOP_CACHE_MAX_AUS ||
+	    s->gop_used + au_len > VTPV_GOP_CACHE_MAX_BYTES) {
+		s->gop_overflow = true;
+		return;
+	}
+	uint32_t need = s->gop_used + au_len;
+	if (need > s->gop_cap) {
+		uint32_t new_cap = (need + 65535u) & ~65535u;
+		if (new_cap > VTPV_GOP_CACHE_MAX_BYTES) {
+			new_cap = VTPV_GOP_CACHE_MAX_BYTES;
+		}
+		uint8_t *nb = (uint8_t *)kalloc_data(new_cap, Z_WAITOK);
+		if (nb == NULL) {
+			s->gop_overflow = true;
+			return;
+		}
+		if (s->gop_buf != NULL) {
+			if (s->gop_used > 0) {
+				memcpy(nb, s->gop_buf, s->gop_used);
+			}
+			kfree_data(s->gop_buf, s->gop_cap);
+		}
+		s->gop_buf = nb;
+		s->gop_cap = new_cap;
+	}
+	memcpy(s->gop_buf + s->gop_used, au, au_len);
+	s->gop_off[s->gop_count] = s->gop_used;
+	s->gop_len[s->gop_count] = au_len;
+	s->gop_used += au_len;
+	s->gop_count++;
 }
 
 static bool
@@ -485,7 +662,7 @@ vtpv_sess_emit_to_guest(struct vtpv_decoder_session *s, int64_t frame_ref,
 	uint8_t *rep = NULL;
 	uint32_t rep_len = 0;
 	uint32_t sids[5] = { 0 };
-	if (uc->sendH2GAndWaitReply(req, (uint32_t)mb.len, rid, &rep, &rep_len, sids)) {
+	if (uc->sendH2GAndWaitReply(s->uuid, req, (uint32_t)mb.len, rid, &rep, &rep_len, sids)) {
 		if (rep != NULL) {
 			kfree_data(rep, rep_len);
 		}
@@ -499,21 +676,25 @@ vtpv_on_vpu_frame(const uint8_t *nv12, uint32_t nv12_len,
 {
 	struct vtpv_decoder_session *s = (struct vtpv_decoder_session *)ctx;
 	AppleVideoToolboxParavirtualizationUserClient *uc = s->owner;
+
+	/* Silently discard internal DPB re-prime reference frames (already emitted prior to drain). */
+	if (fi->pts == VTPV_PRIME_PTS) {
+		return;
+	}
+
 	int64_t frame_ref = (int64_t)fi->pts;
 	bool do_not_output = false;
 
-	(void)vtpv_sess_take_inflight(s, frame_ref, &do_not_output);
+	(void)vtpv_sess_peek_inflight(s, frame_ref, &do_not_output);
 
 	if (uc == NULL || uc->fStopping || s->stopping) {
+		(void)vtpv_sess_take_inflight(s, frame_ref, NULL);
 		return;
 	}
 
 	if (do_not_output) {
 		vtpv_sess_emit_to_guest(s, frame_ref, VTPV_ERR_NONE, VTPV_DECODE_INFO_FRAME_DROPPED, NULL);
-		IOLockLock(s->lock);
-		s->frames_emitted++;
-		thread_wakeup((event_t)&s->frames_emitted);
-		IOLockUnlock(s->lock);
+		vtpv_sess_finish_inflight(s, frame_ref);
 		return;
 	}
 
@@ -531,7 +712,7 @@ vtpv_on_vpu_frame(const uint8_t *nv12, uint32_t nv12_len,
 	uint8_t buf_uuid[16];
 	bool have_uuid = false;
 
-	if (!mb.overflow && uc->sendH2GAndWaitReply(req, (uint32_t)mb.len, rid, &rep, &rep_len, sids)) {
+	if (!mb.overflow && uc->sendH2GAndWaitReply(s->uuid, req, (uint32_t)mb.len, rid, &rep, &rep_len, sids)) {
 		if (rep != NULL) {
 			(void)vtpv_get_s32(rep, rep_len, VTPV_PARAM_ERR, &dbuf_err);
 			have_uuid = vtpv_get_uuid(rep, rep_len, VTPV_PARAM_UUI, buf_uuid);
@@ -543,10 +724,7 @@ vtpv_on_vpu_frame(const uint8_t *nv12, uint32_t nv12_len,
 		vtpv_log("vtpv: Dbuf failed (err=%d have_uui=%d sid=%u) for frame %lld\n",
 		    dbuf_err, have_uuid, sids[0], frame_ref);
 		vtpv_sess_emit_to_guest(s, frame_ref, dbuf_err ? dbuf_err : VTPV_ERR_DECODER_MALFUNCTION, 0u, NULL);
-		IOLockLock(s->lock);
-		s->frames_emitted++;
-		thread_wakeup((event_t)&s->frames_emitted);
-		IOLockUnlock(s->lock);
+		vtpv_sess_finish_inflight(s, frame_ref);
 		return;
 	}
 
@@ -564,10 +742,7 @@ vtpv_on_vpu_frame(const uint8_t *nv12, uint32_t nv12_len,
 	vtpv_sess_emit_to_guest(s, frame_ref,
 	    copied ? VTPV_ERR_NONE : VTPV_ERR_DECODER_MALFUNCTION, 0u, copied ? buf_uuid : NULL);
 
-	IOLockLock(s->lock);
-	s->frames_emitted++;
-	thread_wakeup((event_t)&s->frames_emitted);
-	IOLockUnlock(s->lock);
+	vtpv_sess_finish_inflight(s, frame_ref);
 }
 
 static void
@@ -616,6 +791,7 @@ vtpv_sess_start_vpu(struct vtpv_decoder_session *s)
 
 	IOLockLock(s->lock);
 	s->vpu = vpu;
+	s->vpu_frames_fed = 0;
 	s->emit_running = true;
 	s->emit_exited = false;
 	s->need_prefix = true;
@@ -648,9 +824,13 @@ vtpv_sess_stop_vpu(struct vtpv_decoder_session *s, bool drain_first)
 
 	if (drain_first && !s->stopping && s->owner != NULL && !s->owner->fStopping) {
 		(void)darwin_video_session_drain(vpu);
-		/* Wait up to 4 s for emitter thread to drain all remaining reordered frames to EOS. */
+		/*
+		 * Wait up to VTPV_DRAIN_WAIT_MS (700 ms) for emitter thread to drain remaining
+		 * reordered frames to EOS. Keep well under Apple's 1.1 s DefaultReplyTimeout on
+		 * 'dfin' so a stalled drain never produces a stale late reply.
+		 */
 		uint64_t deadline;
-		clock_interval_to_deadline(4000u, NSEC_PER_MSEC, &deadline);
+		clock_interval_to_deadline(VTPV_DRAIN_WAIT_MS, NSEC_PER_MSEC, &deadline);
 		IOLockLock(s->lock);
 		while (s->emit_running && !s->emit_exited && !s->stopping &&
 		    (s->owner == NULL || !s->owner->fStopping)) {
@@ -663,6 +843,9 @@ vtpv_sess_stop_vpu(struct vtpv_decoder_session *s, bool drain_first)
 	}
 
 	/* Ensure emitter thread exits cleanly BEFORE closing VPU session. */
+	if (!drain_first && s->owner != NULL) {
+		s->owner->cancelSessionWaiters(s->uuid);
+	}
 	darwin_video_session_abort(vpu);
 	IOLockLock(s->lock);
 	while (s->emit_running && !s->emit_exited) {
@@ -671,6 +854,7 @@ vtpv_sess_stop_vpu(struct vtpv_decoder_session *s, bool drain_first)
 		IOLockSleepDeadline(s->lock, &s->emit_exited, nap, THREAD_UNINT);
 	}
 	s->vpu = NULL;
+	s->vpu_frames_fed = 0;
 	IOLockUnlock(s->lock);
 
 	darwin_video_session_close(vpu);
@@ -740,6 +924,23 @@ vtpv_sess_apply_fdsc(struct vtpv_decoder_session *s, const struct vtpv_fdsc_info
 }
 
 static void
+vtpv_sess_send_pba(struct vtpv_decoder_session *s)
+{
+	/* Notify Guest of hardware NV12 ('420v'/'420f') output pool requirements via 'Dpba' (flags=0, no reply). */
+	uint8_t pba_bp[512];
+	size_t pba_len = vtpv_build_pba_bplist(pba_bp, sizeof(pba_bp), s->width, s->height, s->full_range);
+	if (pba_len > 0) {
+		uint8_t dpba[640];
+		struct vtpv_msg_builder mb;
+		vtpv_msg_begin(&mb, dpba, sizeof(dpba), VTPV_MSG_DPBA, 0u, s->uuid, 0ull);
+		vtpv_msg_add_param(&mb, VTPV_PARAM_PBA, VTPV_TYPE_PLS, pba_bp, pba_len);
+		if (!mb.overflow) {
+			s->owner->sendH2G(dpba, (uint32_t)mb.len);
+		}
+	}
+}
+
+static void
 vtpv_sess_handle_dsta(struct vtpv_decoder_session *s, const struct vtpv_hdr *hdr,
     const uint8_t *msg, uint32_t len)
 {
@@ -757,6 +958,8 @@ vtpv_sess_handle_dsta(struct vtpv_decoder_session *s, const struct vtpv_hdr *hdr
 		return;
 	}
 
+	vtpv_sess_gop_reset(s);
+
 	if (!vtpv_sess_start_vpu(s)) {
 		vtpv_log("vtpv: %s[%d] dsta failed to open VPU session (%dx%d)\n",
 		    s->owner->fProcName, s->owner->fPid, s->width, s->height);
@@ -765,18 +968,7 @@ vtpv_sess_handle_dsta(struct vtpv_decoder_session *s, const struct vtpv_hdr *hdr
 	}
 	s->started = true;
 
-	/* Notify Guest of hardware NV12 ('420v'/'420f') output pool requirements via 'Dpba' (flags=0, no reply). */
-	uint8_t pba_bp[512];
-	size_t pba_len = vtpv_build_pba_bplist(pba_bp, sizeof(pba_bp), s->width, s->height, s->full_range);
-	if (pba_len > 0) {
-		uint8_t dpba[640];
-		struct vtpv_msg_builder mb;
-		vtpv_msg_begin(&mb, dpba, sizeof(dpba), VTPV_MSG_DPBA, 0u, s->uuid, 0ull);
-		vtpv_msg_add_param(&mb, VTPV_PARAM_PBA, VTPV_TYPE_PLS, pba_bp, pba_len);
-		if (!mb.overflow) {
-			s->owner->sendH2G(dpba, (uint32_t)mb.len);
-		}
-	}
+	vtpv_sess_send_pba(s);
 
 	vtpv_log("vtpv: %s[%d] session started (%s %dx%d %s, prefix=%uB nls=%u)\n",
 	    s->owner->fProcName, s->owner->fPid,
@@ -808,6 +1000,9 @@ vtpv_sess_handle_dfrm_complete(struct vtpv_decoder_session *s, const struct vtpv
 	}
 
 	if (sb.has_fdsc) {
+		int32_t old_w = s->width;
+		int32_t old_h = s->height;
+		bool old_fr = s->full_range;
 		if (!vtpv_sess_apply_fdsc(s, &sb.fdsc)) {
 			uint8_t rep[128];
 			struct vtpv_msg_builder mb;
@@ -817,10 +1012,16 @@ vtpv_sess_handle_dfrm_complete(struct vtpv_decoder_session *s, const struct vtpv
 			s->owner->sendH2G(rep, (uint32_t)mb.len);
 			return;
 		}
+		if (s->width != old_w || s->height != old_h || s->full_range != old_fr) {
+			vtpv_sess_gop_reset(s);
+			vtpv_sess_send_pba(s);
+		}
 	}
 
-	/* Lazily reopen VPU session after a prior 'dfin' (seek / scrub reuse). */
-	if (s->vpu == NULL && !vtpv_sess_start_vpu(s)) {
+	/* Lazily reopen VPU session after a prior 'dfin' (seek / preroll reuse). */
+	bool vpu_reopened = (s->vpu == NULL);
+	bool can_reprime = vpu_reopened && !s->gop_overflow && (s->gop_count > 0);
+	if (vpu_reopened && !vtpv_sess_start_vpu(s)) {
 		uint8_t rep[128];
 		struct vtpv_msg_builder mb;
 		vtpv_msg_begin(&mb, rep, sizeof(rep), hdr->msg_type, VTPV_FLAG_H2G_REPLY, hdr->guest_uuid, hdr->reply_id);
@@ -852,9 +1053,15 @@ vtpv_sess_handle_dfrm_complete(struct vtpv_decoder_session *s, const struct vtpv
 		s->annexb_cap = alloc_cap;
 	}
 
+	/*
+	 * vtpv_mp4_to_annexb() unconditionally prepends s->param_prefix on keyframes
+	 * (IDR/IRAP) whenever !has_inline_sps, so passing force_prefix = (s->need_prefix &&
+	 * !can_reprime) avoids redundant SPS/PPS before a re-primed P/B frame while still
+	 * guaranteeing both every gop_buf[0] and every post-seek IDR are self-contained.
+	 */
 	bool is_key = false;
 	size_t alen = vtpv_mp4_to_annexb(s->codec_4cc, sb.sdat, sb.sdat_len, s->nal_len_size,
-	    s->param_prefix, s->param_prefix_len, s->need_prefix,
+	    s->param_prefix, s->param_prefix_len, s->need_prefix && !can_reprime,
 	    s->annexb_buf, s->annexb_cap, &is_key);
 	if (alen == 0) {
 		uint8_t rep[128];
@@ -864,6 +1071,22 @@ vtpv_sess_handle_dfrm_complete(struct vtpv_decoder_session *s, const struct vtpv
 		vtpv_msg_add_u32(&mb, VTPV_PARAM_INF, 0u);
 		s->owner->sendH2G(rep, (uint32_t)mb.len);
 		return;
+	}
+
+	/*
+	 * If VPU was drained & closed on a mid-GOP 'dfin' (e.g. AVPlayer preroll Frame 1
+	 * IDR -> FinishDelayedFrames -> Frame 2 P-frame), silently replay the cached GOP
+	 * prefix with VTPV_PRIME_PTS so hardware DPB holds the exact IDR/ref frames before
+	 * decoding this non-IDR AU (eliminating first-GOP gray veil / reference corruption).
+	 */
+	if (vpu_reopened && !is_key && can_reprime) {
+		for (uint32_t i = 0; i < s->gop_count; i++) {
+			if (darwin_video_session_decode(s->vpu, s->gop_buf + s->gop_off[i],
+			    s->gop_len[i], VTPV_PRIME_PTS, 0u) != 0) {
+				break;
+			}
+			s->vpu_frames_fed++;
+		}
 	}
 	s->need_prefix = false;
 
@@ -884,7 +1107,9 @@ vtpv_sess_handle_dfrm_complete(struct vtpv_decoder_session *s, const struct vtpv
 		return;
 	}
 
+	vtpv_sess_gop_record(s, s->annexb_buf, (uint32_t)alen, is_key);
 	s->frames_decoded++;
+	s->vpu_frames_fed++;
 	bool is_async = (decode_flags & VTPV_DECODE_FLAG_ASYNC) != 0;
 
 	/*
@@ -1195,11 +1420,39 @@ vtpv_sess_process_msg(struct vtpv_decoder_session *s, const uint8_t *msg, uint32
 		vtpv_sess_handle_dfrm(s, &hdr, msg, len);
 		break;
 	case VTPV_MSG_DFIN:
-		vtpv_sess_stop_vpu(s, true);
+		/*
+		 * Real-world AVPlayer / mediaplaybackd frequently calls FinishDelayedFrames
+		 * right after StartSession (0 frames fed) or right after preroll Frame 1 (IDR)
+		 * before feeding Frame 2..N (P/B-frames) of the same GOP.
+		 *
+		 * 1) 0 frames fed: 0 ms no-op, keep warm VPU session open.
+		 * 2) Frames fed: wait up to VTPV_DFIN_SETTLE_MS (40 ms) for in-flight frames
+		 *    to finish emitting; if inflight_count reaches 0, keep VPU & DPB intact!
+		 * 3) Delayed reordered frames still buffered: drain & close VPU cleanly; if
+		 *    the next frame is non-IDR, gop_cache will re-prime the DPB transparently.
+		 */
+		if (s->vpu != NULL && s->vpu_frames_fed > 0) {
+			uint64_t deadline;
+			clock_interval_to_deadline(VTPV_DFIN_SETTLE_MS, NSEC_PER_MSEC, &deadline);
+			IOLockLock(s->lock);
+			while (s->emit_running && !s->stopping && s->inflight_count > 0) {
+				if (mach_absolute_time() >= deadline) {
+					break;
+				}
+				IOLockSleepDeadline(s->lock, &s->frames_emitted, deadline, THREAD_UNINT);
+			}
+			uint32_t still_inflight = s->inflight_count;
+			IOLockUnlock(s->lock);
+
+			if (still_inflight > 0) {
+				vtpv_sess_stop_vpu(s, true);
+			}
+		}
 		vtpv_sess_send_err_reply(s->owner, &hdr, VTPV_ERR_NONE);
 		break;
 	case VTPV_MSG_DINV:
 		vtpv_sess_stop_vpu(s, false);
+		vtpv_sess_gop_reset(s);
 		vtpv_sess_send_err_reply(s->owner, &hdr, VTPV_ERR_NONE);
 		break;
 	case VTPV_MSG_DCOP:
@@ -1314,6 +1567,9 @@ vtpv_sess_destroy(struct vtpv_decoder_session *s)
 	thread_wakeup((event_t)&s->frames_emitted);
 	IOLockUnlock(s->lock);
 
+	if (s->owner != NULL) {
+		s->owner->cancelSessionWaiters(s->uuid);
+	}
 	if (vpu != NULL) {
 		darwin_video_session_abort(vpu);
 	}
@@ -1335,6 +1591,7 @@ vtpv_sess_destroy(struct vtpv_decoder_session *s)
 
 	vtpv_sess_stop_vpu(s, false);
 	vtpv_sess_clear_frags(s);
+	vtpv_sess_gop_free(s);
 	if (s->annexb_buf != NULL) {
 		kfree_data(s->annexb_buf, s->annexb_cap);
 		s->annexb_buf = NULL;
@@ -1386,9 +1643,9 @@ AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider)
 	 * VTParavirtualizationGuestSupportSetUpWithHandlers calls IOConnectSetNotificationPort
 	 * BEFORE Selector 0 (UpdateBuffersForSize).
 	 */
-	fH2GQueue = IOSharedDataQueue::withCapacity(VTPV_H2G_QUEUE_BYTES);
+	fH2GQueue = VTPVDataQueue::withCapacity(VTPV_H2G_QUEUE_BYTES);
 	if (fH2GQueue == NULL) {
-		vtpv_log("vtpv: %s[%d] failed to allocate IOSharedDataQueue\n", fProcName, fPid);
+		vtpv_log("vtpv: %s[%d] failed to allocate VTPVDataQueue\n", fProcName, fPid);
 		return false;
 	}
 	fH2GMemDesc = fH2GQueue->getMemoryDescriptor();
@@ -1540,10 +1797,35 @@ AppleVideoToolboxParavirtualizationUserClient::sendH2G(const uint8_t *data, uint
 	return true;
 }
 
+void
+AppleVideoToolboxParavirtualizationUserClient::kickH2GIfPending(void)
+{
+	IOLockLock(fQueueLock);
+	if (fH2GQueue != NULL && !fStopping) {
+		flushOverflowLocked();
+		fH2GQueue->kickIfPending();
+	}
+	IOLockUnlock(fQueueLock);
+}
+
+void
+AppleVideoToolboxParavirtualizationUserClient::cancelSessionWaiters(const uint8_t uuid[16])
+{
+	IOLockLock(fReplyLock);
+	for (uint32_t i = 0; i < VTPV_MAX_PENDING_RPCS; i++) {
+		if (fWaiters[i].in_use && memcmp(fWaiters[i].session_uuid, uuid, 16u) == 0) {
+			fWaiters[i].canceled = true;
+			fWaiters[i].done = true;
+			thread_wakeup((event_t)&fWaiters[i]);
+		}
+	}
+	IOLockUnlock(fReplyLock);
+}
+
 bool
-AppleVideoToolboxParavirtualizationUserClient::sendH2GAndWaitReply(const uint8_t *req_data,
-    uint32_t req_len, uint64_t reply_id, uint8_t **reply_out, uint32_t *reply_len_out,
-    uint32_t surface_ids_out[5])
+AppleVideoToolboxParavirtualizationUserClient::sendH2GAndWaitReply(const uint8_t session_uuid[16],
+    const uint8_t *req_data, uint32_t req_len, uint64_t reply_id, uint8_t **reply_out,
+    uint32_t *reply_len_out, uint32_t surface_ids_out[5])
 {
 	struct vtpv_rpc_waiter *w = NULL;
 
@@ -1553,6 +1835,7 @@ AppleVideoToolboxParavirtualizationUserClient::sendH2GAndWaitReply(const uint8_t
 			w = &fWaiters[i];
 			bzero(w, sizeof(*w));
 			w->in_use = true;
+			memcpy(w->session_uuid, session_uuid, 16u);
 			w->reply_id = reply_id;
 			break;
 		}
@@ -1569,17 +1852,29 @@ AppleVideoToolboxParavirtualizationUserClient::sendH2GAndWaitReply(const uint8_t
 		return false;
 	}
 
-	uint64_t deadline;
-	clock_interval_to_deadline(VTPV_RPC_TIMEOUT_MS, NSEC_PER_MSEC, &deadline);
+	uint64_t final_deadline;
+	clock_interval_to_deadline(VTPV_RPC_TIMEOUT_MS, NSEC_PER_MSEC, &final_deadline);
 
 	IOLockLock(fReplyLock);
 	while (!w->done && !fStopping) {
-		if (mach_absolute_time() >= deadline) {
+		uint64_t now = mach_absolute_time();
+		if (now >= final_deadline) {
 			break;
 		}
-		IOLockSleepDeadline(fReplyLock, w, deadline, THREAD_UNINT);
+		uint64_t slice;
+		clock_interval_to_deadline(VTPV_RPC_KICK_INTERVAL_MS, NSEC_PER_MSEC, &slice);
+		if (slice > final_deadline) {
+			slice = final_deadline;
+		}
+		IOLockSleepDeadline(fReplyLock, w, slice, THREAD_UNINT);
+		if (!w->done && !fStopping && mach_absolute_time() < final_deadline) {
+			/* Safety net: if guest left unread entries in H2G ring, re-assert Mach wakeup. */
+			IOLockUnlock(fReplyLock);
+			kickH2GIfPending();
+			IOLockLock(fReplyLock);
+		}
 	}
-	bool ok = w->done && !fStopping && w->reply_data != NULL;
+	bool ok = w->done && !w->canceled && !fStopping && w->reply_data != NULL;
 	if (ok) {
 		*reply_out = w->reply_data;
 		*reply_len_out = w->reply_len;
@@ -2003,9 +2298,7 @@ AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t selector,
 	}
 
 	case 4: /* AckHostToGuestQueueDrained */
-		IOLockLock(fQueueLock);
-		flushOverflowLocked();
-		IOLockUnlock(fQueueLock);
+		kickH2GIfPending();
 		return kIOReturnSuccess;
 
 	default:

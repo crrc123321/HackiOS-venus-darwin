@@ -2658,7 +2658,7 @@ diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
 +	"mic=4 mic_adc_gain=12 mic_hpf=1 mic_unmute_ms=750 " \
 +	"haptic=5 cpufreq=1 thermal=2 ddr=2 " \
 +	"touchscreen=1 buttons=1 backlight=2 bt=2 bt_fw=1 " \
-+	"psci_idle=2"
++	"psci_idle=2 video=1"
 +
 +static char darwin_boot_defaults[] = DARWIN_BOOT_DEFAULTS;
 +

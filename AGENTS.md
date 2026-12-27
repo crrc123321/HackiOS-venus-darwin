@@ -90,7 +90,7 @@ python3 -m py_compile tools/fetchlog.py arch/arm64/boot/mkboot.py arch/arm64/boo
 详见 [`docs/venus/known-issues.md`](docs/venus/known-issues.md)，优先级较高的方向包括：
 1. **指南针转动方位角跳变**：静置已稳，但转动时受 SLPI `mag_cal` 在线偏置收敛阶跃影响仍存在单帧跳变（入口：`drivers/board/ssc.c`、`userland/userland/src/spu_fusion.h`）。
 2. **1 分钟自动锁屏/熄屏未生效**：已移除 `inject.c` 中每 1 秒重发方向与环境光的定时器，但 `SBBacklightIdleTimer` 仍未稳定触发自动熄屏。
-3. **视频硬解推进（SM8350 VPU 2.0）**：Phase 1（硬件起振与 HFI Gen1 握手）、Phase 2（HFI Gen1 Split Mode H.264/HEVC 线性 NV12 硬解、DRC 与 10× 压测）与 Phase 3（纯内核 `AppleVideoToolboxParavirtualizationDriver` 接入原生 `VideoToolbox`/`videocodecd` → `MiniIOSurface`，0 Hz 空闲 RX，720p H.264/HEVC 含 B 帧与 Seek 复用逐比特一致、10-bit HEVC/小图优雅回退软解）均已真机端到端跑通；下一步先实测 Safari/网页端等真实视频播放，再推进 Phase 4（Arcturus GPU 2-plane YCbCr 零拷贝渲染 / 10-bit P010 / 可选 VP9 与硬编）。
+3. **视频硬解推进（SM8350 VPU 2.0）**：Phase 1（硬件起振与 HFI Gen1 握手）、Phase 2（HFI Gen1 Split Mode H.264/HEVC 线性 NV12 硬解、DRC 与 10× 压测）与 Phase 3（纯内核 `AppleVideoToolboxParavirtualizationDriver` 接入原生 `VideoToolbox`/`videocodecd` → `MiniIOSurface`，0 Hz 空闲 RX，Safari/B 站多视频连续硬解 100% 精确吐出，含 `VTPVDataQueue` 防队列卡死与 `dfin` GOP 静默回灌修复起播灰屏，并已通过 `DARWIN_BOOT_DEFAULTS` 默认开启 `video=1`）均已真机验证通过；下一步推进 Phase 4（Arcturus GPU 2-plane YCbCr 零拷贝渲染 / 10-bit P010 / 可选 VP9 与硬编）。
 4. **极限重负载温控与 NativeMetal 评估**：息屏待机与基础休眠已彻底打通（`CPU_SUSPEND` 3,300+ 次/10 s、息屏 `kernel_task` 降 92.4% 至 567 ms、SoC 45–47℃、电池 34–36℃、待机电流 68–265 mA），亮屏常规交互峰值达 **123.8 fps**（活跃中位 82.1 fps）；持续重负载 3D 场景仍受限于骁龙 888 功耗墙，后续可评估实验性 `NativeMetal` 路线。
 5. **图形双启动菜单触屏支持**：目前 `bootmenu.c` 仅支持 PMIC 音量键/电源键交互，可扩展 FTS SPI 触控轮询。
 

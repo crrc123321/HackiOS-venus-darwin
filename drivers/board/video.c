@@ -2534,9 +2534,11 @@ darwin_video_session_drain(struct darwin_video_session *s)
 	/*
 	 * Wait briefly for initial SEQ_CHANGED (FIRST_IPSC) before queuing EOS drain so
 	 * output/DPB pools and SESSION_CONTINUE are active before firmware sees EOS.
+	 * Keep the wait bounded to 300 ms (real SEQ_CHANGED arrives in ~3-5 ms) so a
+	 * VideoToolbox 'dfin' drain never exceeds Guest's 1.1 s reply timeout.
 	 */
 	if (!s->first_drc_done) {
-		clock_interval_to_deadline(1000u, NSEC_PER_MSEC, &deadline);
+		clock_interval_to_deadline(300u, NSEC_PER_MSEC, &deadline);
 		while (!s->drc_pending && !s->first_drc_done && s->fatal_err == 0 && !s->stopping && !video_stopping) {
 			if (mach_absolute_time() >= deadline) {
 				break;
@@ -3277,7 +3279,9 @@ darwin_video_init(void)
 		return;
 	}
 	if (!darwin_board_has(DARWIN_HAS_VIDEO_VPU2)) {
-		say("video: video=%d, but board lacks feature \"video-vpu2\"\n", video_mode);
+		if (video_mode > 1) {
+			say("video: video=%d, but board lacks feature \"video-vpu2\"\n", video_mode);
+		}
 		return;
 	}
 	say("video: starting SM8350 VPU 2.0 bringup (video=%d, vpu=%#x, videocc=%#x, spi=%u, pas=%u)\n",
