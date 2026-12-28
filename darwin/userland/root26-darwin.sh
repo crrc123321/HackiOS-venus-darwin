@@ -624,8 +624,12 @@ echo "/darwin/lib/libdarwin-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.
 # BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):
 # answered by the kernel's kern.darwin.bt_state (src: darwin/userland/inject_bluetool.c)
 echo "/darwin/lib/libdarwin-bluetool.dylib BlueTool" >> $T/etc/inject.conf
-# SpringBoard: the Dynamic Island, round the camera's punch hole (boot-arg island=0: none; src: components/island/inject_island.c)
-echo "/darwin/lib/libdarwin-island.dylib SpringBoard" >> $T/etc/inject.conf
+# Dynamic Island (iPhone 16 Pro Max metrics, DynamicSplit status bar, Live Activities):
+# SpringBoard renders the island and broadcasts UISDisplayContext; hidden island angels and
+# Live Activity daemons receive DeviceSupportsDynamicIsland=YES (and layout metrics) here, while
+# visible @apps receive DeviceSupportsDynamicIsland=YES via libdarwin-statusbar.dylib.
+# Boot-arg island=0 disables all Dynamic Island hooks. (src: components/island/inject_island.c)
+echo "/darwin/lib/libdarwin-island.dylib SpringBoard ClockAngel ActivityProgressUI MediaRemoteUI ReplayKitAngel mobiletimerd mediaremoted liveactivitiesd chronod replayd voicememod" >> $T/etc/inject.conf
 # SpringBoard: display mode changes that complete, there being no display driver to say so (src:
 # components/brightness/inject_backlight.c). Brightness sliders and Auto-Brightness run natively
 # through Apple's CoreBrightness + AABC via the kernel AppleARMBacklight service (BoardBacklight.cpp)

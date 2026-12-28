@@ -1,21 +1,32 @@
 /*
- * libdarwin-island.dylib: the Dynamic Island, in SpringBoard.
+ * libdarwin-island.dylib: iPhone 16 Pro Max Dynamic Island & Live Activities support.
  *
- * SpringBoard shows the island (its "system aperture") where SpringBoardServices' SBSIsSystemApertureAvailable() says
- * so, and that asks one thing of MobileGestalt: MGGetBoolAnswer("DeviceSupportsDynamicIsland") (24B119: the block of
- * SBSIsSystemApertureAvailable; TelephonyUtilities, QuartzCore and others ask the same key). The iPhone whose identity
- * this phone has (the device tree's /product, arch/arm64/boot/mkidentity.py) has no island, so the answer is no.
- * Answered yes here, SpringBoard makes the island; it is then drawn black where gain maps are not (draw_black()) and
- * placed round the punch hole this phone's camera has at the top of its screen (place()). The screen's size and class
- * stay as they are: the identity of an iPhone with an island would draw some twice the pixels.
+ * SpringBoard shows the island (its "system aperture") and Live Activity daemons/angels (ClockAngel,
+ * ActivityProgressUI, MediaRemoteUI, ReplayKitAngel, mobiletimerd, mediaremoted, liveactivitiesd,
+ * chronod, replayd, voicememod) publish island sessions where SpringBoardServices'
+ * SBSIsSystemApertureAvailable() says so, which asks MobileGestalt:
+ * MGGetBoolAnswer("DeviceSupportsDynamicIsland") (24B119). Because the device tree identity
+ * (iPhone 11 Pro Max, 414x896 pt @ 3x) has a notch rather than an island, MobileGestalt answers no.
  *
- * The callers are in the dyld shared cache, bound to libMobileGestalt directly, where __interpose does not reach (a
- * first try with it was never called: run 105706). So MGGetBoolAnswer and MGCopyAnswer themselves are made to branch
- * here (ldr x16, #8; br x16; the address), and every other key is answered by MGCopyAnswerWithError(key, NULL, NULL),
- * which does what MGCopyAnswer does (24B119: both are the lookup of the key in the global cache, the error left out),
- * MGGetBoolAnswer's answer being whether that is kCFBooleanTrue, as its own code has it.
+ * Here:
+ *   1. MGCopyAnswer and MGGetBoolAnswer are patched (idempotently) to answer yes for
+ *      "DeviceSupportsDynamicIsland" in SpringBoard and all island daemons/angels (user apps get
+ *      the same MobileGestalt patch via libdarwin-statusbar.dylib).
+ *   2. In SpringBoard, SBGainMapSubstituteView is kept visible so the island pill renders black
+ *      without Apple's hardware CAGainMapLayer display pipe (draw_black()).
+ *   3. Wherever SpringBoardUIServices is loaded (SpringBoard + island angels),
+ *      SBUISystemApertureLayoutMetrics is updated to exact iPhone 16 Pro Max proportions:
+ *      width = 376/3 = 125.33 pt, height = 110/3 = 36.67 pt, top inset = 42/3 = 14.00 pt.
+ *   4. In SpringBoard, UISDisplaySingleRectShape (+sb_thisDeviceDisplayShape /
+ *      +sb_displayShapeForScreenType:) and UISApplicationSupportDisplayEdgeInfo
+ *      (+sbh_displayEdgeInfoForScreenType:) are updated to iPhone 16 Pro Max's cutout rect
+ *      (centered at y = 14.0 pt) and edge insets (peripheryInsets.top = 50.67 pt,
+ *      safeAreaInsetsPortrait.top = 62.0 pt). SpringBoard broadcasts this UISDisplayContext to
+ *      every app via XPC, automatically switching the system-wide status bar to
+ *      STUIStatusBarVisualProvider_DynamicSplit (53.67 pt height, 16 pt font, island-aligned
+ *      with native squishy avoidance animations) and shifting app navigation bars below the pill.
  *
- * Boot-arg island=0 leaves MobileGestalt and SpringBoard as they are.
+ * Boot-arg island=0 leaves MobileGestalt, SpringBoard, and the status bar layout untouched.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CGGeometry.h>
@@ -23,17 +34,21 @@
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <ptrauth.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
 extern CFTypeRef MGCopyAnswerWithError(CFStringRef key, void *unused, int *error) __attribute__((weak_import));
+
+static bool is_springboard;
 
 static void
 say(const char *text)
@@ -53,7 +68,7 @@ static bool told;
 static void
 tell(const char *how)
 {
-	if (!told) {
+	if (!told && is_springboard) {
 		char line[128];
 
 		told = true;
@@ -102,16 +117,23 @@ branch(const char *name, const void *to)
 	char line[160];
 
 	if (at == NULL) {
-		snprintf(line, sizeof(line), "darwin: island: no %s: left alone\n", name);
-		say(line);
+		if (is_springboard) {
+			snprintf(line, sizeof(line), "darwin: island: no %s: left alone\n", name);
+			say(line);
+		}
 		return false;
 	}
 	where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
+	if (*(const uint32_t *)(uintptr_t)where == 0x58000050U) {
+		return true; /* already patched (idempotent when another dylib ran first) */
+	}
 	page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
 	len = (vm_size_t)(((where + sizeof(words) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
 	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
-		snprintf(line, sizeof(line), "darwin: island: %s not writable: left alone\n", name);
-		say(line);
+		if (is_springboard) {
+			snprintf(line, sizeof(line), "darwin: island: %s not writable: left alone\n", name);
+			say(line);
+		}
 		return false;
 	}
 	memcpy((void *)(uintptr_t)where, words, sizeof(words));
@@ -215,22 +237,56 @@ draw_black(void)
 }
 
 /*
- * Where and how large: SpringBoardUIServices' -[SBUISystemApertureLayoutMetrics sensorRegionSize] (the idle pill, and
- * what the compact and minimal sizes are made from) and -[... _minimumScreenEdgeInset] (its distance from the top), both
- * by the artwork subtype: an unknown one -- this phone's identity, 1792 -- gets 94.67 x 36.67 points 11.33 below the
- * top, an iPhone 14 Pro's island on a screen of 414 x 896 points. This phone's camera is a round hole much nearer the
- * top. The pill is given in the panel's pixels (1080 x 2400, onto which the 414 x 896 points are stretched): boot-arg
- * island_px=TOP,WIDTH,HEIGHT, default 8,230,88, round a hole whose centre is some 52 pixels down.
+ * iPhone 16 Pro Max Dynamic Island metrics (24B119 SBUISystemApertureLayoutMetrics &
+ * UISDisplaySingleRectShape for subtype 2868 / screenType 27 on an even-pixel-width 3x display):
+ *   top inset    = 42 / 3 = 14.0000 pt
+ *   pill width   = 376 / 3 = 125.3333 pt
+ *   pill height  = 110 / 3 = 36.6667 pt
+ *   bottom edge  = 152 / 3 = 50.6667 pt (peripheryInsets.top)
+ *   safeArea top = 62.0000 pt (50.6667 + 34/3)
+ *
+ * Centered on our 414x896 pt (1242x2688 px @ 3x) display, x = (1242 - 376) / 2 / 3 = 433 / 3 =
+ * 144.3333 pt so every edge lands on an exact integer 3x pixel (433, 42, 376, 110 px).
+ * Override via boot-arg island_pt=TOP,WIDTH,HEIGHT (points) or legacy island_px=TOP,WIDTH,HEIGHT.
  */
-static double island_top = 8, island_width = 230, island_height = 88;
-static double points_x = 414.0 / 1080.0, points_y = 896.0 / 2400.0;
+static double island_top_pt = 42.0 / 3.0;
+static double island_width_pt = 376.0 / 3.0;
+static double island_height_pt = 110.0 / 3.0;
+
+static void
+parse_geometry(const char *args)
+{
+	const char *at;
+
+	if ((at = strstr(args, "island_pt=")) != NULL) {
+		double top, width, height;
+
+		if (sscanf(at + strlen("island_pt="), "%lf,%lf,%lf", &top, &width, &height) == 3 &&
+		    top >= 0.0 && width > 0.0 && height > 0.0) {
+			island_top_pt = top;
+			island_width_pt = width;
+			island_height_pt = height;
+			return;
+		}
+	}
+	if ((at = strstr(args, "island_px=")) != NULL) {
+		int top, width, height;
+
+		if (sscanf(at + strlen("island_px="), "%d,%d,%d", &top, &width, &height) == 3 &&
+		    top >= 0 && width > 0 && height > 0) {
+			island_top_pt = top * (896.0 / 2400.0);
+			island_width_pt = width * (414.0 / 1080.0);
+			island_height_pt = height * (896.0 / 2400.0);
+		}
+	}
+}
 
 static CGSize
 our_sensor_region_size(id self, SEL _cmd)
 {
 	(void)self;
 	(void)_cmd;
-	return CGSizeMake(island_width * points_x, island_height * points_y);
+	return CGSizeMake(island_width_pt, island_height_pt);
 }
 
 static double
@@ -238,36 +294,222 @@ our_minimum_screen_edge_inset(id self, SEL _cmd)
 {
 	(void)self;
 	(void)_cmd;
-	return island_top * points_y;
+	return island_top_pt;
 }
 
 static void
-place(const char *args)
+place(void)
 {
 	Class metrics = objc_getClass("SBUISystemApertureLayoutMetrics");
-	Method size = metrics != Nil ? class_getInstanceMethod(metrics, sel_registerName("sensorRegionSize")) : NULL;
-	Method inset = metrics != Nil ? class_getInstanceMethod(metrics, sel_registerName("_minimumScreenEdgeInset")) : NULL;
-	const char *at = strstr(args, "island_px=");
+	Method size, inset;
 	char line[160];
 
-	if (at != NULL) {
-		int top, width, height;
-
-		if (sscanf(at + strlen("island_px="), "%d,%d,%d", &top, &width, &height) == 3 && top >= 0 && width > 0 &&
-		    height > 0) {
-			island_top = top;
-			island_width = width;
-			island_height = height;
-		}
+	if (metrics == Nil) {
+		return; /* non-UI daemon (mobiletimerd, mediaremoted, liveactivitiesd, chronod, ...) */
 	}
+	size = class_getInstanceMethod(metrics, sel_registerName("sensorRegionSize"));
+	inset = class_getInstanceMethod(metrics, sel_registerName("_minimumScreenEdgeInset"));
 	if (!typed(size, "{CGSize=dd}@:") || !typed(inset, "d@:")) {
-		say("darwin: island: SBUISystemApertureLayoutMetrics not as on 27.2: the island where SpringBoard puts it\n");
+		if (is_springboard) {
+			say("darwin: island: SBUISystemApertureLayoutMetrics not as on 27.2: left alone\n");
+		}
 		return;
 	}
 	method_setImplementation(size, (IMP)our_sensor_region_size);
 	method_setImplementation(inset, (IMP)our_minimum_screen_edge_inset);
-	snprintf(line, sizeof(line), "darwin: island: %.0f x %.0f pixels, %.0f below the top (%.2f x %.2f points, %.2f)\n",
-	         island_width, island_height, island_top, island_width * points_x, island_height * points_y, island_top * points_y);
+	if (is_springboard) {
+		snprintf(line, sizeof(line),
+		         "darwin: island: metrics %.2f x %.2f pt, %.2f pt below top (iPhone 16 Pro Max)\n",
+		         island_width_pt, island_height_pt, island_top_pt);
+		say(line);
+	}
+}
+
+/*
+ * Broadcast iPhone 16 Pro Max exclusionArea and DisplayEdgeInfo from SpringBoard to every app.
+ *
+ * +[UISDisplayContext(SpringBoard) sb_embeddedDisplayDefaultContext] constructs the main display's
+ * UISDisplayContext from +[UISDisplaySingleRectShape sb_thisDeviceDisplayShape] and
+ * +[UISApplicationSupportDisplayEdgeInfo sb_thisDeviceDisplayEdgeInfo] and encodes it via XPC into
+ * every app's initialization context.
+ *
+ * When exclusionArea.rect has origin.y > 0 (14.0 pt here, vs 0.0 pt for the iPhone 11 Pro Max notch),
+ * STUIStatusBarVisualProvider_Split automatically selects STUIStatusBarVisualProvider_DynamicSplit
+ * (height 53.67 pt, 16 pt font, vertically aligned with the island, native squishy avoidance).
+ * Updating peripheryInsets.top to 50.67 pt and safeAreaInsetsPortrait.top to 62.0 pt moves app
+ * navigation bars and scroll headers cleanly below the island pill.
+ */
+typedef unsigned long (*sbh_screen_type_fn)(void);
+static sbh_screen_type_fn current_screen_type_fn;
+
+static id (*orig_this_device_shape)(id, SEL);
+static id (*orig_shape_for_screen_type)(id, SEL, unsigned long);
+static id cached_island_shape;
+
+static id
+make_island_shape(id cls, id orig_shape)
+{
+	double screen_w = 414.0;
+	double x;
+	CGRect rect;
+	id alloced;
+
+	if (cached_island_shape != nil) {
+		return cached_island_shape;
+	}
+	if (orig_shape != nil && class_respondsToSelector(object_getClass(orig_shape), sel_registerName("rect"))) {
+		CGRect r = ((CGRect (*)(id, SEL))objc_msgSend)(orig_shape, sel_registerName("rect"));
+		if (r.size.width > 0.0 && r.origin.x > 0.0) {
+			screen_w = 2.0 * r.origin.x + r.size.width;
+		}
+	}
+	/* Snap x to an exact 3x pixel boundary so the cutout and DynamicSplit stay pixel-crisp. */
+	x = round(((screen_w - island_width_pt) * 0.5) * 3.0) / 3.0;
+	rect = CGRectMake(x, island_top_pt, island_width_pt, island_height_pt);
+	alloced = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("alloc"));
+	cached_island_shape = ((id (*)(id, SEL, CGRect))objc_msgSend)(alloced, sel_registerName("initWithRect:"), rect);
+	return cached_island_shape;
+}
+
+static id
+our_this_device_shape(id self, SEL _cmd)
+{
+	id orig = orig_this_device_shape != NULL ? orig_this_device_shape(self, _cmd) : nil;
+
+	return make_island_shape(self, orig);
+}
+
+static id
+our_shape_for_screen_type(id self, SEL _cmd, unsigned long screen_type)
+{
+	id orig = orig_shape_for_screen_type(self, _cmd, screen_type);
+
+	if (current_screen_type_fn != NULL && screen_type == current_screen_type_fn()) {
+		return make_island_shape(self, orig);
+	}
+	return orig;
+}
+
+static id (*orig_edge_info_for_screen_type)(id, SEL, unsigned long);
+static id (*orig_this_device_edge_info)(id, SEL);
+static id cached_edge_info;
+
+static void
+apply_island_edge_info(id info)
+{
+	SEL sel_safe = sel_registerName("safeAreaInsetsPortrait");
+	SEL sel_set_safe = sel_registerName("setSafeAreaInsetsPortrait:");
+	SEL sel_set_periph = sel_registerName("setPeripheryInsets:");
+	SEL sel_init = sel_registerName("initWithTop:left:bottom:right:");
+	SEL sel_alloc = sel_registerName("alloc");
+	SEL sel_release = sel_registerName("release");
+	id orig_safe, periph, safe;
+	Class wrapper_cls;
+	double left = 0.0, bottom = 34.0, right = 0.0;
+	double periph_top = island_top_pt + island_height_pt;          /* 50.67 pt (152/3) */
+	double safe_top = periph_top + (34.0 / 3.0);                   /* 62.00 pt (iPhone 16 Pro Max) */
+
+	if (info == nil) {
+		return;
+	}
+	orig_safe = ((id (*)(id, SEL))objc_msgSend)(info, sel_safe);
+	wrapper_cls = orig_safe != nil ? object_getClass(orig_safe)
+	                               : objc_getClass("UISApplicationSupportDisplayEdgeInsetsWrapper");
+	if (wrapper_cls == Nil) {
+		return;
+	}
+	if (orig_safe != nil) {
+		left = ((double (*)(id, SEL))objc_msgSend)(orig_safe, sel_registerName("leftInset"));
+		bottom = ((double (*)(id, SEL))objc_msgSend)(orig_safe, sel_registerName("bottomInset"));
+		right = ((double (*)(id, SEL))objc_msgSend)(orig_safe, sel_registerName("rightInset"));
+	}
+	periph = ((id (*)(id, SEL))objc_msgSend)((id)wrapper_cls, sel_alloc);
+	periph = ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(periph, sel_init, periph_top, 0.0, 0.0, 0.0);
+	if (periph != nil) {
+		((void (*)(id, SEL, id))objc_msgSend)(info, sel_set_periph, periph);
+		((void (*)(id, SEL))objc_msgSend)(periph, sel_release);
+	}
+	safe = ((id (*)(id, SEL))objc_msgSend)((id)wrapper_cls, sel_alloc);
+	safe = ((id (*)(id, SEL, double, double, double, double))objc_msgSend)(safe, sel_init, safe_top, left, bottom, right);
+	if (safe != nil) {
+		((void (*)(id, SEL, id))objc_msgSend)(info, sel_set_safe, safe);
+		((void (*)(id, SEL))objc_msgSend)(safe, sel_release);
+	}
+}
+
+static id
+our_edge_info_for_screen_type(id self, SEL _cmd, unsigned long screen_type)
+{
+	id info = orig_edge_info_for_screen_type(self, _cmd, screen_type);
+
+	if (info != nil && current_screen_type_fn != NULL && screen_type == current_screen_type_fn()) {
+		apply_island_edge_info(info);
+	}
+	return info;
+}
+
+static id
+our_this_device_edge_info(id self, SEL _cmd)
+{
+	if (cached_edge_info != nil) {
+		return cached_edge_info;
+	}
+	id orig = orig_this_device_edge_info(self, _cmd);
+	if (orig == nil) {
+		return nil;
+	}
+	id copy = ((id (*)(id, SEL))objc_msgSend)(orig, sel_registerName("copy"));
+	if (copy != nil) {
+		apply_island_edge_info(copy);
+		cached_edge_info = copy;
+		return cached_edge_info;
+	}
+	return orig;
+}
+
+static void
+configure_display_context(void)
+{
+	Class shape_cls = objc_getClass("UISDisplaySingleRectShape");
+	Class edge_cls = objc_getClass("UISApplicationSupportDisplayEdgeInfo");
+	Method m_shape, m_shape_st, m_edge_st, m_edge_dev;
+	bool hooked_shape = false, hooked_edge = false;
+	char line[192];
+
+	current_screen_type_fn = (sbh_screen_type_fn)dlsym(RTLD_DEFAULT, "SBHScreenTypeForCurrentDevice");
+	if (shape_cls != Nil) {
+		m_shape = class_getClassMethod(shape_cls, sel_registerName("sb_thisDeviceDisplayShape"));
+		if (typed(m_shape, "@@:")) {
+			orig_this_device_shape = (id (*)(id, SEL))method_getImplementation(m_shape);
+			method_setImplementation(m_shape, (IMP)our_this_device_shape);
+			hooked_shape = true;
+		}
+		m_shape_st = class_getClassMethod(shape_cls, sel_registerName("sb_displayShapeForScreenType:"));
+		if (current_screen_type_fn != NULL && (typed(m_shape_st, "@@:Q") || typed(m_shape_st, "@@:q"))) {
+			orig_shape_for_screen_type = (id (*)(id, SEL, unsigned long))method_getImplementation(m_shape_st);
+			method_setImplementation(m_shape_st, (IMP)our_shape_for_screen_type);
+			hooked_shape = true;
+		}
+	}
+	if (edge_cls != Nil) {
+		m_edge_st = class_getClassMethod(edge_cls, sel_registerName("sbh_displayEdgeInfoForScreenType:"));
+		if (current_screen_type_fn != NULL && (typed(m_edge_st, "@@:Q") || typed(m_edge_st, "@@:q"))) {
+			orig_edge_info_for_screen_type = (id (*)(id, SEL, unsigned long))method_getImplementation(m_edge_st);
+			method_setImplementation(m_edge_st, (IMP)our_edge_info_for_screen_type);
+			hooked_edge = true;
+		} else {
+			m_edge_dev = class_getClassMethod(edge_cls, sel_registerName("sb_thisDeviceDisplayEdgeInfo"));
+			if (typed(m_edge_dev, "@@:")) {
+				orig_this_device_edge_info = (id (*)(id, SEL))method_getImplementation(m_edge_dev);
+				method_setImplementation(m_edge_dev, (IMP)our_this_device_edge_info);
+				hooked_edge = true;
+			}
+		}
+	}
+	snprintf(line, sizeof(line),
+	         "darwin: island: display context shape=%d edge=%d (periph=%.2f safeTop=%.2f)\n",
+	         hooked_shape, hooked_edge, island_top_pt + island_height_pt,
+	         island_top_pt + island_height_pt + (34.0 / 3.0));
 	say(line);
 }
 
@@ -392,21 +634,28 @@ island_start(void)
 {
 	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
+	const char *prog = getprogname();
 
+	is_springboard = (prog != NULL && strcmp(prog, "SpringBoard") == 0);
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "island=0") != NULL) {
 		return;
 	}
-	if (dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError") == NULL) {
+	parse_geometry(args);
+	if (dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError") != NULL) {
+		/* (MGCopyAnswer first: our MGGetBoolAnswer goes past both, to MGCopyAnswerWithError) */
+		if (branch("MGCopyAnswer", (const void *)our_MGCopyAnswer) &&
+		    branch("MGGetBoolAnswer", (const void *)our_MGGetBoolAnswer) && is_springboard) {
+			say("darwin: island: MobileGestalt says DeviceSupportsDynamicIsland\n");
+		}
+	} else if (is_springboard) {
 		say("darwin: island: no MGCopyAnswerWithError: MobileGestalt left alone\n");
-		return;
 	}
-	/* (MGCopyAnswer first: our MGGetBoolAnswer goes past both, to MGCopyAnswerWithError) */
-	if (branch("MGCopyAnswer", (const void *)our_MGCopyAnswer) && branch("MGGetBoolAnswer", (const void *)our_MGGetBoolAnswer)) {
-		say("darwin: island: MobileGestalt says DeviceSupportsDynamicIsland\n");
+	if (is_springboard) {
+		draw_black();
+		configure_display_context();
 	}
-	draw_black();
-	place(args);
-	if (strstr(args, "island_dump=1") != NULL) {
+	place();
+	if (is_springboard && strstr(args, "island_dump=1") != NULL) {
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ dump(); });
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ dump(); });
 	}
