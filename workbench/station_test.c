@@ -103,15 +103,17 @@ static int
 radio_join(const struct darwin_sta_join *what)
 {
 	char line[64];
+	/* Snapshot join_error before call() so a test thread unblocked by WAIT_FOR(called(...)) cannot race and flip this attempt's result. */
+	int err = join_error;
 
 	snprintf(line, sizeof(line), "join:%.*s ", what->ssid_length, (const char *)what->ssid);
 	call(line);
 	usleep(join_takes_ms * 1000);
 	joined_with = *what;
-	if (join_error == 0) {
+	if (err == 0) {
 		phase = DARWIN_STA_JOINED;
 	}
-	return join_error;
+	return err;
 }
 
 static void
@@ -327,7 +329,7 @@ lost_and_joined_again(void)
 	CHECK(strcmp(calls, "join:home join:home join:home ") == 0, "after 2 s, and after 2 s more when that failed: %s", calls);
 	join_error = 0;
 	/* (2 s after the last failed try; room for a busy computer) */
-	WAIT_FOR(called("join:home join:home join:home join:home "), 10000);
+	WAIT_FOR(called("join:home join:home join:home join:home ") && had(DARWIN_STA_JOIN_DONE, 0), 10000);
 	CHECK(had(DARWIN_STA_JOIN_DONE, 0) && strcmp(calls, "join:home join:home join:home join:home ") == 0, "joined: %s", calls);
 }
 
