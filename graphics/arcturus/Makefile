@@ -107,14 +107,17 @@ IOS_LIBS     =
 ifneq ($(strip $(MESA)),)
 IOS_CXXFLAGS += -DARCTURUS_ENGINE_MESA $(ARCTURUS_ENGINE_IOS_MESA_CXXFLAGS)
 IOS_LIBS     += $(ARCTURUS_ENGINE_IOS_MESA_LIBS)
-# the compiled-stage cache's key (src/compiler.cpp: kCacheBuild): what the compiler is made of -- its source, the
-# driver's headers and the Mesa archives linked in -- and not when it was built, so that a cache kept on the phone
-# across boots (var_store) outlives a rebuild of the plug-in that changed nothing of the compiler
-# (not the headers the compiler does not use: command.hpp, gpu.hpp, pm4.hpp, fake_gpu.hpp and metallib.hpp are the
-# command buffers', the device's and the library reader's, and an edit of a pass's bookkeeping in command.hpp emptied
-# the window server's cache as a compiler change would: 361 stages compiled again on the next boot)
-IOS_CACHE_HEADERS := $(filter-out %/command.hpp %/gpu.hpp %/pm4.hpp %/fake_gpu.hpp %/metallib.hpp,$(wildcard include/arcturus-engine/*.hpp))
-IOS_CACHE_BUILD := $(shell cat src/compiler.cpp $(IOS_CACHE_HEADERS) $(wildcard $(filter %.a,$(ARCTURUS_ENGINE_IOS_MESA_LIBS))) 2>/dev/null \
+# Decoupled compiler-only cache build key (src/compiler.cpp: kCacheBuild): hash ONLY deterministic compiler
+# sources (src/compiler.cpp, compiler/ABI headers compiler.hpp/kernel.hpp/render.hpp/texture.hpp, Mesa AIR
+# frontend sources in tools/mesa/air/, ir3 patches in tools/mesa/, and the pinned Mesa VERSION/SHA256 in
+# tools/mk-mesa.sh). Runtime/C-API edits (ArcturusEngineCA.m, arcturus_engine.h, command.hpp, gpu.hpp, pm4.hpp,
+# a6xx.hpp non-compiler registers, c_api.cpp, etc.) and .a archive timestamp rebuilds never invalidate the
+# persistent on-device .stage/.kernel shader cache (a6xx::kChipId is mixed directly at runtime in compiler.cpp).
+IOS_CACHE_HEADERS := include/arcturus-engine/compiler.hpp include/arcturus-engine/kernel.hpp \
+	include/arcturus-engine/render.hpp include/arcturus-engine/texture.hpp
+IOS_CACHE_MESA_SRCS := $(sort $(wildcard tools/mesa/air/* tools/mesa/*.patch))
+IOS_CACHE_BUILD := $(shell (grep -E '^(VERSION|SHA256)=' tools/mk-mesa.sh; \
+	cat src/compiler.cpp $(IOS_CACHE_HEADERS) $(IOS_CACHE_MESA_SRCS)) 2>/dev/null \
 	| (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-24)
 ifneq ($(strip $(IOS_CACHE_BUILD)),)
 IOS_CXXFLAGS += -DARCTURUS_ENGINE_CACHE_BUILD='"$(IOS_CACHE_BUILD)"'

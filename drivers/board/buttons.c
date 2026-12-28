@@ -239,6 +239,8 @@ now_text(char *text, size_t size, uint64_t now)
 	    (unsigned)(seconds / 3600 % 24), (unsigned)(seconds / 60 % 60), (unsigned)(seconds % 60), (unsigned)(micro / 1000));
 }
 
+extern void darwin_backlight_wake_hint(void) __attribute__((weak));
+
 static void
 button_look(struct button *b, bool pressed)
 {
@@ -266,6 +268,9 @@ button_look(struct button *b, bool pressed)
 		b->since = now;
 		b->presses++;
 		printf("buttons: %s PRESSED at %s\n", b->name, when);
+		if (b == &power && darwin_backlight_wake_hint != NULL) {
+			darwin_backlight_wake_hint();
+		}
 	} else {
 		absolutetime_to_nanoseconds(now - b->since, &held);
 		printf("buttons: %s released at %s, after %llu ms\n", b->name, when, held / NSEC_PER_MSEC);
@@ -328,6 +333,9 @@ buttons_woken(bool held)
 	}
 	printf("buttons: power PRESSED to wake the system (released before it was awake)\n");
 	power.presses++;
+	if (darwin_backlight_wake_hint != NULL) {
+		darwin_backlight_wake_hint();
+	}
 	darwin_touch_post(DARWIN_BUTTON_DOWN, power.record, 0, 0);
 	darwin_touch_post(DARWIN_BUTTON_UP, power.record, 0, 0);
 }

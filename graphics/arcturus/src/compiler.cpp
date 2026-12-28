@@ -1605,7 +1605,7 @@ static uint32_t stageCacheGeneration() {
         auto mix = [&](const void* p, size_t n) {
             for (size_t i = 0; i < n; i++) h = (h ^ static_cast<const uint8_t*>(p)[i]) * 16777619u;
         };
-        const uint32_t layout[2] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel))};
+        const uint32_t layout[3] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), a6xx::kChipId};
         mix(kCacheBuild, strlen(kCacheBuild));
         mix(layout, sizeof(layout));
         g = h | 1;

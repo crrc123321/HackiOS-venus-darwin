@@ -627,12 +627,10 @@ echo "/darwin/lib/libdarwin-bluetool.dylib BlueTool" >> $T/etc/inject.conf
 # SpringBoard: the Dynamic Island, round the camera's punch hole (boot-arg island=0: none; src: components/island/inject_island.c)
 echo "/darwin/lib/libdarwin-island.dylib SpringBoard" >> $T/etc/inject.conf
 # SpringBoard: display mode changes that complete, there being no display driver to say so (src:
-# components/brightness/inject_backlight.c)
+# components/brightness/inject_backlight.c). Brightness sliders and Auto-Brightness run natively
+# through Apple's CoreBrightness + AABC via the kernel AppleARMBacklight service (BoardBacklight.cpp)
+# and the virtual ALS HID proxy ({0xff00, 0x04}) — no libdarwin-brightness.dylib injection needed.
 echo "/darwin/lib/libdarwin-backlight.dylib SpringBoard" >> $T/etc/inject.conf
-# The brightness slider (Control Center in SpringBoard, Settings) and Auto-Brightness, to the kernel's
-# hw.backlight; backboardd for CoreBrightness's own side (src: components/brightness/inject_brightness.c). It does
-# nothing where the kernel has no backlight (boot-arg backlight=0).
-echo "/darwin/lib/libdarwin-brightness.dylib SpringBoard backboardd Preferences" >> $T/etc/inject.conf
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 echo "/darwin/lib/libdarwin-capture.dylib cameracaptured" >> $T/etc/inject.conf

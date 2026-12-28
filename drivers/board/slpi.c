@@ -51,7 +51,6 @@ extern const uint8_t *darwin_image_file(const char *dir, const char *name, uint6
 #define ITEM_SMP2P_OURS         430u
 #define ITEM_SMP2P_THEIRS       481u
 #define ITEM_CRASH_REASON       424u
-#define IPCC_SLPI               4u
 #define ITEM_GLINK_DESCRIPTOR   478u
 #define ITEM_GLINK_OUR_QUEUE    479u
 #define ITEM_GLINK_THEIR_QUEUE  480u
@@ -155,6 +154,7 @@ printable(char *to, size_t to_size, const void *from, size_t size)
 #define DARWIN_MMIO_EXACT
 #include "mmio.h"
 #include "ipc.h"
+#include "ipcc.h"
 #include "smem.h"
 #include "smp2p.h"
 #include "cmd_db.h"
@@ -301,13 +301,26 @@ show_crash_reason(void)
 
 static struct {
 	uint32_t glink, smp2p;
+	bool by_interrupt;              /* true when shared IPCC SPI (ipcc.c) delivers SLPI rings */
+	uint32_t seen_glink, seen_smp2p;
 } doorbell;
+
+static void slpi_ipcc_rang(uint32_t signal);
 
 static bool
 doorbells(void)
 {
 	bool heard = false;
 
+	if (doorbell.by_interrupt && !leaving) {
+		uint32_t g = __atomic_load_n(&doorbell.glink, __ATOMIC_ACQUIRE);
+		uint32_t s = __atomic_load_n(&doorbell.smp2p, __ATOMIC_ACQUIRE);
+
+		heard = (g != doorbell.seen_glink || s != doorbell.seen_smp2p);
+		doorbell.seen_glink = g;
+		doorbell.seen_smp2p = s;
+		return heard;
+	}
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -735,6 +748,12 @@ dsp_shutdown(const char *why __unused)
 	need(&ipcc);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_SLPI << 16 | IPCC_SMP2P);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_SLPI << 16 | IPCC_GLINK);
+	if (doorbell.by_interrupt) {
+		if (!leaving) {
+			darwin_ipcc_unlisten(IPCC_SLPI);
+		}
+		doorbell.by_interrupt = false;
+	}
 	doorbells();
 	dsp_started = false;
 	mailbox_send("{class: image, res: load_state, name: slpi, val: off}");
@@ -972,12 +991,17 @@ step_start(void)
 	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_SLPI; i++) {
 		wr(ipcc.base + IPCC_CLEAR, rang);
 	}
+	bzero(&doorbell, sizeof(doorbell));
+	doorbell.by_interrupt = darwin_ipcc_listen(IPCC_SLPI, slpi_ipcc_rang) == 0;
 	wr(ipcc.base + IPCC_ENABLE, IPCC_SLPI << 16 | IPCC_SMP2P);
 	wr(ipcc.base + IPCC_ENABLE, IPCC_SLPI << 16 | IPCC_GLINK);
-	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	if (!rails(384)) {
 		lck_mtx_unlock(&dsp_lock);
+		if (doorbell.by_interrupt) {
+			darwin_ipcc_unlisten(IPCC_SLPI);
+			doorbell.by_interrupt = false;
+		}
 		return false;
 	}
 	rails_asked = true;
@@ -985,6 +1009,10 @@ step_start(void)
 		rails(0);
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
+		if (doorbell.by_interrupt) {
+			darwin_ipcc_unlisten(IPCC_SLPI);
+			doorbell.by_interrupt = false;
+		}
 		tell("slpi: AOP rejected load_state on\n");
 		return false;
 	}
@@ -995,6 +1023,10 @@ step_start(void)
 		rails(0);
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
+		if (doorbell.by_interrupt) {
+			darwin_ipcc_unlisten(IPCC_SLPI);
+			doorbell.by_interrupt = false;
+		}
 		tell("slpi: TZ auth_and_reset failed (%d, %#llx)\n", result, answer);
 		return false;
 	}
@@ -1472,6 +1504,21 @@ link_wake(void)
 	thread_wakeup((event_t)&link_wanted);
 }
 
+/* Shared IPCC SPI callback (IRQ context): record SLPI doorbell and wake link_thread immediately. */
+static void
+slpi_ipcc_rang(uint32_t signal)
+{
+	if (signal == IPCC_GLINK) {
+		__atomic_add_fetch(&doorbell.glink, 1u, __ATOMIC_SEQ_CST);
+	} else if (signal == IPCC_SMP2P) {
+		__atomic_add_fetch(&doorbell.smp2p, 1u, __ATOMIC_SEQ_CST);
+	}
+	if (!leaving) {
+		__atomic_add_fetch(&link_wakes, 1u, __ATOMIC_SEQ_CST);
+		thread_wakeup((event_t)&link_wanted);
+	}
+}
+
 static int
 qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
 {
@@ -1691,6 +1738,9 @@ qrtr_lookup(struct darwin_qrtr_port *port, uint32_t service, uint32_t version, u
 		}
 	}
 	lck_mtx_unlock(&qrtr_lock);
+	if (error == 0) {
+		link_wake();
+	}
 	return error;
 }
 
@@ -1751,7 +1801,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	bool gave_up = false;
 	uint32_t idle_us = 1000;
 	uint64_t last_smp2p_us = 0;
-	uint32_t seen_smp2p = doorbell.smp2p;
+	uint32_t seen_smp2p = __atomic_load_n(&doorbell.smp2p, __ATOMIC_ACQUIRE);
 
 	link_thread_is = current_thread();
 	__atomic_store_n(&link_active_until, now_us() + 200000ull, __ATOMIC_RELEASE);
@@ -1764,8 +1814,9 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		/* Only inspect SMEM SMP2P on an SMP2P doorbell or a 2 s safety heartbeat to keep slpi-link quiet. */
 		uint64_t loop_now = now_us();
-		if (doorbell.smp2p != seen_smp2p || loop_now - last_smp2p_us >= 2000000ull) {
-			seen_smp2p = doorbell.smp2p;
+		uint32_t cur_smp2p = __atomic_load_n(&doorbell.smp2p, __ATOMIC_ACQUIRE);
+		if (cur_smp2p != seen_smp2p || loop_now - last_smp2p_us >= 2000000ull) {
+			seen_smp2p = cur_smp2p;
 			last_smp2p_us = loop_now;
 			if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 				busy = true;
@@ -1813,7 +1864,13 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
-		if (busy) {
+		if (doorbell.by_interrupt) {
+			/*
+			 * Shared IPCC SPI delivers every SLPI GLINK/SMP2P doorbell immediately via slpi_ipcc_rang();
+			 * sleep with a slow safety heartbeat instead of polling IPCC_RECEIVED or spinning 200 ms.
+			 */
+			idle_us = (darwin_display_is_on != NULL && !darwin_display_is_on()) ? 500000u : 200000u;
+		} else if (busy) {
 			__atomic_store_n(&link_active_until, now_us() + 200000ull, __ATOMIC_RELEASE);
 			idle_us = 1000;
 		} else if (now_us() >= __atomic_load_n(&link_active_until, __ATOMIC_ACQUIRE)) {

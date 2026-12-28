@@ -458,28 +458,41 @@ show_crash_reason(void)
 /* ---- the doorbells, and the mailbox to the always-on processor (board/wifi.c, steps 2 and 7) ------ */
 
 #include "ipc.h"                     /* the mailbox's words and the doorbells' registers */
+#include "ipcc.h"                    /* shared IPCC SPI doorbell dispatcher (ipcc_irq=1) */
 
 static struct block aoss = { "mailbox", 0, 0x400 };              /* where: the SoC file's ipc { }, at the start */
-
-#define IPCC_LPASS              3u              /* dt: mboxes of qcom,smp2p-adsp and qcom,glink/adsp */
 
 static struct block ipcc = { "ipcc", 0, 0x1000 };                /* where: the SoC file's ipc { }, at the start */
 
 static struct {
 	uint32_t glink, smp2p, said;
 	uint64_t since;
+	bool by_interrupt;              /* true when GIC SPI (ipcc.c) clears and delivers LPASS rings */
+	uint32_t seen_glink, seen_smp2p;
 } doorbell;
+
+static void adsp_ipcc_rang(uint32_t signal);
 
 /*
  * The audio DSP's rings, counted and cleared. Another's ring (the Wi-Fi DSP's, the always-on
  * processor's) is left for whoever listens for it: IPCC names the same one until it is cleared,
- * so the look ends there.
+ * so the look ends there. When ipcc_irq=1 is active, ipcc.c owns IPCC_RECEIVED/IPCC_CLEAR and
+ * bumps the counters in adsp_ipcc_rang().
  */
 static bool
 doorbells(void)
 {
 	bool heard = false;
 
+	if (doorbell.by_interrupt && !leaving) {
+		uint32_t g = __atomic_load_n(&doorbell.glink, __ATOMIC_ACQUIRE);
+		uint32_t s = __atomic_load_n(&doorbell.smp2p, __ATOMIC_ACQUIRE);
+
+		heard = (g != doorbell.seen_glink || s != doorbell.seen_smp2p);
+		doorbell.seen_glink = g;
+		doorbell.seen_smp2p = s;
+		return heard;
+	}
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -1303,6 +1316,12 @@ dsp_shutdown(const char *why)
 	need(&ipcc);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_GLINK);   /* (both of the two step 7 listened for) */
+	if (doorbell.by_interrupt) {
+		if (!leaving) {
+			darwin_ipcc_unlisten(IPCC_LPASS);
+		}
+		doorbell.by_interrupt = false;
+	}
 	doorbells();
 	dsp_started = false;
 	mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
@@ -1651,12 +1670,17 @@ step_start(void)
 	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
 		put(&ipcc, "heard", IPCC_CLEAR, rang);
 	}
+	bzero(&doorbell, sizeof(doorbell));
+	doorbell.by_interrupt = darwin_ipcc_listen(IPCC_LPASS, adsp_ipcc_rang) == 0;
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
-	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	if (!rails(384)) {
 		lck_mtx_unlock(&dsp_lock);
+		if (doorbell.by_interrupt) {
+			darwin_ipcc_unlisten(IPCC_LPASS);
+			doorbell.by_interrupt = false;
+		}
 		return false;
 	}
 	rails_asked = true;
@@ -1664,6 +1688,10 @@ step_start(void)
 		rails(0);
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
+		if (doorbell.by_interrupt) {
+			darwin_ipcc_unlisten(IPCC_LPASS);
+			doorbell.by_interrupt = false;
+		}
 		return false;
 	}
 	result = scm("to authenticate the audio DSP's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_ADSP, 0, 0,
@@ -1677,6 +1705,10 @@ step_start(void)
 		rails(0);
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
+		if (doorbell.by_interrupt) {
+			darwin_ipcc_unlisten(IPCC_LPASS);
+			doorbell.by_interrupt = false;
+		}
 		return false;
 	}
 	dsp_started = true;
@@ -1690,7 +1722,7 @@ step_start(void)
 			break;
 		}
 		doorbells();
-		spoke = spoke || doorbell.glink + doorbell.smp2p != 0;
+		spoke = spoke || __atomic_load_n(&doorbell.glink, __ATOMIC_ACQUIRE) + __atomic_load_n(&doorbell.smp2p, __ATOMIC_ACQUIRE) != 0;
 		if (dsp_words(&words) && (!have || memcmp(&words, &last, sizeof(words)) != 0)) {
 			char when[64];
 
@@ -2614,6 +2646,9 @@ qrtr_lookup(struct darwin_qrtr_port *port, uint32_t service, uint32_t version, u
 		}
 	}
 	lck_mtx_unlock(&qrtr_lock);
+	if (error == 0) {
+		link_wake();
+	}
 	return error;
 }
 
@@ -3237,6 +3272,21 @@ link_wake(void)
 	thread_wakeup((event_t)&link_wanted);
 }
 
+/* Shared IPCC SPI callback (IRQ context): record the doorbell and wake link_thread immediately. */
+static void
+adsp_ipcc_rang(uint32_t signal)
+{
+	if (signal == IPCC_GLINK) {
+		__atomic_add_fetch(&doorbell.glink, 1u, __ATOMIC_SEQ_CST);
+	} else if (signal == IPCC_SMP2P) {
+		__atomic_add_fetch(&doorbell.smp2p, 1u, __ATOMIC_SEQ_CST);
+	}
+	if (!leaving) {
+		__atomic_add_fetch(&link_wakes, 1u, __ATOMIC_SEQ_CST);
+		thread_wakeup((event_t)&link_wanted);
+	}
+}
+
 static void
 link_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -3245,7 +3295,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	bool gave_up = false;
 	uint32_t idle_us = 1000;
 	uint64_t last_smp2p_us = 0;
-	uint32_t seen_smp2p = doorbell.smp2p;
+	uint32_t seen_smp2p = __atomic_load_n(&doorbell.smp2p, __ATOMIC_ACQUIRE);
 
 	link_thread_is = current_thread();
 	bzero(&last, sizeof(last));
@@ -3260,8 +3310,9 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		/* Only read SMEM SMP2P on an SMP2P doorbell edge or a 2 s safety heartbeat to avoid hot SMEM polling. */
 		uint64_t loop_now = now_us();
-		if (doorbell.smp2p != seen_smp2p || loop_now - last_smp2p_us >= 2000000ull) {
-			seen_smp2p = doorbell.smp2p;
+		uint32_t cur_smp2p = __atomic_load_n(&doorbell.smp2p, __ATOMIC_ACQUIRE);
+		if (cur_smp2p != seen_smp2p || loop_now - last_smp2p_us >= 2000000ull) {
+			seen_smp2p = cur_smp2p;
 			last_smp2p_us = loop_now;
 			if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 				busy = true;
@@ -3319,7 +3370,13 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
-		if (busy) {
+		if (doorbell.by_interrupt) {
+			/*
+			 * Shared IPCC SPI delivers every GLINK/SMP2P doorbell immediately via adsp_ipcc_rang();
+			 * sleep with a slow safety heartbeat instead of polling IPCC_RECEIVED or spinning 200 ms.
+			 */
+			idle_us = (darwin_display_is_on != NULL && !darwin_display_is_on()) ? 500000u : 200000u;
+		} else if (busy) {
 			__atomic_store_n(&link_active_until, now_us() + 200000ull, __ATOMIC_RELEASE);
 			idle_us = 1000;
 		} else if (now_us() >= __atomic_load_n(&link_active_until, __ATOMIC_ACQUIRE)) {

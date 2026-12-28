@@ -204,6 +204,11 @@ static volatile uint32_t ambient_mlx = 300000;  /* the light around, thousandths
 static const char *ambient_source = "virtual";
 static volatile uint32_t shown_level;           /* on the panel now, 0 to 1000 */
 static volatile uint32_t shown_raw;
+static volatile bool native_mode;               /* true once CoreBrightness drives AppleARMBacklight */
+static volatile uint32_t native_raw;            /* panel DBV requested by AppleARMBacklight (0 = dark) */
+static volatile uint32_t native_level;          /* perceptual 0..1000 matching native_raw (for shown/soft) */
+static volatile uint64_t wake_hint_at;          /* mach_absolute_time() of pre-wake hint (power key / tap) */
+static volatile bool display_gated;             /* true while DPU/VSync/DDR/CPU/GPU are parked for screen-off */
 static volatile uint32_t soft_dim = 256;        /* backend soft: what the display driver keeps of a pixel */
 static uint32_t soft_floor = 24;
 static bool broken;                             /* backend dcs: something went wrong, nothing more is written */
@@ -469,6 +474,45 @@ dcs_send(uint32_t raw)
 
 /* ---- the light, followed ------------------------------------------------------------------------- */
 
+extern void DarwinBacklightReady(uint32_t raw_min, uint32_t raw_max, uint32_t initial_level, bool is_dcs)
+    __attribute__((weak));
+extern void DarwinBacklightGone(void) __attribute__((weak));
+
+/* Apply a raw DBV directly (used when CoreBrightness drives AppleARMBacklight in native_mode). */
+static bool
+apply_raw(uint32_t raw, uint32_t level)
+{
+	shown_level = level;
+	switch (profile.backend) {
+	case BL_DCS:
+		if (raw == shown_raw) {
+			break;
+		}
+		if (broken || !dcs_send(raw)) {
+			if (broken && DarwinBacklightGone != NULL) {
+				DarwinBacklightGone();
+			}
+			return false;
+		}
+		shown_raw = raw;
+		break;
+	case BL_SOFT: {
+		uint32_t dim = raw == 0 ? 0 : bl_level_to_dim(level, soft_floor);
+
+		if (dim != soft_dim) {
+			soft_dim = dim;
+			if (soft_redraw != NULL) {
+				soft_redraw();
+			}
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	return true;
+}
+
 /* the light at `level': false when the panel could not be told (then it is to be tried again) */
 static bool
 apply(uint32_t level)
@@ -482,6 +526,9 @@ apply(uint32_t level)
 			break;
 		}
 		if (broken || !dcs_send(raw)) {
+			if (broken && DarwinBacklightGone != NULL) {
+				DarwinBacklightGone();
+			}
 			return false;
 		}
 		shown_raw = raw;
@@ -574,9 +621,17 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(bl_curve_lux(ambient_mlx), auto_offset) : user_level;
 	bool dark = false, refresh_paused = false;
 	uint64_t dark_at = 0, dark_wait_span = 0;
+	uint64_t off_wait_at = 0, off_wait_span = 0;
+	uint64_t wake_zero_at = 0, wake_zero_span = 0;
+	uint64_t wake_hint_span = 0;
+	uint32_t last_nonzero_raw = bl_level_to_raw(user_level, profile.raw_min, profile.raw_max);
+	uint32_t last_nonzero_level = user_level;
 	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
 
 	nanoseconds_to_absolutetime(500ULL * NSEC_PER_MSEC, &dark_wait_span);
+	nanoseconds_to_absolutetime(450ULL * NSEC_PER_MSEC, &off_wait_span);
+	nanoseconds_to_absolutetime(350ULL * NSEC_PER_MSEC, &wake_zero_span);
+	nanoseconds_to_absolutetime(2500ULL * NSEC_PER_MSEC, &wake_hint_span);
 
 	for (;;) {
 		/*
@@ -587,11 +642,34 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		uint32_t seen = pokes, on = power, cap = thermal_cap, lux = ambient_mlx, goal, want;
 		uint32_t curve_lux = bl_curve_lux(lux);
 		bool by_hand = automatic == 0;
+		bool is_native = __atomic_load_n(&native_mode, __ATOMIC_ACQUIRE);
 
 		want = by_hand ? user_level : bl_auto_target(curve_lux, auto_offset);
 		if (on == 0) {
-			/* Smoothly fade OLED brightness down to 0 over ~220 ms before cutting to dark. */
-			if (!dark && !broken && now > (12u << 10)) {
+			wake_zero_at = 0;
+			if (is_native) {
+				uint32_t nraw = __atomic_load_n(&native_raw, __ATOMIC_ACQUIRE);
+				uint32_t nlvl = __atomic_load_n(&native_level, __ATOMIC_ACQUIRE);
+				uint64_t tnow = mach_absolute_time();
+
+				if (off_wait_at == 0) {
+					off_wait_at = tnow;
+				}
+				/* Follow CoreBrightness's own screen-off fade down to 0 (bounded by 450 ms). */
+				if (!dark && !broken && nraw > 0 && (tnow - off_wait_at) < off_wait_span) {
+					if (nraw < shown_raw || shown_raw == 0) {
+						(void)apply_raw(nraw, nlvl);
+					}
+					assert_wait_timeout(&poke, THREAD_UNINT, FADE_TICK_MS, NSEC_PER_MSEC);
+					if (pokes != seen) {
+						clear_wait(current_thread(), THREAD_AWAKENED);
+						continue;
+					}
+					thread_block(THREAD_CONTINUE_NULL);
+					continue;
+				}
+			} else if (!dark && !broken && now > (12u << 10)) {
+				/* Legacy non-native path: smoothly fade OLED brightness down over ~220 ms. */
 				uint32_t step = (now + 4) / 5;
 				if (step < (12u << 10)) {
 					step = 12u << 10;
@@ -614,9 +692,22 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 				}
 			}
 			behind = true;
-			if (dark && !refresh_paused) {
-				uint64_t elapsed = mach_absolute_time() - dark_at;
+			uint64_t hint_at = __atomic_load_n(&wake_hint_at, __ATOMIC_ACQUIRE);
+			uint64_t tnow_off = mach_absolute_time();
+			bool hint_active = (hint_at != 0 && (tnow_off - hint_at) < wake_hint_span);
+			if (hint_active) {
+				/*
+				 * A wake input (power key / tap-to-wake) arrived while the panel was dark:
+				 * keep VSync/GPU/DDR/CPU awake briefly so WindowServer flips the first lock
+				 * screen frame in 8 ms instead of hitting a 1 s frame-ready timeout before
+				 * SpringBoard calls ActiveOn. If power stays 0 after 2.5 s, re-sleep cleanly.
+				 */
+				refresh_paused = false;
+			}
+			if (dark && !refresh_paused && !hint_active) {
+				uint64_t elapsed = tnow_off - dark_at;
 				if (elapsed >= dark_wait_span) {
+					__atomic_store_n(&wake_hint_at, 0ULL, __ATOMIC_RELEASE);
 					if (darwin_display_autorefresh_set != NULL) {
 						darwin_display_autorefresh_set(false);
 					}
@@ -632,11 +723,21 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 					if (darwin_gpu_display_power != NULL) {
 						darwin_gpu_display_power(false);
 					}
+					__atomic_store_n(&display_gated, true, __ATOMIC_RELEASE);
 					refresh_paused = true;
 				}
 			}
-			if (dark && !refresh_paused) {
-				uint64_t elapsed = mach_absolute_time() - dark_at;
+			if (dark && hint_active) {
+				uint64_t remain_ns = 0;
+				uint64_t elapsed = tnow_off - hint_at;
+				absolutetime_to_nanoseconds(elapsed < wake_hint_span ? wake_hint_span - elapsed : 0, &remain_ns);
+				uint32_t wait_ms = (uint32_t)((remain_ns + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
+				if (wait_ms < 20) {
+					wait_ms = 20;
+				}
+				assert_wait_timeout(&poke, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+			} else if (dark && !refresh_paused) {
+				uint64_t elapsed = tnow_off - dark_at;
 				uint64_t remain_ns = 0;
 				absolutetime_to_nanoseconds(elapsed < dark_wait_span ? dark_wait_span - elapsed : 0, &remain_ns);
 				uint32_t wait_ms = (uint32_t)((remain_ns + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
@@ -659,11 +760,71 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		bool waking = dark;
 		dark = false;
 		dark_at = 0;
+		off_wait_at = 0;
+		__atomic_store_n(&wake_hint_at, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&display_gated, false, __ATOMIC_RELEASE);
 		if (refresh_paused) {
 			if (darwin_display_autorefresh_set != NULL) {
 				darwin_display_autorefresh_set(true);
 			}
 			refresh_paused = false;
+		}
+
+		if (is_native) {
+			/*
+			 * Native CoreBrightness path: CoreBrightness drives 60-120 Hz fades, perceptual
+			 * curves, and AABC directly via AppleARMBacklight. Apply each update immediately
+			 * with zero extra kernel ramp lag, still respecting thermal_cap.
+			 */
+			uint32_t nraw = __atomic_load_n(&native_raw, __ATOMIC_ACQUIRE);
+			uint32_t nlvl = __atomic_load_n(&native_level, __ATOMIC_ACQUIRE);
+			bool waiting_wake_ramp = false;
+
+			if (nraw > 0) {
+				wake_zero_at = 0;
+				last_nonzero_raw = nraw;
+				last_nonzero_level = nlvl;
+			} else {
+				uint64_t tnow = mach_absolute_time();
+				if (wake_zero_at == 0) {
+					wake_zero_at = tnow;
+				}
+				if ((tnow - wake_zero_at) < wake_zero_span) {
+					/* Wait briefly for CoreBrightness's wake fade-in to start. */
+					waiting_wake_ramp = true;
+				} else if (last_nonzero_raw > 0) {
+					/* Safety net: never stay stuck dark if CoreBrightness skipped a wake ramp. */
+					nraw = last_nonzero_raw;
+					nlvl = last_nonzero_level;
+				}
+			}
+
+			if (!waiting_wake_ramp) {
+				if (cap < BL_LEVEL_MAX && nraw > 0) {
+					uint32_t cap_raw = bl_level_to_raw(cap, profile.raw_min, profile.raw_max);
+					if (nraw > cap_raw) {
+						nraw = cap_raw;
+					}
+					if (nlvl > cap) {
+						nlvl = cap;
+					}
+				}
+				now = nlvl << 10;
+				behind = !apply_raw(nraw, nlvl);
+			}
+			if (waiting_wake_ramp) {
+				assert_wait_timeout(&poke, THREAD_UNINT, FADE_TICK_MS, NSEC_PER_MSEC);
+			} else if (!behind || broken) {
+				assert_wait(&poke, THREAD_UNINT);
+			} else {
+				assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
+			}
+			if (pokes != seen) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				continue;
+			}
+			thread_block(THREAD_CONTINUE_NULL);
+			continue;
 		}
 
 		if (by_hand) {
@@ -757,6 +918,55 @@ darwin_backlight_set_cap(uint32_t level)
 	}
 }
 
+/*
+ * Pre-wake hint from power key, tap-to-wake, or CoreBrightness while power == 0:
+ * immediately re-arms VSync, DPU autorefresh, GPU, DDR, and CPU so backboardd flips the first
+ * lock-screen frame in 8 ms instead of stalling on a 1 s frame-ready timeout before ActiveOn.
+ */
+void darwin_backlight_wake_hint(void);
+void
+darwin_backlight_wake_hint(void)
+{
+	if (__atomic_load_n(&power, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	/* Only wake once when subsystems are actually parked for screen-off (never during fade-out). */
+	if (!__atomic_exchange_n(&display_gated, false, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	__atomic_store_n(&wake_hint_at, mach_absolute_time(), __ATOMIC_RELEASE);
+	if (darwin_ddr_display_power != NULL) {
+		darwin_ddr_display_power(true);
+	}
+	if (darwin_cpufreq_display_power != NULL) {
+		darwin_cpufreq_display_power(true);
+	}
+	if (darwin_gpu_display_power != NULL) {
+		darwin_gpu_display_power(true);
+	}
+	if (darwin_display_autorefresh_set != NULL) {
+		darwin_display_autorefresh_set(true);
+	}
+	if (darwin_fb_display_power != NULL) {
+		darwin_fb_display_power(true);
+	}
+	bl_poke();
+}
+
+/* Called by AppleARMBacklight::setProperties() when CoreBrightness commits brightness-nits. */
+void darwin_backlight_set_native(uint32_t raw, uint32_t level);
+void
+darwin_backlight_set_native(uint32_t raw, uint32_t level)
+{
+	if (level > BL_LEVEL_MAX) {
+		level = BL_LEVEL_MAX;
+	}
+	__atomic_store_n(&native_raw, raw, __ATOMIC_RELEASE);
+	__atomic_store_n(&native_level, level, __ATOMIC_RELEASE);
+	__atomic_store_n(&native_mode, true, __ATOMIC_RELEASE);
+	bl_poke();
+}
+
 /* a light sensor's reading */
 void
 darwin_als_report(uint32_t millilux, const char *source)
@@ -804,6 +1014,8 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		__atomic_store_n(&power, next_power, __ATOMIC_RELEASE);
 		if (now_on != was_on) {
 			if (now_on) {
+				__atomic_store_n(&wake_hint_at, 0ULL, __ATOMIC_RELEASE);
+				__atomic_store_n(&display_gated, false, __ATOMIC_RELEASE);
 				/* Wake memory, CPU, GPU, display scanout, VSync, touch and sensors immediately on screen-on. */
 				if (darwin_ddr_display_power != NULL) {
 					darwin_ddr_display_power(true);
@@ -828,6 +1040,7 @@ sysctl_level SYSCTL_HANDLER_ARGS
 				}
 			} else {
 				/* Touch and SLPI high-rate sensors gate immediately; VSync/DDR/CPU/GPU sleep after dark fade. */
+				__atomic_store_n(&wake_hint_at, 0ULL, __ATOMIC_RELEASE);
 				if (darwin_touch_display_power != NULL) {
 					darwin_touch_display_power(false);
 				}
@@ -910,6 +1123,9 @@ darwin_backlight_init(void)
 	if (kernel_thread_start(bl_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "backlight");
 		thread_deallocate(thread);
+	}
+	if (DarwinBacklightReady != NULL) {
+		DarwinBacklightReady(profile.raw_min, profile.raw_max, user_level, profile.backend == BL_DCS);
 	}
 }
 

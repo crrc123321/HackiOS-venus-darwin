@@ -56,3 +56,9 @@ config IOKIT_VIDEO_PARAVIRT
 	help
 	  AppleVideoToolboxParavirtualizationDriver: bridges Apple's stock VideoToolbox paravirtualization decoder
 	  client directly to SM8350 VPU 2.0 (BoardVideoParavirt.cpp, published by board/video.c).
+
+config IOKIT_BACKLIGHT
+	def_bool BACKLIGHT
+	help
+	  AppleARMBacklight: bridges Apple's stock CoreBrightness and BrightnessControl directly to the board's
+	  backlight driver (BoardBacklight.cpp, published by board/backlight.c).

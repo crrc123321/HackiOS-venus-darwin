@@ -19,6 +19,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <sys/errno.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -48,6 +49,16 @@ setNumberProperty(IOService *service, const char *key, uint64_t value)
 	if (number != nullptr) {
 		service->setProperty(key, number);
 		number->release();
+	}
+}
+
+static void
+setDataU32Property(IOService *service, const char *key, uint32_t value)
+{
+	OSData *data = OSData::withBytes(&value, sizeof(value));
+	if (data != nullptr) {
+		service->setProperty(key, data);
+		data->release();
 	}
 }
 
@@ -293,9 +304,16 @@ AppleSPUTimesync::start(IOService *provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	OSDictionary *timesync = OSDictionary::withCapacity(2);
+	/*
+	 * SpringBoardFoundation's -[SBWakeLogger _lock_wakeDidBegin:] reads "ap", "ap-cont", "spu",
+	 * and "calendar" from this dictionary on every screen wake and passes each straight to
+	 * CFNumberGetValue() without a NULL check — all four 64-bit entries must be present.
+	 */
+	OSDictionary *timesync = OSDictionary::withCapacity(4);
 	OSNumber *spu = OSNumber::withNumber((uint64_t)0, 64);
 	OSNumber *ap = OSNumber::withNumber((uint64_t)0, 64);
+	OSNumber *ap_cont = OSNumber::withNumber((uint64_t)0, 64);
+	OSNumber *calendar = OSNumber::withNumber((uint64_t)0, 64);
 	if (timesync != nullptr) {
 		if (spu != nullptr) {
 			timesync->setObject("spu", spu);
@@ -303,11 +321,19 @@ AppleSPUTimesync::start(IOService *provider)
 		if (ap != nullptr) {
 			timesync->setObject("ap", ap);
 		}
+		if (ap_cont != nullptr) {
+			timesync->setObject("ap-cont", ap_cont);
+		}
+		if (calendar != nullptr) {
+			timesync->setObject("calendar", calendar);
+		}
 		setProperty("timesync", timesync);
 		timesync->release();
 	}
 	if (spu != nullptr) spu->release();
 	if (ap != nullptr) ap->release();
+	if (ap_cont != nullptr) ap_cont->release();
+	if (calendar != nullptr) calendar->release();
 	registerService(kIOServiceSynchronous);
 	return true;
 }
@@ -333,6 +359,15 @@ setSPUProviderProperties(IOService *service, uint32_t usage_page, uint32_t usage
 	setNumberProperty(service, "QueueSize", 0x4000);
 	setNumberProperty(service, "PrimaryUsagePage", usage_page ? usage_page : 0x20);
 	setNumberProperty(service, "PrimaryUsage", usage ? usage : 0x8a);
+	if (usage_page == 0xff00 && usage == 0x04) {
+		/* Front-facing clear ALS metadata read by CoreBrightness CBALSNode / AABC::open. */
+		setNumberProperty(service, "ALSSensorType", 0);
+		setNumberProperty(service, "Placement", 1);
+		setNumberProperty(service, "Orientation", 1);
+		setNumberProperty(service, "SensorLocation", 0);
+		setDataU32Property(service, "use-prox-for-occlusion", 0);
+		setDataU32Property(service, "supports-float-lux", 0);
+	}
 	service->setProperty("IOUserClientClass", "AppleSPUHIDDeviceUserClient");
 
 	OSDictionary *plugins = OSDictionary::withCapacity(4);

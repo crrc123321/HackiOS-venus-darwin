@@ -202,6 +202,9 @@ void loader_return(void) { }
 #define KERNEL 1
 #define DARWIN_MMIO_TEST 1
 #include "board/board.c"
+#include "board/ipcc.c"
+#undef CLIENTS
+#undef DARWIN_MMIO_EXACT
 #define get wifi_get
 #include "board/wifi.c"
 #undef get

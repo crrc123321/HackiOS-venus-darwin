@@ -314,7 +314,6 @@ pub fn doctor_check(repo_root: &Path) -> Vec<(&'static str, bool)> {
         ("graphics/arcturus/runtime/ArcturusEngineCA.m", "graphics/arcturus/runtime/ArcturusEngineCA.m"),
         ("graphics/arcturus/src/compiler.cpp", "graphics/arcturus/src/compiler.cpp"),
         ("darwin/userland/arcturus.sh", "darwin/userland/arcturus.sh"),
-        ("darwin/userland/inject_shader_hud.m", "darwin/userland/inject_shader_hud.m"),
     ];
     checks
         .into_iter()

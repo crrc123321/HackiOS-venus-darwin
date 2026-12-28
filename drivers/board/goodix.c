@@ -1554,6 +1554,7 @@ any_touch_down(void)
 #define TOUCH_IRQ_IDLE_MS       250u
 
 static volatile bool touch_panel_off;
+extern void darwin_backlight_wake_hint(void) __attribute__((weak));
 
 void
 darwin_touch_display_power(bool on)
@@ -1649,6 +1650,10 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			hot = 100000 / fast_us;         /* (looked at quickly for 100 ms after a report: the chip's own pace) */
 			if (!chip_look()) {
 				break;
+			}
+			if (__atomic_load_n(&touch_panel_off, __ATOMIC_ACQUIRE) && any_touch_down() &&
+			    darwin_backlight_wake_hint != NULL) {
+				darwin_backlight_wake_hint();
 			}
 			read_at = micros_now();
 			reads++;

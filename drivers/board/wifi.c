@@ -159,6 +159,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -666,6 +667,7 @@ step_smem(void)
  * the always-on processor has taken it when the length reads zero.
  */
 #include "ipc.h"                     /* the mailbox's words and the doorbells' registers */
+#include "ipcc.h"                    /* shared IPCC SPI doorbell dispatcher (ipcc_irq=1) */
 
 static struct block aoss = { "mailbox", 0, 0x400 };              /* where: the SoC file's ipc { }, at the start */
 
@@ -675,7 +677,6 @@ static struct block aoss = { "mailbox", 0, 0x400 };              /* where: the S
  * or GLINK, 2 SMP2P (dt: the mboxes of power-controller@c300000, qcom,smp2p-wpss, glink wpss).
  */
 static struct block ipcc = { "ipcc", 0, 0x1000 };                /* where: the SoC file's ipc { }, at the start */
-#define IPCC_WPSS               24u
 
 static bool
 step_mailbox(void)
@@ -1177,18 +1178,26 @@ static struct {
 	uint32_t glink, smp2p;                  /* the DSP's rings heard, by kind */
 	uint32_t said;                          /* how many have been written to the log */
 	uint64_t since;
+	bool by_interrupt;                      /* true when shared IPCC SPI (ipcc.c) delivers WPSS rings */
 } doorbell;
+
+static void wifi_ipcc_rang(uint32_t signal);
+static volatile bool link_wanted, link_runs;
+static volatile uint32_t link_wakes;
 
 /*
  * Who has rung us (see the end of this file for what IPCC is seen to do): each pending ring of the
  * Wi-Fi DSP's is read and told that it has been heard, which is what an interrupt handler would do
  * before anything else. Another's ring (the modem's, the audio DSP's) is left for whoever listens
  * for it, as board/adsp.c and board/mpss.c leave this one's: IPCC names the same one until it is
- * cleared, so the look ends there. The first few are written to the log.
+ * cleared, so the look ends there. When ipcc_irq=1 is active, ipcc.c owns IPCC_RECEIVED/IPCC_CLEAR.
  */
 static void
 doorbells(void)
 {
+	if (doorbell.by_interrupt && !leaving) {
+		return;
+	}
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -1532,6 +1541,12 @@ dsp_shutdown(const char *why)
 	}
 	printf("wifi: %u: THE WI-FI DSP IS SHUT DOWN\n", step);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_WPSS << 16 | IPCC_SMP2P);     /* (as the boot chain left it) */
+	if (doorbell.by_interrupt) {
+		if (!leaving) {
+			darwin_ipcc_unlisten(IPCC_WPSS);
+		}
+		doorbell.by_interrupt = false;
+	}
 	doorbells();
 	dsp_started = false;
 	mailbox_send("{class: image, res: load_state, name: wpss, val: off}");
@@ -1891,12 +1906,17 @@ step_start(void)
 	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_WPSS; i++) {
 		put(&ipcc, "heard", IPCC_CLEAR, rang);
 	}
+	bzero(&doorbell, sizeof(doorbell));
+	doorbell.by_interrupt = darwin_ipcc_listen(IPCC_WPSS, wifi_ipcc_rang) == 0;
 	/* (the boot chain listens for the DSP's GLINK ring and no other: without this an SMP2P ring leaves no trace) */
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_WPSS << 16 | IPCC_SMP2P);
-	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	if (!mailbox_send("{class: image, res: load_state, name: wpss, val: on}")) {
 		lck_mtx_unlock(&dsp_lock);
+		if (doorbell.by_interrupt) {
+			darwin_ipcc_unlisten(IPCC_WPSS);
+			doorbell.by_interrupt = false;
+		}
 		return false;
 	}
 	result = scm("to authenticate the Wi-Fi DSP's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_WPSS, 0, 0,
@@ -1907,6 +1927,10 @@ step_start(void)
 		printf("wifi: %u: TRUSTZONE DOES NOT START THE DSP: the call returns %d, its answer is %#llx\n", step, result, answer);
 		mailbox_send("{class: image, res: load_state, name: wpss, val: off}");
 		lck_mtx_unlock(&dsp_lock);
+		if (doorbell.by_interrupt) {
+			darwin_ipcc_unlisten(IPCC_WPSS);
+			doorbell.by_interrupt = false;
+		}
 		return false;
 	}
 	dsp_started = true;
@@ -1921,7 +1945,7 @@ step_start(void)
 			break;
 		}
 		doorbells();
-		spoke = spoke || doorbell.glink + doorbell.smp2p != 0;
+		spoke = spoke || __atomic_load_n(&doorbell.glink, __ATOMIC_ACQUIRE) + __atomic_load_n(&doorbell.smp2p, __ATOMIC_ACQUIRE) != 0;
 		if (dsp_words(&words) && (!have || memcmp(&words, &last, sizeof(words)) != 0)) {
 			char when[64];
 
@@ -2759,6 +2783,10 @@ qrtr_lookup(struct darwin_qrtr_port *port, uint32_t service, uint32_t version, u
 		}
 	}
 	lck_mtx_unlock(&qrtr_lock);
+	if (error == 0) {
+		__atomic_add_fetch(&link_wakes, 1u, __ATOMIC_SEQ_CST);
+		thread_wakeup((event_t)&link_wanted);
+	}
 	return error;
 }
 
@@ -2789,16 +2817,38 @@ static const struct darwin_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr
 
 /* ---- the link's thread -------------------------------------------------------------------------------- */
 
-static volatile bool link_wanted, link_runs;
+/* Shared IPCC SPI callback (IRQ context): record WPSS doorbell and wake link_thread immediately. */
+static void
+wifi_ipcc_rang(uint32_t signal)
+{
+	if (signal == IPCC_GLINK) {
+		__atomic_add_fetch(&doorbell.glink, 1u, __ATOMIC_SEQ_CST);
+	} else if (signal == IPCC_SMP2P) {
+		__atomic_add_fetch(&doorbell.smp2p, 1u, __ATOMIC_SEQ_CST);
+	}
+	if (!leaving) {
+		__atomic_add_fetch(&link_wakes, 1u, __ATOMIC_SEQ_CST);
+		thread_wakeup((event_t)&link_wanted);
+	}
+}
+
 /*
- * Until the DSP may have said something. Nothing tells us today, so: a millisecond. This is the
- * one function to change when the doorbells' interrupt can be taken (the end of this file): it
- * then blocks until the handler has seen a ring of the DSP's.
+ * Wait until the DSP may have said something: with ipcc_irq=1, block until wifi_ipcc_rang() wakes
+ * us (with a 200 ms safety timeout); otherwise poll once a millisecond as before.
  */
 static void
-link_wait(void)
+link_wait(uint32_t seen_wake)
 {
-	sleep_us(1000);
+	if (!doorbell.by_interrupt) {
+		sleep_us(1000);
+		return;
+	}
+	assert_wait_timeout((event_t)&link_wanted, THREAD_UNINT, 200000u, NSEC_PER_USEC);
+	if (!link_wanted || __atomic_load_n(&link_wakes, __ATOMIC_ACQUIRE) != seen_wake) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
 }
 
 /* Everything the DSP says once it runs: its SMP2P item, its queue, and from that the datagrams, handed on from here. */
@@ -2812,7 +2862,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
-		link_wait();
+		uint32_t seen_wake = __atomic_load_n(&link_wakes, __ATOMIC_ACQUIRE);
+
 		doorbells();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 			last = words;
@@ -2846,6 +2897,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
+		link_wait(seen_wake);
 	}
 	/* This thread's handle is no longer one once it ends: a new thread at the same address must not be taken for it (qrtr_close()). */
 	link_thread_is = NULL;
@@ -2861,6 +2913,8 @@ link_stop(void)
 
 	/* (first: a send that waits for an intent of the DSP's returns at once, and the thread finds nothing more to read) */
 	link_wanted = false;
+	__atomic_add_fetch(&link_wakes, 1u, __ATOMIC_SEQ_CST);
+	thread_wakeup((event_t)&link_wanted);
 	lck_mtx_lock(&glink_lock);
 	glink.stopping = true;
 	glink.up = glink.open = false;

@@ -1068,6 +1068,10 @@ class Generate(Sandbox):
         self.assertEqual(self.problems(), '')
         self.assertIn('.ipc = { .aoss = 0x0c300000, .ipcc = 0x00408000, .smem = 0x80900000, .smem_size = 0x200000, '
                       '.smem_lock = 0x01f43000 },', boards.table_text(*boards.load()))
+        # optional IPCC shared SPI number
+        self.soc('smem-lock = <0x1f43000>;\n', 'smem-lock = <0x1f43000>;\n\t\tipcc-interrupt = <229>;\n')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.smem_lock = 0x01f43000, .ipcc_interrupt = 229 },', boards.table_text(*boards.load()))
         # all of it or none: a mailbox without the memory is no way to anybody
         self.soc('smem-lock = <0x1f43000>;\n', '')
         self.assertIn('"smem-lock" is missing', self.problems())
@@ -1101,11 +1105,11 @@ class Generate(Sandbox):
             reserved-memory { smem_mem: memory@80900000 { reg = <0 0x80900000 0 0x200000>; no-map; }; };
             smem { compatible = "qcom,smem"; memory-region = <&smem_mem>; hwlocks = <&tcsr_mutex 3>; };
             soc {
-                ipcc: mailbox@408000 { compatible = "qcom,sc7280-ipcc", "qcom,ipcc"; reg = <0 0x00408000 0 0x1000>; };
+                ipcc: mailbox@408000 { compatible = "qcom,sc7280-ipcc", "qcom,ipcc"; reg = <0 0x00408000 0 0x1000>; interrupts = <0 229 4>; };
                 tcsr_mutex: hwlock@1f40000 { compatible = "qcom,tcsr-mutex"; reg = <0 0x01f40000 0 0x20000>; };
                 aoss_qmp: power-management@c300000 { compatible = "qcom,sc7280-aoss-qmp", "qcom,aoss-qmp"; reg = <0 0x0c300000 0 0x400>; };
             }; };'''
-        self.assertEqual(devicetree.from_dts(linux)[0]['ipc'], expected)
+        self.assertEqual(devicetree.from_dts(linux)[0]['ipc'], {**expected, 'ipcc_interrupt': 229})
         # half of it: said, and the section left out
         soc, board, notes = devicetree.from_dts('/ { soc { m@408000 { compatible = "qcom,ipcc"; reg = <0x408000 0x1000>; }; }; };')
         self.assertNotIn('ipc', soc)

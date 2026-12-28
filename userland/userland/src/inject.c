@@ -856,6 +856,7 @@ struct service {
 	IOHIDEventRef last;             /* the last event sent (the orientation's, the light's, the proximity's), for copyEvent */
 	volatile int detection_mode;    /* the proximity sensor's "DetectionMode" (0 off; 1..5 on), -1 before any */
 	volatile int modes;             /* how many times it was set */
+	volatile bool als_continuous;   /* CoreBrightness "IOHIDALSContinuousMode" enabled on ALS */
 	uint64_t registry_id;           /* virtual service's HID registry ID, bound to kernel AppleSPUHIDDriver */
 };
 
@@ -916,6 +917,13 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 
 		CFNumberGetValue(value, kCFNumberIntType, &interval);
 		((struct service *)refcon)->report_interval = interval;
+		((struct service *)refcon)->asked++;
+	}
+	if (key != NULL && value != NULL && CFEqual(key, CFSTR("IOHIDALSContinuousMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
+		int cont = 0;
+
+		CFNumberGetValue(value, kCFNumberIntType, &cont);
+		((struct service *)refcon)->als_continuous = cont != 0;
 		((struct service *)refcon)->asked++;
 	}
 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("TouchDetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
@@ -1004,7 +1012,13 @@ static uint64_t last_hid_registry_id;
 static bool
 is_spu_service(int page, int usage)
 {
-	return page == 0xff0c || (page == 0x20 && usage == 0x8a);
+	/*
+	 * Expose a backing AppleSPUHIDDriver IOService for SPU motion channels ({0xff0c, *}),
+	 * device orientation ({0x20, 0x8a}), and the front ambient light sensor ({0xff00, 0x04})
+	 * so CoreMotion, CoreBrightness (CBABModuleiOS / AABC::open), and MobileGestalt
+	 * ("ambient-light-sensor") resolve the service natively via IORegistry.
+	 */
+	return page == 0xff0c || (page == 0x20 && usage == 0x8a) || (page == 0xff00 && usage == 0x04);
 }
 
 static uint64_t
@@ -1309,6 +1323,7 @@ static struct {
 	uint32_t flat_ticks;            /* how long the phone has lain flat since */
 	uint32_t light_seen, proximity_seen;    /* the kernel's counts last taken */
 	int light_asked_seen;           /* the light service's "asked" when it was last answered */
+	uint64_t light_last_us;         /* last timestamp (us) an ALS report was dispatched */
 	int near;                       /* the proximity last sent: 1 near, 0 far, -1 none yet */
 	int modes_seen;                 /* the proximity service's "modes" when it was last answered */
 	uint32_t lux;                   /* the last light, in lux */
@@ -1386,19 +1401,50 @@ keep_last(struct service *ours, IOHIDEventRef event)
 	ours->last = event;
 }
 
-/* The light: each new reading, and again once a second while a client asks for reports. */
+static uint64_t
+spu_ticks_to_ns(uint64_t ticks)
+{
+	static mach_timebase_info_data_t base;
+
+	if (base.denom == 0) {
+		mach_timebase_info(&base);
+	}
+	return ticks * base.numer / base.denom;
+}
+
+/* The light: each new reading, when a client sets ReportInterval, and periodically while requested. */
 static void
 motion_light(const struct darwin_motion_ring *r)
 {
 	uint32_t count = r->count[3];
-	bool client_asked;
+	bool client_asked, periodic = false;
+	uint64_t now_ticks = mach_absolute_time();
+	uint64_t now_us = spu_ticks_to_ns(now_ticks) / 1000;
+	long long interval;
 	IOHIDEventRef event;
 
-	if (motion.light == NULL) {
+	if (motion.light == NULL || motion.light_ours == NULL) {
 		return;
 	}
-	client_asked = motion.light_ours->asked != motion.light_asked_seen && motion.light_ours->report_interval > 0;
-	if (count == motion.light_seen && !client_asked) {
+	interval = motion.light_ours->report_interval;
+	bool streaming = motion.light_ours->als_continuous || (interval > 0 && interval < 0xffffffffLL);
+	client_asked = motion.light_ours->asked != motion.light_asked_seen && streaming;
+	if (count > 0 && streaming) {
+		/*
+		 * SLPI TMD3719ALSPRX is an on-change sensor; AABC's spike filter expects continuous
+		 * periodic samples (200-500 ms) to confirm a steady lux change without stalling.
+		 */
+		uint64_t period_us = (interval > 0 && interval < 0xffffffffLL) ? (uint64_t)interval : 250000ULL;
+		if (period_us < 200000ULL) {
+			period_us = 200000ULL;
+		} else if (period_us > 500000ULL) {
+			period_us = 500000ULL;
+		}
+		if (motion.light_last_us == 0 || now_us >= motion.light_last_us + period_us) {
+			periodic = true;
+		}
+	}
+	if (count == motion.light_seen && !client_asked && !periodic) {
 		return;
 	}
 	if (count != motion.light_seen) {
@@ -1414,7 +1460,8 @@ motion_light(const struct darwin_motion_ring *r)
 		return;
 	}
 	motion.light_asked_seen = motion.light_ours->asked;
-	event = IOHIDEventCreateAmbientLightSensorEvent(NULL, mach_absolute_time(), motion.lux, 0);
+	motion.light_last_us = now_us;
+	event = IOHIDEventCreateAmbientLightSensorEvent(NULL, now_ticks, motion.lux, 0);
 	if (event != NULL) {
 		IOHIDVirtualServiceClientDispatchEvent(motion.light, event);
 		keep_last(motion.light_ours, event);
@@ -1527,17 +1574,6 @@ static bool
 spu_channel_active(const struct service *ours)
 {
 	return ours != NULL && ours->report_interval > 0 && ours->report_interval < 0xffffffffLL;
-}
-
-static uint64_t
-spu_ticks_to_ns(uint64_t ticks)
-{
-	static mach_timebase_info_data_t base;
-
-	if (base.denom == 0) {
-		mach_timebase_info(&base);
-	}
-	return ticks * base.numer / base.denom;
 }
 
 static void
@@ -1840,14 +1876,27 @@ ssc_motion_start(IOHIDEventSystemClientRef client)
 	    NULL, &motion.orientation_ours);
 	{
 		/*
-		 * The light sensor, {0xff00, 4}: CoreBrightness's ALS manager and locationd read it (the panel's automatic
-		 * brightness itself is the kernel's, which has every reading: darwin_backlight.c); a sensor of no colour
-		 * channels (ALSSensorType 0). The proximity sensor, {0xff00, 8}: backboardd takes the one at the top of the
-		 * display (Placement 1) and switches it with "DetectionMode", 0 off.
+		 * The light sensor, {0xff00, 4}: front-facing clear ALS (ALSSensorType 0, Placement 1, Orientation 1)
+		 * consumed natively by CoreBrightness (CBALSNode / CBABModuleiOS / AABC) and locationd.
+		 * The proximity sensor, {0xff00, 8}: backboardd takes the one at the top of the display (Placement 1)
+		 * and switches it with "DetectionMode", 0 off.
 		 */
-		const void *als_keys[] = { CFSTR("ALSSensorType") }, *prox_keys[] = { CFSTR("Placement") };
-		const void *als_values[] = { number(0) }, *prox_values[] = { number(1) };
-		CFDictionaryRef als_extra = CFDictionaryCreate(NULL, als_keys, als_values, 1, &kCFTypeDictionaryKeyCallBacks,
+		const void *als_keys[] = {
+			CFSTR("ALSSensorType"), CFSTR("Placement"), CFSTR("Orientation"), CFSTR("SensorLocation"),
+			CFSTR("ALSSensorMin"), CFSTR("ALSSensorMax"),
+			CFSTR("ALSFastIntegrationTime"), CFSTR("ALSSuperFastIntegrationTime"), CFSTR("ALSSlowIntegrationTime"),
+			CFSTR("FastModeReportInterval"), CFSTR("SuperFastModeReportInterval"), CFSTR("SlowModeReportInterval"),
+		};
+		const void *als_values[] = {
+			number(0), number(1), number(1), number(0),
+			number(0), number(100000),
+			number(100000), number(100000), number(200000),
+			number(150000), number(100000), number(500000),
+		};
+		const void *prox_keys[] = { CFSTR("Placement") };
+		const void *prox_values[] = { number(1) };
+		CFDictionaryRef als_extra = CFDictionaryCreate(NULL, als_keys, als_values,
+		    (CFIndex)(sizeof(als_keys) / sizeof(als_keys[0])), &kCFTypeDictionaryKeyCallBacks,
 		    &kCFTypeDictionaryValueCallBacks);
 		CFDictionaryRef prox_extra = CFDictionaryCreate(NULL, prox_keys, prox_values, 1, &kCFTypeDictionaryKeyCallBacks,
 		    &kCFTypeDictionaryValueCallBacks);

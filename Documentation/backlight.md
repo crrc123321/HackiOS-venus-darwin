@@ -1,10 +1,23 @@
 # Brightness and Auto-Brightness
 
 The panel's brightness and automatic brightness, for any device. Kernel: `drivers/board/backlight.c`
-(`bsd/dev/board/backlight.c`, the arithmetic in `bsd/dev/board/backlight_core.h`). Darwin side:
-`components/brightness/inject_brightness.c` (`libdarwin-brightness.dylib`).
+(`bsd/dev/board/backlight.c`, the arithmetic in `bsd/dev/board/backlight_core.h`) and the native IOKit
+service `drivers/iokit/BoardBacklight.cpp` (`AppleARMBacklight`). Fallback user-space shim (when the
+native IOKit path is not used): `components/brightness/inject_brightness.c` (`libdarwin-brightness.dylib`).
 
-## How it fits together
+## Native CoreBrightness path (`AppleARMBacklight`)
+
+When `CONFIG_DARWIN_BOARD_BACKLIGHT` is enabled, `drivers/iokit/BoardBacklight.cpp` publishes an
+`AppleARMBacklight` IOKit service (`backlight-control = true`) with a perceptual gamma-2.2 marketing table
+(`backlight-marketing-table`) and calibration limits. Stock `CoreBrightness` (`BCAppleBacklightBrtControl`,
+`CBDisplayModuleiOS`) discovers it natively and writes Q16.16 nits directly to `brightness-nits`, which
+`BoardBacklight` maps to the panel's linear DBV range and commits through `darwin_backlight_set_native()`.
+Paired with the virtual front ALS HID proxy (`{0xff00, 0x04}` in `BoardSPU.cpp` + `userland/userland/src/inject.c`),
+stock `AABC` Auto-Brightness and `MobileGestalt` (`ambient-light-sensor`) work without injecting
+`libdarwin-brightness.dylib`. Power-button presses, tap-to-wake, and `0 -> >0` brightness transitions also
+invoke `darwin_backlight_wake_hint()` to wake display VSync/autorefresh before the first active frame.
+
+## Fallback shim path (`libdarwin-brightness.dylib`)
 
 ```
 Control Center / Settings slider ──┐  BrightnessSystemClient -setProperty:forKey:
