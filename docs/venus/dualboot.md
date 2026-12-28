@@ -52,6 +52,26 @@ fastboot set_active a
 fastboot reboot
 ```
 
+### 第三步（小米 11 必检）：核对 `devcfg_a` 与 `devcfg_b` 一致性（避免 B 槽 72.7℃ 硬件锁死降频）
+
+> [!IMPORTANT]
+> 小米在 2024 年 3 月后的官方 MIUI 14 / HyperOS 固件中向 `devcfg` 加入了 `/cpucp/cpucpcfg` 与 `/dev/oem/limits`，一旦 CPU 达到 **72.7℃**，硬件 `cpucp`/LMh 会直接绕过操作系统将 A78 大核锁死在 **710 MHz**、X1 超大核锁死在 **844 MHz**（内核日志表现为 `cpufreq: group 2: the rows' core counts` 末尾出现 `...433` 而非 `...444`，且 `tl: h` 中 `limit` 远低于 `asked`）。
+> 如果你的 Slot A 刷入了保留 2021 无锁温控 `devcfg_a` 的第三方 ROM，但 Slot B 仍残留 2024 版 `devcfg_b`，切到 B 槽进 iOS 就会出现“仅开机前几秒流畅、随后持续 20–50 fps 严重掉帧”。
+
+在 Android Root shell 中先核对 A/B 槽固件一致性：
+
+```bash
+sha256sum /dev/block/by-name/devcfg_a /dev/block/by-name/devcfg_b
+```
+
+若二者哈希不同（且其余 `xbl`/`tz`/`hyp`/`aop`/`cpucp` 均一致），务必先备份原 `devcfg_b`，再将当前正常启动的 A 槽 `devcfg_a` 同步至 `devcfg_b`：
+
+```bash
+dd if=/dev/block/by-name/devcfg_b of=/sdcard/devcfg_b_backup.img bs=4096
+dd if=/dev/block/by-name/devcfg_a of=/dev/block/by-name/devcfg_b bs=4096 conv=fsync && sync
+sha256sum /dev/block/by-name/devcfg_a /dev/block/by-name/devcfg_b
+```
+
 ---
 
 ## 3. 日常双向切换操作

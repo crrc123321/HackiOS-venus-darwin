@@ -22,6 +22,7 @@
 > - 本项目仅在 **小米 11（`venus`）12GB + 256GB** 机型上完成完整真机验证。**本仓库与配套仓库均不分发预编译镜像、Apple IPSW 或高通/小米闭源固件**，建议直接克隆源码（或交给你的 AI Agent 按 [`AGENTS.md`](AGENTS.md) 读取本仓库）在本地编译。
 > - **8GB 内存版本**：底层 UEFI 内存保留区需按 [`HackiOS-UEFI-venus`](https://github.com/crrc123321/HackiOS-UEFI-venus) 指引核对修改。
 > - **128GB / 其他分区布局**：编译 `loader.efi` 前必须先将 [`arch/arm64/boot/dts/venus/board.dts`](arch/arm64/boot/dts/venus/board.dts) 中 `storage { }` 的 `unique-guid`、`first-lba`、`last-lba` 替换为你本机 UFS `darwin` 分区的真实 GPT 表项，否则安全校验会拒绝写盘。
+> - **双系统 B 槽 `devcfg_b` 一致性**：若 Slot A 刷有解锁温控的 2021 `devcfg_a` 而 Slot B 残留 2024 版小米 `devcfg_b`（含 `/dev/oem/limits` 72.7℃ 锁频），切至 B 槽进 iOS 会在开机数秒后被硬件 `cpucp` 压死至 710/844 MHz；刷入双系统前请按 [`docs/venus/dualboot.md`](docs/venus/dualboot.md) 核对并同步 `devcfg_b`。
 
 ## 1. 核心亮点
 

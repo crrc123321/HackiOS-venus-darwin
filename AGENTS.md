@@ -18,6 +18,7 @@
    ./tools/check-publishable.sh
    ```
 7. **切勿直接把作者的 `storage { }` 刷到另一台手机**：`arch/arm64/boot/dts/venus/board.dts` 中的 `storage { unique-guid / first-lba / last-lba }` 是作者 256GB 设备的 UFS `darwin` 分区表项。在另一台小米 11 上启用 `ufs_write=1` 前，必须先替换为该机自身的 GPT 分区信息（`own_partition.c` 会逐字段校验，不匹配会拒绝写盘）。
+8. **排查小米 11 掉帧前先核对 Slot A/B `devcfg` 与 `group 2` LUT**：若真机日志出现 `cpufreq: group 2: the rows' core counts 4444444444444444433`（而非全 `444`），且 `tl: h` 在仅 ~72.7℃ 时就出现 `limit 1804,710,844` 远低于 `asked 1804,2419,2841`，根因是当前槽位加载了含 `/dev/oem/limits` + `/cpucp/cpucpcfg` 的 2024 版小米 `devcfg`（硬件强制锁频，任何内核调频都无法覆盖）；先对比 `sha256sum /dev/block/by-name/devcfg_{a,b}`，勿盲改软件温控。
 
 ---
 

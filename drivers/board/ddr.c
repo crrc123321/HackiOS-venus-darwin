@@ -136,9 +136,9 @@ ddr_slots(void)
 #define BCM_VALID               (1u << 29)
 #define BCM_VOTE(x, y)          (BCM_COMMIT | BCM_VALID | ((uint32_t)(x) & 0x3fff) << 14 | ((uint32_t)(y) & 0x3fff))
 #define BCM_ACV_APPS            8
-#define DDR_IDLE_VOTE           2048            /* dynamic idle/warm vote requested by user */
-#define DDR_HOT_VOTE            8192            /* busy cap at >= 50% thermal step */
-#define DDR_WARM_VOTE           12288           /* busy cap while thermally throttled */
+#define DDR_IDLE_VOTE           4096            /* screen-on idle vote: keeps first frame responsive without max burn */
+#define DDR_HOT_VOTE            12288           /* busy cap at >= 75% thermal step (preserves 2688x1242 @ 120 Hz bandwidth) */
+#define DDR_WARM_VOTE           16383           /* keep full bandwidth during mild thermal stepping */
 #define DDR_REST                1024            /* the vote left for the loader (ddr_rest=N); see darwin_ddr_quiesce() */
 
 static vm_offset_t ddr_rsc;
@@ -147,6 +147,7 @@ static bool ddr_voted;
 static volatile bool ddr_display_on = true;
 static uint32_t ddr_vote_now;
 static uint32_t ddr_vote_max = 0x3fff;
+static volatile uint32_t ddr_th_step, ddr_th_of;
 
 /* (bsd/dev/board/input.c: the RPMh command slots are the touch driver's and the Wi-Fi's too) */
 extern void darwin_rpmh_lock(void);
@@ -253,6 +254,8 @@ darwin_ddr_update(bool busy, uint32_t th_step, uint32_t th_of)
 	uint32_t want;
 	const char *problem;
 
+	__atomic_store_n(&ddr_th_step, th_step, __ATOMIC_RELAXED);
+	__atomic_store_n(&ddr_th_of, th_of, __ATOMIC_RELAXED);
 	if (!ddr_voted || ddr_rsc == 0) {
 		return;
 	}
@@ -260,26 +263,42 @@ darwin_ddr_update(bool busy, uint32_t th_step, uint32_t th_of)
 		want = 0;
 	} else if (!busy) {
 		want = MIN(DDR_IDLE_VOTE, ddr_vote_max);
-	} else if (th_of > 0 && th_step * 2 >= th_of) {
+	} else if (th_of > 0 && th_step * 4 >= th_of * 3) {
 		want = MIN(DDR_HOT_VOTE, ddr_vote_max);
 	} else if (th_of > 0 && th_step > 0) {
 		want = MIN(DDR_WARM_VOTE, ddr_vote_max);
 	} else {
 		want = ddr_vote_max;
 	}
-	if (want == ddr_vote_now) {
+	if (want == __atomic_load_n(&ddr_vote_now, __ATOMIC_RELAXED)) {
 		return;
 	}
 	darwin_rpmh_lock();
-	problem = ddr_vote(want);
-	darwin_rpmh_unlock();
-	if (problem == NULL) {
-		ddr_vote_now = want;
-		if (ddr_log_count < 10) {
-			ddr_log_count++;
-			tell("ddr: dynamic vote -> %u (%s, th %u/%u)\n", want, busy ? "busy" : "idle", th_step, th_of);
-		}
+	if (want == ddr_vote_now) {
+		darwin_rpmh_unlock();
+		return;
 	}
+	problem = ddr_vote(want);
+	if (problem == NULL) {
+		__atomic_store_n(&ddr_vote_now, want, __ATOMIC_RELEASE);
+	}
+	darwin_rpmh_unlock();
+	if (problem == NULL && ddr_log_count < 10) {
+		ddr_log_count++;
+		tell("ddr: dynamic vote -> %u (%s, th %u/%u)\n", want, busy ? "busy" : "idle", th_step, th_of);
+	}
+}
+
+/*
+ * Fast-path DDR boost invoked by cpufreq's 8 ms governor loop when touch/compositor activity
+ * begins, avoiding up to 1000 ms latency waiting for thermal_thread's 1 Hz poll.
+ */
+void darwin_ddr_boost(bool busy);
+void
+darwin_ddr_boost(bool busy)
+{
+	darwin_ddr_update(busy, __atomic_load_n(&ddr_th_step, __ATOMIC_RELAXED),
+	    __atomic_load_n(&ddr_th_of, __ATOMIC_RELAXED));
 }
 
 /* On the way back to the loader (osfmk/arm64/loader_return.c: loader_return(), whatever the reason; the other processors are stopped) */

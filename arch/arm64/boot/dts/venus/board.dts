@@ -86,10 +86,14 @@
 	};
 
 	thermal {
-		floor-mhz = <1000 1200 1400>;
-		trip = <750>;
-		clear = <710>;
-		critical = <950>;
+		// SM8350 (Samsung 5LPE) die tsens routinely runs 70-80 C during bursty UI work while
+		// battery stays 30-36 C. Start throttling smoothly at 80 C, recover at 74 C, keep 93 C
+		// critical ceiling (protecting Mi 11 PCB/Wi-Fi joints), and keep floors high enough
+		// (rows 8/7/9: 1094/1555/1900 MHz) to sustain 1242x2688 @ 120 Hz compositing.
+		floor-mhz = <1094 1555 1900>;
+		trip = <800>;
+		clear = <740>;
+		critical = <930>;
 	};
 
 	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.

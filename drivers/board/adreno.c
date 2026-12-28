@@ -4875,24 +4875,23 @@ darwin_adreno_thermal_step(uint32_t th_step, uint32_t th_of)
 			int32_t hot = tenths[0] > tenths[1] ? tenths[0] : tenths[1];
 			/*
 			 * Smooth GPU-sensor thermal cap on SM8350 Adreno 660:
-			 *   <68C: 840 MHz burst allowed, <74C: 676 MHz, <78C: 540 MHz,
-			 *   <83C: 443 MHz, >=83C: 315 MHz.
-			 * When CPU thermal throttling is saturated (th_step >= th_of), keep GPU
-			 * at 676 MHz (index 4) while the GPU die itself is cool (<72C) so 1242x2688
-			 * UI frames stay inside the 8.33 ms 120 Hz budget instead of dropping to 60 Hz;
-			 * step down to 540 MHz (index 3) once GPU die reaches >=72C.
+			 *   <76C: 840 MHz burst allowed, <82C: 676 MHz, <86C: 540 MHz,
+			 *   <90C: 443 MHz, >=90C: 315 MHz.
+			 * Even when CPU thermal throttling is saturated (th_step >= th_of), keep GPU
+			 * at 676 MHz (index 4) while the GPU die itself is <78C so 1242x2688 UI frames
+			 * stay inside the 8.33 ms 120 Hz budget; step down to 540 MHz once GPU >=78C.
 			 */
-			if (hot >= 830) {
+			if (hot >= 900) {
 				cap = 1;
-			} else if (hot >= 780) {
+			} else if (hot >= 860) {
 				cap = max_spd > 2 ? 2 : max_spd;
-			} else if (hot >= 740) {
+			} else if (hot >= 820) {
 				cap = max_spd > 3 ? 3 : max_spd;
-			} else if (hot >= 680) {
+			} else if (hot >= 760) {
 				cap = max_spd > 4 ? 4 : max_spd;
 			}
 			if (th_of != 0 && th_step >= th_of) {
-				uint32_t th_cap = (hot >= 720) ? 3 : 4;
+				uint32_t th_cap = (hot >= 780) ? 3 : 4;
 				if (cap > th_cap) {
 					cap = th_cap;
 				}

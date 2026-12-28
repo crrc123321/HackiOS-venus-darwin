@@ -198,7 +198,8 @@ tell_look(int32_t t, unsigned which)
 		aa += (size_t)snprintf(asked + aa, sizeof(asked) - aa, "%s%u", d ? "," : "", row_mhz(d, rd(epss[d] + layout->perf_state)));
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-	darwin_tl("tl: h at %llu hottest %d sensor %u limit %s asked %s gpu %u\n", now_ns / 1000, t, which,
+	darwin_tl("tl: h at %llu hottest %d sensor %u limit %s asked %s gpu %u\n",
+	    (unsigned long long)(now_ns / 1000), t, which,
 	    limits[0] ? limits : "-", asked[0] ? asked : "-", darwin_adreno_core_mhz());
 }
 
@@ -325,14 +326,15 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 			darwin_ddr_update(darwin_cpufreq_is_busy(), step, most);
 			/*
 			 * Expose Darwin thermal pressure (0 nominal, 1 moderate, 2 heavy, 3 trapping) via
-			 * kern.darwin.thermal_pressure for /darwin/bin/thermald -> com.apple.system.thermalpressurelevel
-			 * so iOS background daemons shed load when the SoC warms up.
+			 * kern.darwin.thermal_pressure for /darwin/bin/thermald -> com.apple.system.thermalpressurelevel.
+			 * Avoid reporting Serious (2) or Trapping (3) during routine SM8350 silicon bursts (62-83 C),
+			 * because iOS SpringBoard/CoreAnimation actively caps frame rate when pressure >= 2.
 			 */
-			if (most > 0 && step >= most) {
+			if (t != TH_NONE && t >= in_force.critical) {
 				thermal_pressure = 3;
-			} else if (most > 0 && step * 2 >= most) {
+			} else if (most > 0 && step >= most && t != TH_NONE && t >= in_force.trip) {
 				thermal_pressure = 2;
-			} else if (step > 0 || (t != TH_NONE && t >= 620)) {
+			} else if (most > 0 && step * 2 >= most) {
 				thermal_pressure = 1;
 			} else {
 				thermal_pressure = 0;

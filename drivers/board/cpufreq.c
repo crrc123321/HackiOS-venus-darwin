@@ -614,13 +614,23 @@ darwin_cpufreq_is_governed(unsigned domain)
 bool
 darwin_cpufreq_is_busy(void)
 {
-	static uint64_t ddr_busy_span;
+	static uint64_t ddr_busy_span, ddr_frame_span;
+	const uint64_t now = mach_absolute_time();
 	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
+	const uint64_t frames = os_atomic_load(&gov_frames_at, relaxed);
+	const uint64_t wi_until = os_atomic_load(&gov_wi_active_until, relaxed);
 
 	if (ddr_busy_span == 0) {
 		nanoseconds_to_absolutetime(1500ULL * NSEC_PER_MSEC, &ddr_busy_span);
+		nanoseconds_to_absolutetime(500ULL * NSEC_PER_MSEC, &ddr_frame_span);
 	}
-	return hint != 0 && mach_absolute_time() - hint < ddr_busy_span;
+	if (hint != 0 && now - hint < ddr_busy_span) {
+		return true;
+	}
+	if (wi_until != 0 && now < wi_until) {
+		return true;
+	}
+	return frames != 0 && now - frames < ddr_frame_span;
 }
 
 /* the groups the kernel has every core of: their tables, and the governor on (cpufreq=1 has raised them) */
@@ -772,6 +782,8 @@ darwin_cpufreq_cap(unsigned group, uint32_t row)
 	}
 }
 
+extern void darwin_ddr_boost(bool busy) __attribute__((weak));
+
 /* a look: BUSY the share of the last look each core was busy, in percent */
 static void
 gov_look(const uint32_t *busy)
@@ -783,6 +795,11 @@ gov_look(const uint32_t *busy)
 	const bool wi_active = disp_on && wi_until != 0 && now < wi_until;
 	const bool drawing = disp_on && (wi_active || (frames != 0 && now - frames < gov_hint_span));
 	const bool moving = disp_on && touch != 0 && (now - touch < gov_hint_span || (drawing && now - touch < gov_touch_span));
+
+	/* Raise DDR bandwidth immediately on touch/frame activity instead of waiting for 1 Hz thermal polling. */
+	if (darwin_ddr_boost != NULL && disp_on && (moving || drawing)) {
+		darwin_ddr_boost(true);
+	}
 
 	gov_hinted += moving;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
