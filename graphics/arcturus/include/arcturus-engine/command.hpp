@@ -59,6 +59,19 @@ public:
     bool gpuOnly() const { return gpuOnly_.load(std::memory_order_relaxed); }
     void setDiscarded(bool on) const { discarded_.store(on && gpuOnly(), std::memory_order_relaxed); }
     bool discarded() const { return discarded_.load(std::memory_order_relaxed); }
+    // Recycled pooled BO for a single-image render target: skip eager CPU memset(0) at allocation and
+    // zero lazily only if a reader, load, copy, or CPU touch observes it before a render pass writes it.
+    void setUnzeroed(uint64_t offset) const {
+        unzeroedOffset_ = offset;
+        unzeroed_.store(true, std::memory_order_release);
+    }
+    bool isUnzeroed() const { return unzeroed_.load(std::memory_order_acquire); }
+    void ensureZeroed() const;
+    void markInitialized() const {
+        if (unzeroed_.load(std::memory_order_relaxed)) {
+            unzeroed_.store(false, std::memory_order_release);
+        }
+    }
 
 private:
     mutable std::unique_ptr<Bo> bo_;
@@ -67,10 +80,12 @@ private:
     std::atomic<bool> gpuOnly_{false};
     mutable std::atomic<bool> discarded_{false};
     mutable std::atomic<bool> materialized_{true};
+    mutable std::atomic<bool> unzeroed_{false};
+    mutable uint64_t unzeroedOffset_ = 0;
     mutable std::mutex lazyLock_;
 };
 
-std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zero = true);
+std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zero = true, bool* reusedOut = nullptr);
 std::shared_ptr<Buffer> newMemorylessBuffer(Gpu& gpu, uint64_t length);
 // the live Buffer whose memory holds GPU address ADDRESS, and *OFFSET its offset in it; nullptr when none does. An
 // argument buffer names a buffer member by the address it was encoded with (setBuffer:offset:atIndex:, or the

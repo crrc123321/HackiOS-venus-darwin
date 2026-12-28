@@ -35,6 +35,13 @@ static uint8_t *disk[2];
 static uint64_t disk_size[2];
 static bool no_md1;
 
+/* Host stand-in for XNU's physical-to-virtual translation used by darwin_firmware_pack_only(). */
+vm_offset_t
+ml_static_ptovirt(uint64_t paddr)
+{
+	return (vm_offset_t)paddr;
+}
+
 dev_t
 mdevlookup(int devid)
 {

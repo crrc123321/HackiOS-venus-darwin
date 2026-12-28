@@ -1374,7 +1374,11 @@ space_commit(struct gpu_space *space)
 			}
 		}
 		space->dirty_count = 0;
-		__builtin_arm_dmb(0xe /* ishst */);
+#if defined(__arm64__) || defined(__aarch64__)
+		__asm__ volatile ("dmb ishst" ::: "memory");
+#else
+		darwin_barrier();
+#endif
 		return;
 	}
 	if (!space->dirty_overflow) {
@@ -3009,7 +3013,7 @@ step_core_start(void)
 	}
 	if (second_space_is_on) {
 		sleep_ms(200);
-		return space_faulted(&second_space) | !space_faulted(&core_space);
+		return space_faulted(&second_space) || !space_faulted(&core_space);
 	}
 	if (space_faulted(&core_space)) {
 		return false;
@@ -3533,7 +3537,8 @@ static uint64_t gpu_ticks;              /* how long the core has worked on the s
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
-static uint32_t gpu_recover;            /* boot-arg gpu_recover=1: a core that has stopped answering is reset and given work again */
+/* Upstream 98d90ab8: GPU hang recovery is on by default (gpu_recover=0 leaves a stopped core for inspection). */
+static uint32_t gpu_recover = 1;        /* boot-arg gpu_recover=0: leave a stopped 3D core unrecovered instead of resetting it */
 static uint32_t gpu_recoveries;         /* ... and how many times that has been done in this run */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
 extern void darwin_tl(const char *format, ...) __printflike(1, 2);

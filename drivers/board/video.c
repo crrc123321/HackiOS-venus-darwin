@@ -142,8 +142,8 @@ extern lck_mtx_t darwin_smmu_lock;      /* board/soc.c: shared apps_smmu match &
 #define VPU_CTRL_ERR_MASK               0xfeu
 
 /* Non-secure VPU IOVA window (SM8350 DT non_secure_cb virtual-addr-pool: [0x25800000, 0xe0000000)) */
-#define VIDEO_IOVA_BASE                 0x25800000u     /* L2[0x12c]: 2 MiB fixed HFI rings region */
-#define VIDEO_IOVA_DYN_BASE             0x25a00000u     /* L2[0x12d..0x1ac]: 256 MiB dynamic 4 KiB arena */
+#define VIDEO_IOVA_START                 0x25800000u     /* L2[0x12c]: 2 MiB fixed HFI rings region */
+#define VIDEO_IOVA_DYN_START             0x25a00000u     /* L2[0x12d..0x1ac]: 256 MiB dynamic 4 KiB arena */
 #define VIDEO_IOVA_DYN_L3_COUNT         128u            /* 128 x 2 MiB = 256 MiB */
 #define VIDEO_IOVA_TOTAL_L3_COUNT       (1u + VIDEO_IOVA_DYN_L3_COUNT)
 #define VIDEO_IOVA_DYN_BYTES            (VIDEO_IOVA_DYN_L3_COUNT * 2u * 1024u * 1024u)
@@ -752,7 +752,7 @@ video_iova_map_phys4k(const uint64_t *phys_4k, uint32_t num_4k_pages, uint32_t *
 	video_smmu_tlb_flush_locked();
 	lck_mtx_unlock(&darwin_smmu_lock);
 
-	*iova_out = VIDEO_IOVA_DYN_BASE + start_blk * VIDEO_IOVA_GRANULE;
+	*iova_out = VIDEO_IOVA_DYN_START + start_blk * VIDEO_IOVA_GRANULE;
 	return true;
 }
 
@@ -805,7 +805,7 @@ video_iova_map_kva(vm_offset_t kva, uint32_t size, uint32_t *iova_out)
 	video_smmu_tlb_flush_locked();
 	lck_mtx_unlock(&darwin_smmu_lock);
 
-	*iova_out = VIDEO_IOVA_DYN_BASE + start_blk * VIDEO_IOVA_GRANULE;
+	*iova_out = VIDEO_IOVA_DYN_START + start_blk * VIDEO_IOVA_GRANULE;
 	return true;
 }
 
@@ -815,10 +815,10 @@ video_iova_unmap(uint32_t iova, uint32_t size)
 	uint32_t blocks = (size + VIDEO_IOVA_GRANULE - 1u) / VIDEO_IOVA_GRANULE;
 	uint32_t start_blk;
 
-	if (iova < VIDEO_IOVA_DYN_BASE || iova >= VIDEO_IOVA_DYN_BASE + VIDEO_IOVA_DYN_BYTES || blocks == 0) {
+	if (iova < VIDEO_IOVA_DYN_START || iova >= VIDEO_IOVA_DYN_START + VIDEO_IOVA_DYN_BYTES || blocks == 0) {
 		return;
 	}
-	start_blk = (iova - VIDEO_IOVA_DYN_BASE) / VIDEO_IOVA_GRANULE;
+	start_blk = (iova - VIDEO_IOVA_DYN_START) / VIDEO_IOVA_GRANULE;
 	if (start_blk + blocks > VIDEO_IOVA_DYN_BLOCKS) {
 		return;
 	}
@@ -917,7 +917,7 @@ video_smmu_setup(void)
 		}
 	}
 
-	video_hfi_rings_init((volatile uint8_t *)hfi_dma_wcomb, VIDEO_IOVA_BASE, hfi_rings);
+	video_hfi_rings_init((volatile uint8_t *)hfi_dma_wcomb, VIDEO_IOVA_START, hfi_rings);
 
 	lck_mtx_lock(&darwin_smmu_lock);
 
@@ -1009,15 +1009,15 @@ video_smmu_setup(void)
 
 	l1 = (uint64_t *)(vsmmu.tables + 0x0000u);
 	l2 = (uint64_t *)(vsmmu.tables + 0x1000u);
-	l1[(VIDEO_IOVA_BASE >> 30) & 0x1ffu] = kvtophys((vm_offset_t)l2) | 3ull;
+	l1[(VIDEO_IOVA_START >> 30) & 0x1ffu] = kvtophys((vm_offset_t)l2) | 3ull;
 
-	uint32_t l2_start = (VIDEO_IOVA_BASE >> 21) & 0x1ffu;
+	uint32_t l2_start = (VIDEO_IOVA_START >> 21) & 0x1ffu;
 	for (uint32_t k = 0; k < VIDEO_IOVA_TOTAL_L3_COUNT; k++) {
 		l2[l2_start + k] = kvtophys((vm_offset_t)video_smmu_l3_table(k)) | 3ull;
 	}
 	l3_hfi = video_smmu_l3_table(0);
 	for (uint32_t pg = 0; pg < VIDEO_HFI_DMA_TOTAL_BYTES / 4096u; pg++) {
-		uint32_t idx = ((VIDEO_IOVA_BASE >> 12) & 0x1ffu) + pg;
+		uint32_t idx = ((VIDEO_IOVA_START >> 12) & 0x1ffu) + pg;
 		l3_hfi[idx] = (hfi_dma_phys + (uint64_t)pg * 4096ull) | VIDEO_SMMU_PTE_NC;
 	}
 	darwin_cache_flush(vsmmu.tables, vsmmu.tables + VIDEO_SMMU_TABLES_BYTES);
@@ -1062,8 +1062,8 @@ video_smmu_setup(void)
 	vsmmu.on = true;
 	ok = true;
 	say("video: apps_smmu SMR[%u] sid=%#x mask=%#x -> CB%u (HFI %#x, dyn %#x..%#x [%u MiB])\n",
-	    vsmmu.match, sid, mask, vsmmu.context, VIDEO_IOVA_BASE,
-	    VIDEO_IOVA_DYN_BASE, VIDEO_IOVA_DYN_BASE + VIDEO_IOVA_DYN_BYTES - 1u,
+	    vsmmu.match, sid, mask, vsmmu.context, VIDEO_IOVA_START,
+	    VIDEO_IOVA_DYN_START, VIDEO_IOVA_DYN_START + VIDEO_IOVA_DYN_BYTES - 1u,
 	    VIDEO_IOVA_DYN_BYTES >> 20);
 
 out_unlock:
@@ -1472,7 +1472,7 @@ video_pas_load_and_auth(void)
 		say("video: SCM_MP_VIDEO_VAR failed (rc=%d ans=%#llx)\n", rc, ans);
 		return false;
 	}
-	say("video: SCM_MP_VIDEO_VAR OK (non-secure IOVA >= %#x)\n", VIDEO_IOVA_BASE);
+	say("video: SCM_MP_VIDEO_VAR OK (non-secure IOVA >= %#x)\n", VIDEO_IOVA_START);
 	return true;
 }
 
@@ -1869,11 +1869,11 @@ video_boot_xtensa(void)
 {
 	uint32_t ctrl = 0;
 
-	wr(vpu_base + VPU_CPU_CS_UC_REGION_ADDR, VIDEO_IOVA_BASE);
+	wr(vpu_base + VPU_CPU_CS_UC_REGION_ADDR, VIDEO_IOVA_START);
 	wr(vpu_base + VPU_CPU_CS_UC_REGION_SIZE, VIDEO_HFI_UC_REGION_SIZE);
-	wr(vpu_base + VPU_CPU_CS_QTBL_ADDR, VIDEO_IOVA_BASE);
+	wr(vpu_base + VPU_CPU_CS_QTBL_ADDR, VIDEO_IOVA_START);
 	wr(vpu_base + VPU_CPU_CS_QTBL_INFO, 1u);
-	wr(vpu_base + VPU_CPU_CS_SFR_ADDR, VIDEO_IOVA_BASE + VIDEO_HFI_OFF_SFR);
+	wr(vpu_base + VPU_CPU_CS_SFR_ADDR, VIDEO_IOVA_START + VIDEO_HFI_OFF_SFR);
 	darwin_barrier();
 
 	wr(vpu_base + VPU_CPU_CS_CTRL_INIT, 1u);

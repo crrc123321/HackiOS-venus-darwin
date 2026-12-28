@@ -888,7 +888,7 @@ class Generate(Sandbox):
         path.write_text(camera(wide, front, head=head.replace('<4 5>', '<4 4>')))
         self.assertIn('pmic-pins are the PMIC', self.problems())
         path.write_text(camera(wide, front, head=head.replace('0x28a', '0x203')))
-        self.assertIn("pmic-reset is a PMIC's GPIO", self.problems())         # (a peripheral, not a GPIO's)
+        self.assertIn("pmic-reset is a TLMM GPIO (0 to 255) or a PMIC's GPIO", self.problems())         # (a peripheral, not a GPIO's)
         path.write_text(camera(wide, front, head=head.replace('"wide"', '"tele"')))
         self.assertIn("darwin-sensor = 'tele': the name of one of its sensors (wide, front)", self.problems())
         # Darwin's front camera, and a sensor whose pictures are upside down
@@ -953,7 +953,7 @@ class Generate(Sandbox):
         path.write_text(plain + wiring + '\t\tanalog-enable = <107>;\n\t\tvendor-pins = <68 96>;\n\t\tcoordinates = <10800 24000>;\n' + end)
         self.assertEqual(self.problems(), '')
         table = boards.table_text(*boards.load())
-        self.assertIn('.pins = { .tlmm = 0x0f100000 },', table)
+        self.assertIn('.pins = { .tlmm = 0x0f100000, .irq = 0 },', table)
         for line in ('.serial_engine = 0x00a94000,', '.m_ahb_clock = 0x18004, .s_ahb_clock = 0x18008, .se_clock = 0x185fc,',
                      '.vote_register = 0x52008, .vote = { 18, 19, 20, 21, 27 },', '.data_in = 52, .data_out = 53, .clock = 54, .chip_select = 55,',
                      '.interrupt = 81, .reset = 105,', '.analog_enable = 107, .vendor_pin = { 68, 96 },', '.io_supply = "ldoc2",',
@@ -1192,7 +1192,9 @@ class Generate(Sandbox):
         path.write_text(listed + '/ {\n\twifi {\n\t\tradio-model = <0>;\n\t\tdsp-memory = <0x9ae00000>;\n\t\tdsp-memory-size = <0x1900000>;\n\t};\n};\n')
         self.assertEqual(self.problems(), '')
         self.assertIn('.wifi = { .radio_model = 0, .early_pool_mb = 0, .dsp_memory = 0x9ae00000, .dsp_memory_size = 0x01900000,\n\t\t\t'
-                      '.pin = { -1, -1, -1 }, .supply = { "", "", "" },\n\t\t\t.board_data = "board.bin", .regdb = "regdb.bin" },',
+                      '.pin = { -1, -1, -1 }, .supply = { "", "", "" },\n\t\t\t'
+                      '.radio_addresses = 0x00000000, .msi_register = 0x00000000,\n\t\t\t'
+                      '.board_data = "board.bin", .regdb = "regdb.bin" },',
                       boards.table_text(*boards.load()))
         socs, found = boards.load()
         self.assertNotIn('dsp_memory and dsp_memory_size in [wifi] of the board file',

@@ -352,19 +352,20 @@ dcs_start(void)
 /* commands not sent in time, one after another, that stop the backend for the run */
 #define DCS_UNSENT_MAX                  3
 
-/* wait until `bit` of INT_CTRL is set, at most `us` microseconds */
+/*
+ * Upstream 4cfe4fe8: wait until `bit` of INT_CTRL is set, counting looks instead of reading wall-clock time so
+ * a thread preempted for 20 ms between two checks does not falsely time out a completed DCS command.
+ */
 static bool
-int_wait(uint32_t bit, uint64_t us)
+int_wait(uint32_t bit, uint32_t us)
 {
-	uint64_t until = now_us() + us;
-
-	while (!(rd(dsi + DSI_INT_CTRL) & bit)) {
-		if (now_us() > until) {
-			return false;
+	for (uint32_t looks = us / 20 + 1; looks != 0; looks--) {
+		if (rd(dsi + DSI_INT_CTRL) & bit) {
+			return true;
 		}
 		delay(20);
 	}
-	return true;
+	return false;
 }
 
 static void
@@ -387,7 +388,6 @@ dcs_send(uint32_t raw)
 	uint32_t words[4], length = 0, control, dma_control, clk_ctrl;
 	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
 	bool sent, error;
-	uint64_t began = now_us();
 
 	/* (`broken' is the caller's to look at: the run's end tries once more even so) */
 	if (n == 0 || !dsi_reachable(true)) {
@@ -406,10 +406,8 @@ dcs_send(uint32_t raw)
 		int_clear(INT_VIDEO_DONE);
 		(void)int_wait(INT_VIDEO_DONE, 40000);
 	} else {
-		/* not while a frame is on its way to a command-mode panel (about half of every frame) */
-		uint64_t until = now_us() + 20000;
-
-		while ((rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY) && now_us() < until) {
+		/* not while a frame is on its way to a command-mode panel (about half of every frame): count looks, not wall time */
+		for (unsigned looks = 400; looks != 0 && (rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY); looks--) {
 			delay(50);
 		}
 	}
@@ -466,7 +464,6 @@ dcs_send(uint32_t raw)
 		say("backlight: dcs: the controller reports an error after brightness %u (int %#x)\n", raw, rd(dsi + DSI_INT_CTRL));
 	}
 	error_said = error;
-	(void)began;
 	return true;
 }
 

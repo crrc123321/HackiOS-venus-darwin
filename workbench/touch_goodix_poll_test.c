@@ -49,6 +49,10 @@ void darwin_tl(const char *format __unused, ...) { }
 static unsigned rpmh_locks;             /* (taken in a thread's context; at the run's end, where the other cores are stopped, not) */
 void darwin_rpmh_lock(void) { rpmh_locks++; }
 void darwin_rpmh_unlock(void) { }
+const uint8_t *darwin_image_file(const char *dir __unused, const char *name __unused, uint64_t *size __unused, int *disk __unused) { return NULL; }
+kern_return_t gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, void (*handler)(void *, uint32_t) __unused, void *ctx __unused) { return KERN_FAILURE; }
+void gic_v3_spi_mask(uint32_t intid __unused) { }
+void gic_v3_spi_detach(uint32_t intid __unused) { }
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
@@ -558,7 +562,7 @@ focaltech_without_firmware(void)
 	focaltech_phone(false);
 	CHECK(FOCALTECH_FW_LENGTH == 0, "(the build's stand-in header)");
 	CHECK(!focaltech_probe(true), "not started");
-	CHECK(strstr(log_text, "no firmware built in") != NULL, "said: %s", log_text);
+	CHECK(strstr(log_text, "focaltech: no firmware") != NULL, "said: %s", log_text);
 	CHECK(ft.started == 0 && ft.pram_writes == 0, "no start command, no write into its memory: %u, %u", ft.started, ft.pram_writes);
 }
 

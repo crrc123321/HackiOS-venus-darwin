@@ -35,6 +35,8 @@ as when it was one file.
 | `src/xnu.h` | The kernel's own structures the loader fills in or reads. |
 | `src/base.c` | The loader's globals, memory and strings. |
 | `src/console.c` | What the loader says, on the screen and into its log; the caches. |
+| `src/bootmenu.c` | Standalone graphical dual-boot menu (HyperOS / iOS 27), PMIC button input, and Slot A GPT restore on `venus`. |
+| `src/bootmenu_icons.h` | Embedded vector/bitmap icons rendered by `src/bootmenu.c`. |
 | `src/logstore.c` | The log kept across runs: a raw write to a partition (phone only). |
 | `src/devicetree.c` | The writer of the Apple-format device tree. |
 | `src/identity_given.c` | Which iPhone Darwin is told it runs on: the one built in (`identity.h`), or the payload's `identity` entry (`mkidentity.py --blob`), so that a loader built with the placeholder -- one that is passed around -- carries no Apple data and is given it at boot. |
@@ -118,6 +120,7 @@ if you made it:
 | A partition named `logdump` | After a run, its log and the kernel's, so that a run that ends in a reset leaves something. A phone without such a partition keeps the log in RAM only. | `src/logstore.c` |
 | The Darwin system image stored as an Android DSU image (`system_gsi`) | Only on `fastboot oem dsu patch OFFSET` followed by a download: into the image's own extents, read back. | `src/dsu_write.c` |
 | The port's own partition `darwin` | Only for a kernel started with `ufs_write=1`, only past what the build wrote there, and only if the partition's GPT entry is in every field the one the board file's `storage { }` gives. A board without `storage { }` has no such partition. | `src/ufs_service.c`, `src/own_partition.c` |
+| UFS LUN 4 GPT slot attributes (`boot_a` / `boot_b`) | Only when the user selects HyperOS (or the countdown expires) in the standalone dual-boot menu, to restore Slot A as active before rebooting to Android. | `src/bootmenu.c` |
 
 Nothing else calls the firmware's `write_blocks`, and `make check` fails if a fourth place appears
 without a row here. No partition table is touched, nothing is erased, and no tool in this repository

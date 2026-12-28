@@ -3079,11 +3079,25 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			b.percent_hundredths = (int32_t)capacity;
 			b.voltage_uv = (int32_t)volt;
-			b.current_ua = (int32_t)curr;
+			/*
+			 * On SM8350/PM8350B (venus), ADSP battmgr reports BATT_CURR_NOW positive while
+			 * discharging and negative while charging — opposite to darwin_battery_state /
+			 * BoardBattery / battery_core.h (> 0 charging, < 0 discharging). Normalize at
+			 * the ADSP boundary and reflect true net flow when battmgr still says CHARGING.
+			 */
+			if (strcmp(darwin_board()->name, "venus") == 0) {
+				b.current_ua = -(int32_t)curr;
+			} else {
+				b.current_ua = (int32_t)curr;
+			}
 			b.temperature_hundredths = (int32_t)temp;
 			b.present = present != 0;
 			b.external = (usb != 0 || wls != 0);
 			b.status = (int32_t)status;
+			if (strcmp(darwin_board()->name, "venus") == 0 &&
+			    b.external != 0 && b.status == 1 && b.current_ua <= 0) {
+				b.status = (b.percent_hundredths >= 9950) ? 4 : 3;
+			}
 			b.charge_uah = (int32_t)charge;
 			b.full_uah = (int32_t)full;
 			b.design_uah = (int32_t)design;

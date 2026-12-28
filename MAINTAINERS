@@ -26,8 +26,13 @@ D:	Documentation/ram-budget.md
 
 AUDIO
 F:	drivers/board/audio.c
+F:	drivers/board/audio_volume.inc
 F:	drivers/board/sound.c
+F:	drivers/board/sound_venus.inc
 F:	drivers/board/speaker.c
+F:	drivers/board/speaker_venus.inc
+F:	drivers/board/venus_cs35_output.inc
+F:	drivers/board/venus_cs35_power.h
 F:	drivers/board/mic.c
 F:	drivers/board/guard.c
 F:	drivers/board/adsp.c
@@ -176,10 +181,10 @@ F:	drivers/iokit/BoardGPU.cpp
 F:	drivers/iokit/MiniIOSurface.cpp
 F:	drivers/iokit/MiniIOSurface.h
 F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
-F:	components/metal/
+F:	graphics/arcturus/
 T:	workbench/adreno_driver_test.c
 T:	workbench/board_test.c
-T:	components/metal/plugin/Makefile (make -C components/metal/plugin test)
+T:	graphics/arcturus/Makefile (make -C graphics/arcturus test)
 D:	Documentation/metal-glass.md
 D:	Documentation/metal-plugin.md
 K:	gpu-a660; gpu=, metal=
@@ -240,6 +245,9 @@ F:	arch/arm64/boot/loader.c
 F:	arch/arm64/boot/efi.h
 F:	arch/arm64/boot/src/
 F:	arch/arm64/boot/build.sh
+F:	arch/arm64/boot/mkdualboot.sh
+F:	tools/fetchlog.py
+F:	tools/opencore.sh
 F:	bench
 F:	build.config.bench
 T:	workbench/loader_test.c
@@ -290,6 +298,7 @@ F:	drivers/board/lsm6dso_core.h
 F:	drivers/board/bmi160_core.h
 F:	drivers/board/ssc.c
 F:	drivers/board/fastrpc.c
+F:	drivers/iokit/BoardSPU.cpp
 F:	include/board/motion.h
 T:	workbench/imu_driver_test.c
 T:	workbench/orientation_test.c
@@ -372,12 +381,16 @@ F:	crypto/
 F:	components/sep/
 F:	drivers/iokit/MiniAppleKeyStore.cpp
 F:	drivers/iokit/MiniFairPlay.cpp
+F:	workbench/crypto_vectors.c
+F:	workbench/crypto_vectors.py
 T:	workbench/minicrypto_test.c
+D:	Documentation/crypto.md
 
 STORAGE
 F:	drivers/board/ufs.c
 F:	drivers/board/ufshc.c
 F:	drivers/board/ufshc.h
+F:	drivers/board/rawlog.h
 F:	drivers/board/virtio_blk.c
 F:	drivers/iokit/BoardMedia.cpp
 T:	workbench/ufs_driver_test.c
@@ -422,6 +435,7 @@ F:	tools/analyze-userland.sh
 F:	tools/recording.py
 F:	tools/mk-focaltech-fw.py
 F:	tools/mk-libdeflate.sh
+F:	tools/package.py
 F:	scripts/
 F:	workbench/run.sh
 F:	workbench/mutate.sh
@@ -448,6 +462,7 @@ F:	drivers/board/synaptics.c
 F:	drivers/board/fts_protocol.h
 F:	drivers/board/ft5x06.c
 F:	drivers/board/ft5x06_report.h
+F:	drivers/board/st_fts.h
 F:	drivers/board/synaptics_report.h
 T:	workbench/touch_goodix_wiring_test.c
 T:	workbench/touch_goodix_poll_test.c
@@ -458,11 +473,28 @@ T:	workbench/touch_fts_reports_test.c
 T:	workbench/touch_fts_thread_test.c
 T:	workbench/touch_ft5x06_test.c
 T:	workbench/synaptics_report_test.c
-K:	touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics; touchscreen=
+K:	touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics, touch-st-fts; touchscreen=
+
+VIDEO ACCELERATION
+F:	drivers/board/video.c
+F:	drivers/board/video.h
+F:	drivers/board/video_hfi_gen1.h
+F:	drivers/iokit/BoardVideoParavirt.cpp
+F:	drivers/iokit/BoardVideoParavirtWire.h
+T:	workbench/video_hfi_test.c
+T:	workbench/vtpv_wire_test.c
+D:	Documentation/drivers.md
+K:	video-vpu2; video=
 
 WI-FI AND THE NETWORK
 F:	drivers/board/wifi.c
+F:	drivers/board/wifi_pcie.c
+F:	drivers/board/wifi_pcie.h
+F:	drivers/board/wifi_pcie_mhi.h
+F:	drivers/board/wifi_pcie_qrtr.c
+F:	drivers/board/wifi_pcie_radio.c
 F:	drivers/board/wlfw.c
+F:	tools/mk-wlfw.sh
 F:	drivers/board/lx.c
 F:	drivers/board/sta.c
 F:	drivers/board/apple80211.c

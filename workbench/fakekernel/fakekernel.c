@@ -41,6 +41,21 @@ mach_absolute_time(void)
 	return (uint64_t)t.tv_sec * NSEC_PER_SEC + (uint64_t)t.tv_nsec;
 }
 
+uint64_t
+mach_continuous_time(void)
+{
+	return mach_absolute_time();
+}
+
+__attribute__((weak)) void
+read_random(void *buffer, unsigned int num_bytes)
+{
+	uint8_t *p = buffer;
+	for (unsigned int i = 0; i < num_bytes; i++) {
+		p[i] = (uint8_t)(i * 37u + 0x5au);
+	}
+}
+
 /* (absolute time is nanoseconds here) */
 void
 clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
@@ -716,6 +731,12 @@ thread_call_cancel(thread_call_t call)
 	call->generation++;
 	pthread_mutex_unlock(&call->lock);
 	return true;
+}
+
+bool
+thread_call_cancel_wait(thread_call_t call)
+{
+	return thread_call_cancel(call);
 }
 
 void *kernel_map;

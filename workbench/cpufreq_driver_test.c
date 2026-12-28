@@ -451,12 +451,12 @@ governor_and_the_screen(void)
 	}
 	darwin_cpufreq_hint();
 	look(0);
-	CHECK(epss.wanted[1] == 8, "a finger: the top: %u", epss.wanted[1]);
+	CHECK(epss.wanted[1] == gov[1].hint_row, "a finger: hint floor (%u): %u", gov[1].hint_row, epss.wanted[1]);
 	gov_hint_at -= second;                  /* a second after the finger has gone */
 	darwin_cpufreq_frame();
 	darwin_cpufreq_frame();
 	look(0);
-	CHECK(epss.wanted[1] == 8, "what the finger set going still moves: %u", epss.wanted[1]);
+	CHECK(epss.wanted[1] == gov[1].hint_row, "what the finger set going still moves (%u): %u", gov[1].hint_row, epss.wanted[1]);
 	gov_hint_at -= 2 * second;
 	for (int i = 0; i < 4; i++) {
 		look(0);
@@ -485,7 +485,7 @@ governor_quiesced(void)
 	CHECK(epss.writes[3] == 0 && epss.elsewhere == 0, "the fourth group and nothing else: %u, %u", epss.writes[3], epss.elsewhere);
 }
 
-/* a group with a core the kernel has not got (the loader's) is not governed */
+/* a group shared with the loader is governed with a ~1 GHz floor instead of staying pinned at max; a group with zero kernel cores is untouched */
 static void
 governor_leaves_a_shared_group(void)
 {
@@ -494,7 +494,8 @@ governor_leaves_a_shared_group(void)
 	darwin_cpufreq_init();
 	boot_args = "";
 	gov_start();
-	CHECK(gov[0].base != 0 && gov[1].base == 0 && gov[2].base == 0, "only the small group, all of whose cores are ours");
+	CHECK(gov[0].base != 0 && gov[0].floor_row == 0 && gov[1].base != 0 && gov[1].khz[gov[1].floor_row] >= 1000000 && gov[2].base == 0,
+	    "small group full range, shared group floored >= 1 GHz, unowned group untouched");
 	look(0);
 }
 

@@ -420,6 +420,11 @@ darwin_test_wr(vm_offset_t address, uint32_t value)
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { mappings++; return phys == unmapped ? 0 : phys; }
 vm_offset_t ml_io_map_wcomb(vm_offset_t phys __unused, vm_size_t size __unused) { mappings++; return (vm_offset_t)DB; }
 
+/* Board BT state sysctl hooks provided by board/bt_host.c in the real kernel. */
+static int stub_bt_state;
+void board_bt_set_state(int state) { stub_bt_state = state; }
+int board_bt_get_state(void) { return stub_bt_state; }
+
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
 #define DARWIN_MMIO_TEST 1
@@ -558,9 +563,9 @@ packing_and_clock(void)
 {
 	uint32_t cfg[2] = { 0, 0 };
 	/* Recompute Linux geni_se_config_packing(8, 4, false, true, true):
-	 * start index [9:5], direction [4], length-1 [3:1], final vector stop [0]. */
+	 * start index [9:5] = 0,8,16,24 (LSB-first), direction [4] = 0, length-1 [3:1] = 7, final vector stop [0]. */
 	for (unsigned i = 0; i < 4; i++) {
-		uint32_t vector = ((7 + i * 8) << 5) | (7 << 1) | (i == 3);
+		uint32_t vector = ((i * 8) << 5) | (7 << 1) | (i == 3);
 		cfg[i / 2] |= vector << ((i % 2) * 10);
 	}
 	CHECK(engine[0x260 / 4] == cfg[0] && engine[0x264 / 4] == cfg[1] &&

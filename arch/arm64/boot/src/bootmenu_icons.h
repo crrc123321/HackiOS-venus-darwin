@@ -1,4 +1,4 @@
-/* Auto-generated 192x192 anti-aliased icons + smooth TrueType text sprites for UEFI dual-boot menu. */
+/* Part of the loader (included by loader.c, not compiled alone): auto-generated 192x192 anti-aliased icons + smooth TrueType text sprites for UEFI dual-boot menu. */
 #define BOOTMENU_ICON_W 192
 #define BOOTMENU_ICON_H 192
 

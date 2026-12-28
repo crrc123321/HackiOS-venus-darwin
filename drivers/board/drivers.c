@@ -180,3 +180,27 @@ darwin_drivers_init(void)
 	}
 #endif
 }
+
+extern void darwin_video_stop(void);
+extern void darwin_camera_stop(void);
+extern void darwin_adreno_stop(void);
+extern void darwin_wifi_stop(void);
+extern void darwin_adsp_stop(void);
+extern void darwin_mpss_stop(void);
+
+/*
+ * Upstream 783bbf5b (extended with video/camera for venus): orderly shutdown of all active
+ * hardware accelerators and remoteprocs from thread context before reboot(2), PSCI poweroff,
+ * five-finger exit, or kern.darwin.restart_phone.
+ */
+void darwin_drivers_stop(void);
+void
+darwin_drivers_stop(void)
+{
+	darwin_video_stop();
+	darwin_camera_stop();
+	darwin_adreno_stop();
+	darwin_wifi_stop();
+	darwin_adsp_stop();
+	darwin_mpss_stop();
+}

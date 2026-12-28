@@ -211,13 +211,16 @@ blk_read(struct blk_device *d, uint64_t offset, void *data, size_t len)
 	/* wait for it to come back; a read off the host's disk should take microseconds */
 	clock_interval_to_deadline(10, NSEC_PER_SEC, &deadline);
 	for (;;) {
+		/* Upstream a1458884: sample the clock before checking the used ring so preemption never drops a completed I/O. */
+		bool late = mach_absolute_time() > deadline;
+
 		__builtin_arm_dmb(0xb);
 		if (d->used->idx != d->seen) {
 			d->seen = d->used->idx;
 			VIRTIO_USED_READ_BARRIER();     /* (the status byte after the index) */
 			break;
 		}
-		if (mach_absolute_time() > deadline) {
+		if (late) {
 			/*
 			 * The request stays the device's (its descriptors on the ring, the caller's buffer behind them): nothing
 			 * more is asked of it, or the next request's descriptors would be taken for this one's when it ends.

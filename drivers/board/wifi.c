@@ -2093,8 +2093,12 @@ glink_reset(void)
 static uint32_t
 glink_waiting(void)
 {
-	return glink_queue_unread(smem_word(glink.descriptor + GLINK_THEIR_HEAD), smem_word(glink.descriptor + GLINK_THEIR_TAIL),
-	           glink.theirs_size);
+	uint32_t unread = glink_queue_unread(smem_word(glink.descriptor + GLINK_THEIR_HEAD),
+	    smem_word(glink.descriptor + GLINK_THEIR_TAIL), glink.theirs_size);
+
+	/* Upstream 0fe8e56c: read the DSP's head before the message bytes it published. */
+	darwin_barrier();
+	return unread;
 }
 
 static void
@@ -2106,6 +2110,8 @@ glink_peek(void *to, uint32_t offset, uint32_t count)
 static void
 glink_advance(uint32_t count)
 {
+	/* Upstream 0fe8e56c: complete reading payload bytes before returning tail space to the DSP. */
+	darwin_barrier();
 	smem_poke(glink.descriptor + GLINK_THEIR_TAIL,
 	    glink_queue_after(smem_word(glink.descriptor + GLINK_THEIR_TAIL), count, glink.theirs_size));
 }

@@ -9,7 +9,7 @@
   `xnu-deps/`.
 - `components/`: each file keeps the licence of where it came from. What came from `userland/` and `darwin/`
   (the Metal device and its compiler's tests, the camera's capture device, the audio plug-in, the libraries put
-  into Darwin's programs) keeps HackiOS's, as above; `components/metal/plugin/` (hakios-metal) and the files with an
+  into Darwin's programs) keeps HackiOS's, as above; `graphics/arcturus/` (Arcturus Engine) and the files with an
   `SPDX-License-Identifier` say their own.
 - `tools/`, `workbench/`, `arch/arm64/boot/dts/`, `bench`, `build.config.*` of this repository and the documentation written
   for it: MIT (`LICENSES/preferred/MIT`).
@@ -79,7 +79,8 @@ Standalone original files authored by `crrc123321` for the Xiaomi Mi 11 (`venus`
 top-level `README.md`, `AGENTS.md`, `docs/venus/*`, `arch/arm64/boot/dts/venus/*`, `arch/arm64/boot/mkdualboot.sh`,
 `tools/fetchlog.py`, `drivers/board/video.c`, `drivers/board/video.h`, `drivers/board/video_hfi_gen1.h`,
 `drivers/iokit/BoardVideoParavirt.cpp`, `drivers/iokit/BoardVideoParavirtWire.h`, `workbench/video_hfi_test.c`,
-`workbench/vtpv_wire_test.c`, `graphics/arcturus/validation/fixtures/ycbcr_shaders_bc.hpp`,
+`workbench/vtpv_wire_test.c`, `workbench/fakekernel/libkern/crypto/sha2.h`,
+`graphics/arcturus/validation/fixtures/ycbcr_shaders_bc.hpp`,
 `graphics/arcturus/tools/kernels/ycbcr_*.ll`,
 and standalone userland helper files carrying `SPDX-License-Identifier: LicenseRef-MITNC-1.1` —
 are licensed under the **MIT + No Capture License (MITNC-1.1)** (`LICENSES/other/MITNC-1.1`, Copyright (c) 2026 crrc123321).

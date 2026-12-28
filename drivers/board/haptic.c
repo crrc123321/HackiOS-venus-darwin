@@ -569,6 +569,8 @@ wait_standby_until(uint64_t until)
 	states_seen = 0;
 	for (;;) {
 		uint8_t state = 0xff;
+		/* Upstream a1458884: sample the clock before polling so one final look happens after the deadline. */
+		bool late = now_us() >= until;
 
 		if (!get(reg_glb_state(), &state)) {
 			return false;
@@ -577,7 +579,7 @@ wait_standby_until(uint64_t until)
 		if ((state & 0x0f) == 0) {
 			return true;
 		}
-		if (now_us() >= until) {
+		if (late) {
 			return false;
 		}
 		wait_ms(2);

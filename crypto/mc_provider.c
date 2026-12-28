@@ -4,21 +4,24 @@
  * of the open-source release and cannot be loaded into this static kernel.
  *
  * Provided:
- *   - digests: MD5, SHA-1, SHA-256 (the kernel's built-in), SHA-384, SHA-512
+ *   - digests: MD5, SHA-1, SHA-256, SHA-384, SHA-512 (mc_digests.c, and with the
+ *     processor's instructions mc_sha_arm.c)
  *   - HMAC over those digests
  *   - the kernel PRNG, an HMAC-DRBG (SHA-256) seeded from the boot seed and
  *     reseeded from the kernel entropy collector
  *   - the small non-cryptographic generator the VM layer asks for
  *
  *   - AES in ECB, CBC and CTR modes (mc_aes.c; the TCP stack needs it at boot)
+ *   - AES-XTS (mc_aes_xts.c): the swap's and the compressor's encryption, volumes
+ *   - AES-GCM (mc_aes_gcm.c, its hash in mc_ghash.c): IPsec
+ *   - ChaCha20-Poly1305 (mc_chachapoly.c, mc_poly1305.c): IPsec
  *
- * Refused: DES, 3DES and ChaCha20-Poly1305 have descriptors whose every call
+ * Refused: DES and 3DES, broken long ago, have descriptors whose every call
  * fails, because IPsec offers them and the kernel calls through those
  * pointers unchecked; an SA that asks for one is refused instead.
  *
- * NOT provided (function pointers left NULL; using them will fault): AES-XTS,
- * AES-GCM, RSA. Encrypted volumes and signature checks need those (the kernel
- * checks for a missing GCM itself); the boot path to a ramdisk shell does not.
+ * NOT provided (function pointers left NULL; using them will fault): RSA.
+ * Signature checks need it; the boot path to a ramdisk shell does not.
  */
 #include <mach/mach_types.h>
 #include <kern/clock.h>
@@ -31,6 +34,7 @@
 #include <libkern/crypto/register_crypto.h>
 #include <libkern/crypto/rand.h>
 #include <libkern/section_keywords.h>
+#include <os/atomic_private.h>     /* os_atomic_load */
 #include <corecrypto/cc_error.h>
 #include <corecrypto/cc_priv.h>
 #include <corecrypto/ccdes.h>
@@ -43,6 +47,8 @@
 #include <prng/random.h>
 #include <string.h>
 
+#include "mc_chachapoly.h"
+#include "mc_cpu.h"
 #include "minicrypto.h"
 
 #ifndef MIN
@@ -99,7 +105,7 @@ mc_prng_init_with_getentropy(struct cckprng_ctx *ctx __unused, unsigned max_ngen
 	static const char ps[] = "xnu minicrypto kernel prng";
 
 	simple_lock_init(&mc_prng.lock, 0);
-	mc_prng_custom.di = &ccsha256_ltc_di;
+	mc_prng_custom.di = &mc_sha256_di;
 	mc_prng_custom.strictFIPS = 0;
 	ccdrbg_factory_nisthmac(&mc_prng_info, &mc_prng_custom);
 	if (mc_prng_info.size > sizeof(mc_prng.state)) {
@@ -454,7 +460,7 @@ mc_di_find(crypto_digest_alg_t alg)
 	case CRYPTO_DIGEST_ALG_SHA1:
 		return &mc_sha1_di;
 	case CRYPTO_DIGEST_ALG_SHA256:
-		return ccsha256_di();
+		return &mc_sha256_di;
 	case CRYPTO_DIGEST_ALG_SHA384:
 		return &mc_sha384_di;
 	case CRYPTO_DIGEST_ALG_SHA512:
@@ -637,15 +643,16 @@ mc_hmac_verify(crypto_digest_alg_t alg, const void *key, size_t key_size, const 
 	return ok;
 }
 
-/* ---------------------------------- DES, 3DES, ChaCha20-Poly1305 --- */
+/* ------------------------------------------------------- DES, 3DES --- */
+
 /*
- * Not implemented, but IPsec offers them and the kernel's wrappers call
- * through these pointers without looking for NULL. So each has a descriptor
+ * IPsec offers both and calls through their descriptors without looking, so
+ * a null pointer there would be a panic at the first SA. What it finds is one
  * that refuses: init and every operation fail and zero what they would have
- * written, and the DES weak-key test calls every key weak. An SA asking for
- * DES or 3DES is refused when it is added, one asking for ChaCha20-Poly1305
- * when it is first keyed. The context size is small but not zero, so the
- * wrappers' check that it fits their own context passes.
+ * written, so nothing goes out as if it were encrypted, and an SA asking for
+ * DES or 3DES is refused when it is added; the weak-key test calls every key
+ * weak. The context's size is small but not zero, so the wrappers' check that
+ * it fits their own context passes.
  */
 #define MC_REFUSED_CTX_SIZE 16
 
@@ -704,90 +711,34 @@ mc_refused_des_key_set_odd_parity(void *key __unused, unsigned long length __unu
 {
 }
 
+/* --------------------------------------------------- chacha20-poly1305 --- */
+
+static const struct ccchacha20poly1305_info mc_chachapoly_info;
+
 static const struct ccchacha20poly1305_info *
-mc_refused_chacha_info(void)
+mc_chachapoly_get_info(void)
 {
-	return NULL;
+	return &mc_chachapoly_info;
 }
 
-static int
-mc_refused_chacha_init(const struct ccchacha20poly1305_info *info __unused, ccchacha20poly1305_ctx *ctx,
-    const uint8_t *key __unused)
-{
-	cc_clear(sizeof(*ctx), ctx);
-	return CCMODE_NOT_SUPPORTED;
-}
-
-static int
-mc_refused_chacha_reset(const struct ccchacha20poly1305_info *info __unused, ccchacha20poly1305_ctx *ctx __unused)
-{
-	return CCMODE_NOT_SUPPORTED;
-}
-
-static int
-mc_refused_chacha_setnonce(const struct ccchacha20poly1305_info *info __unused, ccchacha20poly1305_ctx *ctx __unused,
-    const uint8_t *nonce __unused)
-{
-	return CCMODE_NOT_SUPPORTED;
-}
-
-static int
-mc_refused_chacha_incnonce(const struct ccchacha20poly1305_info *info __unused, ccchacha20poly1305_ctx *ctx __unused,
-    uint8_t *nonce __unused)
-{
-	return CCMODE_NOT_SUPPORTED;
-}
-
-static int
-mc_refused_chacha_aad(const struct ccchacha20poly1305_info *info __unused, ccchacha20poly1305_ctx *ctx __unused,
-    size_t nbytes __unused, const void *aad __unused)
-{
-	return CCMODE_NOT_SUPPORTED;
-}
-
-static int
-mc_refused_chacha_crypt(const struct ccchacha20poly1305_info *info __unused, ccchacha20poly1305_ctx *ctx __unused,
-    size_t nbytes, const void *in __unused, void *out)
-{
-	cc_clear(nbytes, out);
-	return CCMODE_NOT_SUPPORTED;
-}
-
-static int
-mc_refused_chacha_finalize(const struct ccchacha20poly1305_info *info __unused, ccchacha20poly1305_ctx *ctx __unused,
-    uint8_t *tag)
-{
-	cc_clear(CCCHACHA20POLY1305_TAG_NBYTES, tag);
-	return CCMODE_NOT_SUPPORTED;
-}
-
-static int
-mc_refused_chacha_verify(const struct ccchacha20poly1305_info *info __unused, ccchacha20poly1305_ctx *ctx __unused,
-    const uint8_t *tag __unused)
-{
-	return CCMODE_NOT_SUPPORTED;
-}
-
-static const struct ccchacha20poly1305_fns mc_refused_chacha = {
-	.info = mc_refused_chacha_info,
-	.init = mc_refused_chacha_init,
-	.reset = mc_refused_chacha_reset,
-	.setnonce = mc_refused_chacha_setnonce,
-	.incnonce = mc_refused_chacha_incnonce,
-	.aad = mc_refused_chacha_aad,
-	.encrypt = mc_refused_chacha_crypt,
-	.finalize = mc_refused_chacha_finalize,
-	.decrypt = mc_refused_chacha_crypt,
-	.verify = mc_refused_chacha_verify,
+static const struct ccchacha20poly1305_fns mc_chachapoly = {
+	.info = mc_chachapoly_get_info,
+	.init = mc_ccp_init,
+	.reset = mc_ccp_reset,
+	.setnonce = mc_ccp_setnonce,
+	.incnonce = mc_ccp_incnonce,
+	.aad = mc_ccp_aad,
+	.encrypt = mc_ccp_encrypt,
+	.finalize = mc_ccp_finalize,
+	.decrypt = mc_ccp_decrypt,
+	.verify = mc_ccp_verify,
 };
 
 /* ------------------------------------------------------ registration --- */
 
 /*
  * The kernel keeps only a pointer to this (g_crypto_funcs, itself read-only
- * after lockdown), so the table becomes read-only then too. Everything is set
- * here but SHA-256, whose descriptor the kernel's built-in corecrypto picks at
- * run time (ccsha256_di) and init fills in.
+ * after lockdown), so the table becomes read-only then too.
  */
 SECURITY_READ_ONLY_LATE(static struct crypto_functions) mc_funcs = {
 	.ccdigest_init_fn = ccdigest_init,
@@ -796,6 +747,7 @@ SECURITY_READ_ONLY_LATE(static struct crypto_functions) mc_funcs = {
 	.ccdigest_fn = mc_ccdigest,
 	.ccmd5_di = &mc_md5_di,
 	.ccsha1_di = &mc_sha1_di,
+	.ccsha256_di = &mc_sha256_di,
 	.ccsha384_di = &mc_sha384_di,
 	.ccsha512_di = &mc_sha512_di,
 
@@ -809,7 +761,13 @@ SECURITY_READ_ONLY_LATE(static struct crypto_functions) mc_funcs = {
 	.ccaes_cbc_encrypt = &mc_aes_cbc_encrypt,
 	.ccaes_cbc_decrypt = &mc_aes_cbc_decrypt,
 	.ccaes_ctr_crypt = &mc_aes_ctr_crypt,
-	.ccchacha20poly1305_fns = &mc_refused_chacha,
+	.ccaes_xts_encrypt = &mc_aes_xts_encrypt,
+	.ccaes_xts_decrypt = &mc_aes_xts_decrypt,
+	.ccaes_gcm_encrypt = &mc_aes_gcm_encrypt,
+	.ccaes_gcm_decrypt = &mc_aes_gcm_decrypt,
+	.ccgcm_init_with_iv_fn = mc_aes_gcm_init_with_iv,
+	.ccgcm_inc_iv_fn = mc_aes_gcm_inc_iv,
+	.ccchacha20poly1305_fns = &mc_chachapoly,
 
 	.ccdes_ecb_encrypt = &mc_refused_des_ecb,
 	.ccdes_ecb_decrypt = &mc_refused_des_ecb,
@@ -844,6 +802,29 @@ SECURITY_READ_ONLY_LATE(static struct crypto_functions) mc_funcs = {
 	.hmac_verify_fn = mc_hmac_verify,
 };
 
+static const char *
+mc_selftests(void)
+{
+	const char *failed = mc_digest_selftest();
+
+	if (failed == NULL) {
+		failed = mc_aes_selftest();
+	}
+	if (failed == NULL) {
+		failed = mc_aes_xts_selftest();
+	}
+	if (failed == NULL) {
+		failed = mc_aes_gcm_selftest();
+	}
+	if (failed == NULL) {
+		failed = mc_chacha_selftest();
+	}
+	if (failed == NULL) {
+		failed = mc_chachapoly_selftest();
+	}
+	return failed;
+}
+
 /*
  * Runs where the corecrypto kext would normally have been started: before
  * the first consumer in the EARLY_BOOT stage (kmem's random generator).
@@ -852,24 +833,27 @@ __startup_func
 static void
 minicrypto_init(void)
 {
-	const char *failed = mc_digest_selftest();
-	if (failed == NULL) {
-		failed = mc_aes_selftest();
-	}
-	if (failed == NULL) {
-		failed = mc_chacha_selftest();
-	}
+	const char *failed = mc_selftests();
+
 	if (failed != NULL) {
 		panic("minicrypto: %s self-test failed", failed);
 	}
+	/* the portable forms are right; the same again with the processor's own instructions, if it has them */
+	mc_cpu_init();
+	failed = mc_selftests();
+	if (failed != NULL) {
+		panic("minicrypto: %s self-test failed with the processor's instructions", failed);
+	}
 
-	mc_funcs.ccsha256_di = ccsha256_di();
 	if (register_crypto_functions(&mc_funcs) != 0) {
 		return; /* a real provider got there first */
 	}
 	/* The PRNG context is ours; the kernel only hands the pointer back to us. */
 	register_and_init_prng((struct cckprng_ctx *)(void *)&mc_prng, &mc_prng_funcs);
-	printf("minicrypto: registered (md5, sha1, sha2, hmac, aes-ecb/cbc/ctr, hmac-drbg prng with chacha20 per CPU); no "
-	    "xts/gcm, no RSA; des, 3des and chacha20-poly1305 refused\n");
+	printf("minicrypto: registered (md5, sha1, sha2, hmac, aes-ecb/cbc/ctr/xts/gcm, chacha20-poly1305, hmac-drbg prng with chacha20 per CPU); no "
+	    "RSA; des and 3des refused\n");
+	printf("minicrypto: the processor's instructions for%s%s%s%s%s%s\n", mc_cpu.aes ? " aes" : "", mc_cpu.pmull ? " ghash" : "",
+	    mc_cpu.sha1 ? " sha1" : "", mc_cpu.sha256 ? " sha256" : "", mc_cpu.sha512 ? " sha512" : "",
+	    mc_cpu.aes || mc_cpu.sha1 || mc_cpu.sha256 ? "" : " nothing");
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, minicrypto_init);

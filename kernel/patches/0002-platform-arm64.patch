@@ -1284,7 +1284,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  }
  
 +extern void loader_return(void);
-+extern void darwin_adreno_stop(void);
++extern void darwin_drivers_stop(void);
 +extern void darwin_psci_poweroff(boolean_t reboot);
 +
  __attribute__((noreturn))
@@ -1295,7 +1295,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		PEHaltRestart(kPEHaltCPU);
  	}
 +	/* Standalone mode (loader_return_after=0): truly power off / reset via PSCI. */
-+	darwin_adreno_stop();
++	darwin_drivers_stop();
 +	{
 +		uint32_t ret_after = 0;
 +		if (!PE_parse_boot_argn("loader_return_after", &ret_after, sizeof(ret_after)) || ret_after == 0) {

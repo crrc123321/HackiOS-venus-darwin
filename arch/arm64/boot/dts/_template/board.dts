@@ -24,8 +24,9 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
-	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
+	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-synaptics, touch-st-fts, speaker-aw88261, speaker-cs35l41,
+	// haptic-aw86927, haptic-aw8697, imu-lsm6dso, imu-bmi160, torch-pm8350c, camera-sm7325, video-vpu2,
+	// wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -42,6 +43,7 @@
 		// restore = <307>;             // qcom,mdss-brightness-init-level: the panel is left at this for the loader
 		// bytes = <2>;                 // 2 when max is above 255
 		// byte-order = "msb-first";    // "msb-first" when the node has qcom,mdss-dsi-bl-inverted-dbv, else "lsb-first"
+		// als-scale = <1000>;          // optional: per-panel ambient light sensor scaling factor (per-mille; 0: default)
 	};
 
 	// Holding the processors back when hot (Documentation/thermal.md). Leave the section out until thermal { } and
@@ -49,6 +51,9 @@
 	// thermal {
 		// floor-mhz = <1000 1100 1100>; // the slowest each group of cores is held back to: one value for each
 		//                              // group of the SoC file's cpufreq { } domain-cores
+		// trip = <75>;                 // optional: SoC throttle trip temperature in degrees C
+		// clear = <71>;                // optional: SoC throttle clear (hysteresis) temperature in degrees C
+		// critical = <92>;             // optional: critical thermal cap temperature in degrees C
 	// };
 
 	// The keys, for the feature "buttons-pmic". A peripheral is SPMI slave << 8 | the high byte of its
@@ -174,6 +179,8 @@
 			// focus-motor = "dw9800"; // optional: a DW9800 moves the lens (an actuator node with compatible dw9800)
 			// focus-supply = "ldoc9 2800mV"; // optional: its supply, when it is switched (the actuator's
 			//                      // cam_vaf-supply: its RPMh name, and the node's rgltr-min-voltage)
+			// ois = "bu24721";     // optional: optical image stabilization controller chip name
+			// ois-supply = "ldoc9 2800mV"; // optional: OIS power supply (RPMh name + mV)
 			// upside-down;         // optional: its pictures come out turned half round from the way Darwin has that
 			//                      // camera's -- seen on the phone: add it when Darwin shows that camera upside down
 		// };
@@ -226,6 +233,14 @@
 		//                              // reserved-memory node the DSP's memory-region points at
 		// charge-counter-divisor = <100>; // 100 when the battery manager counts charge in 1/100 uAh (a gauge that is
 		//                              // not a BQ: Linux's qti_battery_charger.c); left out: in uAh
+		// slpi-memory = <0x8a000000>;  // optional: SLPI sensor DSP reserved memory base (when separate from ADSP)
+		// slpi-memory-size = <0x01e00000>; // optional: SLPI reserved memory size
+		// fastrpc-stream = <0x1800>;   // optional: FastRPC SMMU stream ID override
+	// };
+
+	// The Qualcomm Venus / VPU 2.0 video accelerator, for the feature "video-vpu2".
+	// video {
+		// image = "vpu20_2v.mbn";      // signed Venus VPU firmware image filename inside the board's firmware pack
 	// };
 
 	// The GPU, for the feature "gpu-a660" (Documentation/drivers.md). From the SoC's -gpu.dtsi in the Android device
@@ -250,6 +265,7 @@
 		// default-speed = <4>;         // which of them to run at, counted from 1
 		// alt-model = "Adreno 643";    // qcom,gpu-models: another name for the parts with the speed bins
 		// alt-bins = <0xac 0xbe>;      // ... listed here
+		// zap-memory = <0x8b500000>;   // optional: reserved memory physical address for GPU zap shader
 	// };
 
 	// The Wi-Fi radio, for the driver's layer in the kernel (board/lx.c). Left out: a WCN6750, no pool.
@@ -264,6 +280,8 @@
 		//                              // and its sw-ctrl, from the Wi-Fi and Bluetooth nodes' gpios
 		// supplies = "smpb7", "smpb1", "smpb8"; // optional, only looked up: RPMh's names of the regulators behind the
 		//                              // radio's vdd-cx-mx, vdd-1.8-xo and vdd-1.3-rfa (qcom,rpmh-resource-name of each)
+		// radio-addresses = <0x20000000>; // optional: PCIe Wi-Fi radio IOVA base address
+		// msi-register = <0x17a00040>; // optional: GIC ITS / MSI target register address for PCIe Wi-Fi
 		// board-data = "bdwlan.elf";   // optional: the file of the radio's board data that the phone's Android loads
 		//                              // (vendor/firmware or the modem partition: bdwlan*, bd_*.elf); board.bin if not said
 		// regdb = "regdb_oem.bin";    // optional: its regulatory database, likewise; regdb.bin if not said
@@ -316,6 +334,7 @@
 		// uart-pins = <24 25 26 27>;      // TLMM CTS, RTS, TX, RX, in that order
 		// uart-function = <1>;           // TLMM alternate function
 		// enable-ppid = <0x38a>;          // PMIC GPIO: (sid << 8) | (base >> 8)
+		// enable-gpio = <85>;             // optional: TLMM GPIO for Bluetooth enable when not on a PMIC GPIO
 		// sw-ctrl = <18>;                // TLMM input, controller ready
 		// supplies = "L2D_E0", "S2D_E0", "S4D_E0", "S4F_E0", "L3D_E0", "S3D_E0"; // RPMh VRM names, power order
 		// supply-mv = <1800 864 1840 1256 1200 2156>; // millivolts, same order

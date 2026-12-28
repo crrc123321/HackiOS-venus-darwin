@@ -843,7 +843,11 @@ int arcturus_engine_texture_plan_bytes(unsigned type, unsigned pixelFormat, unsi
 uint64_t arcturus_engine_texture_allocated_bytes(arcturus_engine_texture* t) { return t->texture->buffer()->length(); }
 
 unsigned arcturus_engine_texture_iosurface(arcturus_engine_texture* t) { return t->texture->surface(); }
-uint64_t arcturus_engine_texture_resource_id(arcturus_engine_texture* t) { return t->texture->resourceId(); }
+uint64_t arcturus_engine_texture_resource_id(arcturus_engine_texture* t) {
+    /* A texture referenced via bindless argument buffer may be sampled indirectly: ensure zeroed. */
+    t->texture->buffer()->ensureZeroed();
+    return t->texture->resourceId();
+}
 uint64_t arcturus_engine_sampler_resource_id(arcturus_engine_sampler* s) { return s->sampler.id; }
 
 void arcturus_engine_texture_free(arcturus_engine_texture* t) { delete t; }

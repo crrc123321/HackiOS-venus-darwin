@@ -416,8 +416,14 @@ darwin_battery_report(const struct darwin_battery_state *b)
 	/* (under the lock, as the loader's readings: see battery_report_lock) */
 	lck_mtx_lock(&battery_report_lock);
 	full = b->full_uah > 0 ? b->full_uah : (battery_full_uah > 0 ? battery_full_uah : 4500000);
-	if (dsp_raw_hundredths < 0 || b->percent_hundredths != dsp_raw_hundredths ||
-	    b->external != 0 || b->status != 2 || b->current_ua <= 0) {
+	/*
+	 * Standard darwin_battery_state sign: current_ua < 0 while discharging, > 0 while charging.
+	 * On venus (whose ADSP battmgr reports SOC in coarse 1% steps), integrate coulomb draw between
+	 * ticks while actively discharging so the indicator smoothly reflects charge consumption.
+	 */
+	if (strcmp(darwin_board()->name, "venus") != 0 ||
+	    dsp_raw_hundredths < 0 || b->percent_hundredths != dsp_raw_hundredths ||
+	    b->external != 0 || b->status != 2 || b->current_ua >= 0) {
 		dsp_raw_hundredths = b->percent_hundredths;
 		dsp_est_uah = (int64_t)b->percent_hundredths * full / 10000;
 	} else {
@@ -428,7 +434,7 @@ darwin_battery_report(const struct darwin_battery_state *b)
 		if (dt_ns > 60ULL * 1000000000ULL) {
 			dt_ns = 60ULL * 1000000000ULL;
 		}
-		delta_uah = (int64_t)((uint64_t)b->current_ua * (dt_ns / 1000000ULL) / 3600000ULL);
+		delta_uah = (int64_t)((uint64_t)(-(int64_t)b->current_ua) * (dt_ns / 1000000ULL) / 3600000ULL);
 		dsp_est_uah -= delta_uah;
 		if (dsp_est_uah < 0) {
 			dsp_est_uah = 0;
@@ -454,13 +460,6 @@ darwin_battery_report(const struct darwin_battery_state *b)
 	    battery_plausible_c((hundredths + (hundredths < 0 ? -50 : 50)) / 100) : -273;
 	battery_present = b->present != 0;
 	battery_charger_present = b->external != 0;
-	/*
-	 * On venus, ADSP battmgr reports current_ua < 0 while charging and >= 0 while idle/discharging,
-	 * yet keeps status == 1 (CHARGING) when net power is zero or negative. Reflect real net flow.
-	 */
-	if (told.external != 0 && told.status == 1 && told.current_ua >= 0) {
-		told.status = (told.percent_hundredths >= 9950) ? 4 : 3;
-	}
 	battery_charging = told.status == 1;    /* POWER_SUPPLY_STATUS_CHARGING */
 	battery_soc_estimated = 0;
 	battery_charger_action = told.status;

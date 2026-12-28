@@ -10,8 +10,43 @@ tags yet, so the current work is one section.
   stays `darwin` (`darwin_board()`, `/dev/darwin-touch`), and the documents now use those names too. Licences, copyright
   lines and other people's repositories keep theirs.
 
+- **The GPU's shaders, compiled once.** A run from RAM starts with an empty `/var`, so the window server compiled every
+  shader again while a finger was on the screen. The small image's jobs hand each compiled shader to the computer as it
+  is made (`to_bench --watch`), and xnu-uefi's `run.sh` puts them into the next small image.
+  `darwin/tools/bench-out.py --stages` keeps the compute kernels too, which it used to throw away, and `--most MB` keeps
+  the payload under its 64 MB. Tried against a stand-in for the phone, **not on one yet**.
+  ([metal-plugin.md](Documentation/metal-plugin.md))
+
+- **The graphics engine no longer needs an Adreno.** Arcturus has a second way to run Metal: the phone's own processor.
+  With `metal=1` the GPU draws where the engine drives it, and the processor on every other phone, with nothing to set;
+  `metal_cpu=1` asks for the processor anywhere and `metal_cpu=0` forbids it. It runs the same shaders and passes and is
+  slower than a GPU. Against a Mac's real GPU 177 comparisons of shaders, textures and pictures agree. On the POCO X5 Pro
+  with its GPU off iOS starts and draws this way, at 10 to 20 frames a second: usable, not smooth. Mali and other GPUs
+  still have no driver of their own; where one goes is in [the engine's README](graphics/arcturus/README.md). The
+  Adreno's machine code is what it was, on the 3398 iOS shaders compared before and after.
+- **Drawing with the processor, faster and kinder to the phone.** A layer of one colour costs a tenth to a thirtieth of
+  what it did on one core, an image or a gradient a third to a half; a blur costs what it did. The short ways
+  give the same bytes as the long one, on 8000 pictures made at random. While the phone is hot the engine draws with
+  fewer cores, on a phone with no thermometer with half of them, and a window server that dies four times within three
+  minutes is left to CoreAnimation's own software drawing until the next boot. What is painted over is not drawn, and no
+  more than two frames wait their turn: on a phone, without that, a touch was seen up to 18 seconds later. Half of a
+  phone's cores draw, or as many as the new boot argument `metal_threads` says: with all of them the POCO restarted by
+  itself once, and was no faster.
+- **Two shader functions corrected, on the Adreno too.** Packing and unpacking sRGB colours left out the sRGB curve, and
+  asking a texture for its level of detail read a pixel instead. No shader of the home screen uses either.
+
 ### For whoever brings up a phone
 
+- **Synaptics and Novatek touch screens on SPI, and the touch driver found out by asking.** A board lists `touch-spi`
+  for a Synaptics TouchComm or a Novatek NT36xxx controller; the driver asks which is there, and takes its size from
+  the controller. A Novatek's firmware comes from the phone's own vendor partition, through the files the loader read.
+  When the driver a board lists finds nobody, the others on SPI that its `touch { }` has the wiring for are tried,
+  each once, so a phone sold with two makers' panels needs one package. Run against models, **not on a phone yet**.
+  ([drivers.md](Documentation/drivers.md), [porting.md](Documentation/porting.md))
+- **The touch controller's wiring from the phone's tree.** `tools/boards.py new --dts` now writes the engine, the
+  bus's four pins, interrupt, reset, supplies and coordinates into `touch { }`, and `compare` checks a package against
+  them. On the POCO X5 Pro's tree it finds the values the working package has; the clocks, votes and straps are in no
+  tree. The SoC's pin controller is no longer taken for the audio DSP's when the tree has both.
 - **The way from nothing to a package, walked with a made-up phone, and what it tripped on put right.** One page has
   the whole layout of a phone's repository: every file and directory, who writes it and whether it is committed
   ([porting.md](Documentation/porting.md), "Or keep it in a repository of your own"). Bringing a package in from the
@@ -253,7 +288,7 @@ tags yet, so the current work is one section.
   takes the answer of the device's cache flush after a write (`ufs_service.c`): a failed flush and a read back from the
   cache said "written" of blocks not on the flash. A review of the whole write path found nothing that could write
   outside the darwin partition or at the wrong block.
-- The Metal plug-in (`components/metal/plugin`, five new tests): a draw into another slice or depth layer of the same
+- The Metal plug-in (`graphics/arcturus`, five new tests): a draw into another slice or depth layer of the same
   texture joined the open pass and landed on the first slice; a mip level past the texture's made the default viewport
   loop four billion times; a fragment shader with enough varyings wrote past the link's mask into the position's
   location; and a command buffer, or a tile pass's draws, longer than an indirect buffer's 2^20 words was handed to the
@@ -356,11 +391,11 @@ tags yet, so the current work is one section.
   had given up, every send still waited five seconds for it (now `ENOTCONN` at once); text the DSP writes (its last
   words, entry and channel names) reached the log raw, escape sequences and all; and the DSP's QRTR hello went
   unanswered after it opened the channel again.
-- The Metal shader reader (both copies of the AIR bitcode reader, `components/metal`): a fuzzer found 135 inputs that
+- The Metal shader reader (both copies of the AIR bitcode reader): a fuzzer found 135 inputs that
   crashed it -- writes far out of bounds, numbers from the file used as pointers, unbounded recursion on types, counts
   never checked, quadratic time. Every count is now bounded by the bits left, forward references and metadata ids are
   checked, recursive and too-deep types are refused, layouts are cached, and `.metallib` offsets are checked. A new
-  sanitizer check, `components/metal/tools/air/readercheck.sh`, reads the 35 good modules and refuses 70 bad ones;
+  sanitizer check, `readercheck.sh`, reads the 35 good modules and refuses 70 bad ones;
   ten minutes of fuzzing each copy afterwards found nothing. Over the 41146 shader modules of Darwin 27's own
   `.metallib` files the reader prints the same as before for every module it read before, and refuses none it read.
 - Wi-Fi's WPA2 handshake (`kernel/lx`): a forged message 1 from anyone in range between the access point's messages 1
@@ -553,7 +588,7 @@ tags yet, so the current work is one section.
   pixel types were read as 16-bit; the Metal drawable's first use on two threads at once gave one of them no GPU; a
   PosterBoard dictionary leaked on every retried check.
 
-- The Metal driver's core (`components/metal/plugin`), all found in review before a phone has run it: an indirect
+- The Metal driver's core (`graphics/arcturus`), all found in review before a phone has run it: an indirect
   draw's, an indirect dispatch's, a visibility result's and an argument-buffer member's offset were each added to a
   size and the sum could wrap past the buffer and still pass the bounds test, so the GPU read or wrote just before a
   buffer (one client's memory is every client's); a surface wrapped again while its `Buffer` was being destroyed

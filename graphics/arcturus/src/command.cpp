@@ -61,7 +61,7 @@ std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset) {
 std::atomic<uint32_t> gBuffersMade{0}, gBuffersReused{0};
 std::atomic<uint64_t> gBytesMade{0};
 
-std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zero) {
+std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zero, bool* reusedOut) {
     int error = 0;
     bool reused = false;
     std::unique_ptr<Bo> bo = gpu.newBo(length, kBoWriteCombined, &error, zero, &reused);
@@ -80,7 +80,21 @@ std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, b
         gBuffersMade++;
         gBytesMade += length;
     }
+    if (reusedOut != nullptr) *reusedOut = reused;
     return addressed(new Buffer(std::move(bo), length));
+}
+
+void Buffer::ensureZeroed() const {
+    if (!unzeroed_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> g(lazyLock_);
+    if (unzeroed_.load(std::memory_order_relaxed)) {
+        if (bo_ != nullptr && bo_->cpu() != nullptr && unzeroedOffset_ < bo_->size()) {
+            memset(static_cast<uint8_t*>(bo_->cpu()) + unzeroedOffset_, 0, size_t(bo_->size() - unzeroedOffset_));
+        }
+        unzeroed_.store(false, std::memory_order_release);
+    }
 }
 
 std::shared_ptr<Buffer> newMemorylessBuffer(Gpu& gpu, uint64_t length) {
@@ -709,6 +723,12 @@ bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& 
     if (length == 0) {
         return true;
     }
+    from.ensureZeroed();
+    if (toOffset != 0 || length < to.length()) {
+        to.ensureZeroed();
+    } else {
+        to.markInitialized();
+    }
     if (fromOffset % 4 || toOffset % 4 || length % 4) {
         // the command processor moves words; a copy of bytes goes through the 2D engine instead (a pass of its own).
         // MapKit's snapshot service copies rows of 2 bytes into its textures.
@@ -752,6 +772,11 @@ bool CommandBuffer::fill(const Buffer& b, uint64_t offset, uint64_t length, uint
     }
     if (length == 0) {
         return true;
+    }
+    if (offset != 0 || length < b.length()) {
+        b.ensureZeroed();
+    } else {
+        b.markInitialized();
     }
     uint32_t word = uint32_t(value) * 0x01010101u;
     uint64_t words = length / 4, base = b.gpuAddress() + offset;

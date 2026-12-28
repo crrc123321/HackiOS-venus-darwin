@@ -59,6 +59,7 @@ static uint64_t payload_override_base;
 #include "src/dsu.c"              /* the Darwin system image as an Android DSU image ("oem dsu") */
 #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
 #include "src/commands.c"         /* the commands taken over USB */
+#include "src/bootmenu_icons.h"   /* anti-aliased icons and sprites for the graphical dual-boot menu */
 #include "src/bootmenu.c"         /* graphical dual-boot menu (HyperOS 4 / iOS 27) */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
 

@@ -2995,6 +2995,63 @@ ws_frame(char *out, size_t size, uintptr_t address, uintptr_t cache, size_t cach
 static mach_port_t ws_main;            /* the process's main thread: its outer frames kept, as CoreAnimation's are */
 
 /*
+ * Upstream a9dbd6ae: boot-arg ca_log=TEXT forwards matching window-server os_log lines to the console once each
+ * (useful for debugging detach decisions, backlight idle timers, and CoreAnimation diagnostics).
+ */
+#define CA_LOG_LINES    512
+typedef struct os_log_message_s *os_log_message;
+static char ca_log_text[32];
+static char *(*ca_log_string)(os_log_message);
+static _Atomic uint64_t ca_log_said[CA_LOG_LINES];
+
+static void
+ca_log_line(os_log_message message)
+{
+	char *line = ca_log_string(message);
+	uint64_t is = 14695981039346656037ull;          /* FNV-1a */
+
+	if (line == NULL || strstr(line, ca_log_text) == NULL) {
+		free(line);
+		return;
+	}
+	for (const char *c = line; *c != 0; c++) {
+		is = (is ^ (uint8_t)*c) * 1099511628211ull;
+	}
+	is |= 1;                                        /* 0 marks an empty slot */
+	for (unsigned i = 0; i < CA_LOG_LINES; i++) {
+		uint64_t held = 0;
+
+		if (atomic_compare_exchange_strong(&ca_log_said[(is + i) % CA_LOG_LINES], &held, is)) {
+			say("darwin: ca_log: %s\n", line);
+			break;
+		}
+		if (held == is) {
+			break;
+		}
+	}
+	free(line);
+}
+
+static void
+ca_log_start(const char *arguments)
+{
+	const char *asked = strstr(arguments, "ca_log=");
+	void (*set)(os_log_type_t, void (^)(os_log_type_t, os_log_message)) = (__typeof__(set))dlsym(RTLD_DEFAULT, "os_log_set_hook");
+
+	ca_log_string = (__typeof__(ca_log_string))dlsym(RTLD_DEFAULT, "os_log_copy_message_string");
+	if (asked == NULL || (asked != arguments && asked[-1] != ' ') || set == NULL || ca_log_string == NULL) {
+		return;
+	}
+	asked += strlen("ca_log=");
+	snprintf(ca_log_text, sizeof(ca_log_text), "%.*s", (int)strcspn(asked, " "), asked);
+	set(OS_LOG_TYPE_INFO, ^(__unused os_log_type_t type, os_log_message message) {
+		ca_log_line(message);
+	});
+	say("darwin: ca_log: the window server's log with \"%s\" in it goes here (its informative lines %s)\n", ca_log_text,
+	    os_log_type_enabled(OS_LOG_DEFAULT, OS_LOG_TYPE_INFO) ? "too" : "are off");
+}
+
+/*
  * waitstack=sb: SpringBoard's main thread through each turn of its run loop that lasts over WS_TURN_MS -- what a tap
  * on an icon is followed by before the animation's first frame (some 200 ms on the phone). Every sample's whole stack
  * is counted, each return address once a sample; when the turn ends, "darwin: sbturn:" lines say how many samples it
@@ -3414,11 +3471,142 @@ ws_sampler(void *unused)
 	return NULL;
 }
 
+/*
+ * Upstream a9dbd6ae: boot-arg waitstack=frames samples backboardd's CoreAnimation drawing thread every ~1.4 ms
+ * so frame stalls can be correlated directly against kernel touch_lat=1 / gpu_log=1 timestamps.
+ */
+#define FL_DEPTH        16
+static void *
+frame_looks(void *unused)
+{
+	size_t cache_length = 0, used = 0;
+	const uintptr_t cache = (uintptr_t)_dyld_get_shared_cache_range(&cache_length);
+	uintptr_t before[FL_DEPTH] = { 0 }, low = 0, high = 0;
+	unsigned known = 0, still = 0;
+	thread_act_t drawing = MACH_PORT_NULL;
+	uint64_t chosen = 0;
+	mach_timebase_info_data_t tb;
+	char line[960];
+
+	(void)unused;
+	mach_timebase_info(&tb);
+	pthread_setname_np("darwin.framelooks");
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+	for (;; usleep(still > 200 ? 20000 : 1400)) {
+		const uint64_t now = mach_absolute_time() * tb.numer / tb.denom / 1000;
+		thread_basic_info_data_t basic;
+		mach_msg_type_number_t bn = THREAD_BASIC_INFO_COUNT, sn = ARM_THREAD_STATE64_COUNT;
+		arm_thread_state64_t st;
+		uintptr_t all[96];
+		unsigned n = 0, same = 0;
+
+		if (drawing == MACH_PORT_NULL || now - chosen > 5000000) {
+			thread_act_array_t threads;
+			mach_msg_type_number_t count = 0;
+			uint64_t most = 0;
+
+			chosen = now;
+			if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+				continue;
+			}
+			for (mach_msg_type_number_t t = 0; t < count; t++) {
+				thread_extended_info_data_t ext;
+				mach_msg_type_number_t en = THREAD_EXTENDED_INFO_COUNT;
+
+				if (thread_info(threads[t], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &en) == KERN_SUCCESS &&
+				    strstr(ext.pth_name, "CA::") != NULL && ext.pth_user_time + ext.pth_system_time > most) {
+					most = ext.pth_user_time + ext.pth_system_time;
+					if (drawing != MACH_PORT_NULL) {
+						mach_port_deallocate(mach_task_self(), drawing);
+					}
+					drawing = threads[t];
+					threads[t] = MACH_PORT_NULL;
+				}
+				if (threads[t] != MACH_PORT_NULL) {
+					mach_port_deallocate(mach_task_self(), threads[t]);
+				}
+			}
+			vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_act_t));
+			low = high = 0;
+		}
+		if (drawing == MACH_PORT_NULL || thread_suspend(drawing) != KERN_SUCCESS) {
+			continue;
+		}
+		if (thread_info(drawing, THREAD_BASIC_INFO, (thread_info_t)&basic, &bn) == KERN_SUCCESS &&
+		    thread_get_state(drawing, ARM_THREAD_STATE64, (thread_state_t)&st, &sn) == KERN_SUCCESS) {
+			const uintptr_t sp = (uintptr_t)__darwin_arm_thread_state64_get_sp(st);
+			uintptr_t fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(st);
+
+			if (sp < low || sp >= high) {
+				vm_address_t at = sp;
+				vm_size_t size = 0;
+				vm_region_basic_info_data_64_t region;
+				mach_msg_type_number_t rn = VM_REGION_BASIC_INFO_COUNT_64;
+				mach_port_t object = MACH_PORT_NULL;
+
+				if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&region, &rn, &object) == KERN_SUCCESS) {
+					low = (uintptr_t)at;
+					high = (uintptr_t)(at + size);
+				}
+			}
+			all[n++] = (uintptr_t)ptrauth_strip((void *)__darwin_arm_thread_state64_get_pc(st), ptrauth_key_return_address);
+			if (__darwin_arm_thread_state64_get_lr(st) != 0) {
+				all[n++] = (uintptr_t)ptrauth_strip((void *)__darwin_arm_thread_state64_get_lr(st), ptrauth_key_return_address);
+			}
+			while (n < 96 && (fp & 7) == 0 && fp >= low && fp + 16 <= high) {
+				uint64_t frame[2];
+
+				memcpy(frame, (const void *)fp, sizeof(frame));
+				if (frame[1] != 0) {
+					all[n++] = (uintptr_t)ptrauth_strip((void *)(uintptr_t)frame[1], ptrauth_key_return_address);
+				}
+				fp = frame[0];
+			}
+		}
+		thread_resume(drawing);
+		const unsigned depth = n < FL_DEPTH ? n : FL_DEPTH;
+
+		while (same < depth && same < known && before[same] == all[n - 1 - same]) {
+			same++;
+		}
+		still = same == depth && depth == known && basic.run_state != TH_STATE_RUNNING ? still + 1 : 0;
+		if (still > 200) {
+			if (used != 0) {
+				line[used++] = '\n';
+				write(say_out(), line, used);
+				used = 0;
+			}
+			continue;
+		}
+		if (used == 0) {
+			used = (size_t)snprintf(line, sizeof(line), "darwin: fl %llu", (unsigned long long)now);
+		}
+		used += (size_t)snprintf(line + used, sizeof(line) - used, " %c%u", basic.run_state == TH_STATE_RUNNING ? 'r' : 'w', same);
+		for (unsigned i = same; i < depth; i++) {
+			const uintptr_t at = before[i] = all[n - 1 - i];
+
+			used += (size_t)snprintf(line + used, sizeof(line) - used, ":%lx",
+			    (unsigned long)(at >= cache && at < cache + cache_length ? at - slide : at & 0xffffff));
+		}
+		known = depth;
+		if (used > sizeof(line) - 200) {
+			line[used++] = '\n';
+			write(say_out(), line, used);
+			used = 0;
+		}
+	}
+	return NULL;
+}
+
 static void
 wait_stack_start(const char *arguments)
 {
 	pthread_t thread;
 
+	if (strstr(arguments, "waitstack=frames") != NULL && pthread_create(&thread, NULL, frame_looks, NULL) == 0) {
+		pthread_detach(thread);
+		say("darwin: waitstack=frames: the drawing thread looked at every millisecond or two\n");
+	}
 	if (strstr(arguments, "waitstack=1") == NULL) {
 		return;
 	}
@@ -3591,6 +3779,7 @@ darwin_init(void)
 				say("darwin: caenv: %s=%s for the window server\n", setting, equals + 1);
 			}
 		}
+		ca_log_start(arguments);
 		opengl_es();
 		window_server_fixes();
 		/*

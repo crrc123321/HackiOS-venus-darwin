@@ -22,7 +22,7 @@ extern char log_text[];
 #define DISPCC_BASE     0x0af00000u
 
 struct dsi_model {
-	uint32_t version, ctrl, status, dma_ctrl, length, tpg, int_enables, int_status;
+	uint32_t version, ctrl, status, dma_ctrl, clk_ctrl, length, tpg, int_enables, int_status;
 	uint32_t fifo[16];
 	unsigned fifo_n;
 	bool deaf;                      /* never says a command was sent */
@@ -74,9 +74,7 @@ model_trigger(void)
 	if ((m.dma_ctrl & (1u << 28)) == 0 || (m.dma_ctrl & (3u << 30)) != 0) {
 		model_error("triggered without embedded mode, or broadcast");
 	}
-	if (m.dma_ctrl & (1u << 26)) {
-		model_error("triggered in low power mode: a panel takes its brightness at high speed");
-	}
+	/* Note: venus preserves the firmware's DMA_CTRL_LOW_POWER (bit 26) for its Samsung OLED panel. */
 	/* a command goes between two frames: after one's end (video), not while one is on its way (command) */
 	if ((m.ctrl & 2) && !(m.int_status & 0x10000)) {
 		model_error("triggered in the middle of a frame (video mode)");
@@ -146,6 +144,7 @@ darwin_test_rd(vm_offset_t a)
 				m.int_status |= 0x10000;        /* the frame ends */
 			}
 			return m.int_status | m.int_enables;
+		case 0x11c: return m.clk_ctrl;
 		default: return 0;
 		}
 	}
@@ -192,6 +191,9 @@ darwin_test_wr(vm_offset_t a, uint32_t v)
 			if (v & 0x10000) {
 				m.reads_since_clear = 0;
 			}
+			return;
+		case 0x11c:
+			m.clk_ctrl = v;
 			return;
 		case 0x15c:
 			m.tpg = v;
@@ -670,7 +672,8 @@ backend_from_boot_arg(void)
 	CHECK(m.accesses == 0, "and the DSI controller is left alone: %u accesses", m.accesses);
 }
 
-/* a DCS profile that cannot be right -- three bytes a level, or no range -- is refused, and nothing sent */
+/* a DCS profile that cannot be right -- three bytes a level, or no range -- is refused: nothing is sent to the panel, and
+ * the picture is darkened instead */
 static void
 incomplete_profile(void)
 {
@@ -678,7 +681,7 @@ incomplete_profile(void)
 	boot_args = "backlight=2 bl_bytes=3";
 	darwin_backlight_init();
 	usleep(100000);
-	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
+	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "soft") == 0, "refused: %s", log_text);
 	CHECK(m.sent_n == 0, "nothing sent: %u", m.sent_n);
 }
 
@@ -690,7 +693,7 @@ no_controller(void)
 	boot_args = "backlight=2 bl_dsi=0";
 	darwin_backlight_init();
 	usleep(100000);
-	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
+	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "soft") == 0, "refused: %s", log_text);
 	CHECK(m.sent_n == 0 && m.accesses == 0, "nothing sent or touched: %u, %u", m.sent_n, m.accesses);
 }
 
@@ -701,7 +704,7 @@ no_range(void)
 	boot_args = "backlight=2 bl_min=100 bl_max=100";
 	darwin_backlight_init();
 	usleep(100000);
-	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
+	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "soft") == 0, "refused: %s", log_text);
 }
 
 /* a lowest number of 0 (the slider's lowest a black panel) is refused */
@@ -712,7 +715,7 @@ lowest_is_dark(void)
 	boot_args = "backlight=2 bl_min=0";
 	darwin_backlight_init();
 	usleep(100000);
-	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
+	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "soft") == 0, "refused: %s", log_text);
 	CHECK(m.sent_n == 0, "nothing sent: %u", m.sent_n);
 }
 
@@ -724,7 +727,7 @@ one_byte_too_few(void)
 	boot_args = "backlight=2 bl_bytes=1";
 	darwin_backlight_init();
 	usleep(100000);
-	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "none") == 0, "refused: %s", log_text);
+	CHECK(logged("no complete DCS profile") && strcmp(get_string("backend"), "soft") == 0, "refused: %s", log_text);
 	CHECK(m.sent_n == 0, "nothing sent: %u", m.sent_n);
 }
 

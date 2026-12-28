@@ -69,6 +69,10 @@ named(thread_t thread __unused, const char *name)
 
 int darwin_wifi_say(const char *format __unused, ...) { return 0; }
 int darwin_wifi_tell(const char *format __unused, ...) { return 0; }
+void *darwin_wifi_pcie_driver_memory(unsigned long size __unused, unsigned long long *iova __unused) { return NULL; }
+void *darwin_wifi_pcie_driver_bar(void) { return NULL; }
+uint32_t darwin_wifi_pcie_register_read(uint32_t offset __unused) { return 0; }
+void darwin_wifi_pcie_register_write(uint32_t offset __unused, uint32_t value __unused) { }
 uint32_t darwin_wifi_option(const char *name __unused) { return 0; }
 bool darwin_wifi_radio_map(uint64_t physical __unused, uint64_t size __unused, unsigned long long *address __unused) { return false; }
 bool darwin_wifi_radio_window(uint64_t *window __unused, uint64_t *size __unused) { return false; }

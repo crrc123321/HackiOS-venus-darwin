@@ -795,6 +795,7 @@ receive_byte(uint8_t *byte, uint64_t deadline, bool first)
 
 	for (unsigned tries = 0; tries < 1000000; tries++) {
 		uint32_t irq, status, words;
+		bool late;
 
 		if (rx_left) {
 			*byte = (uint8_t)rx_word;
@@ -802,6 +803,8 @@ receive_byte(uint8_t *byte, uint64_t deadline, bool first)
 			rx_left--;
 			return true;
 		}
+		/* Upstream a1458884: sample the clock before checking the hardware FIFO. */
+		late = now_us() >= deadline;
 		irq = rd(SE(SE_GENI_S_IRQ_STATUS));
 		if (irq & S_ERRORS) {
 			wr(SE(SE_GENI_S_IRQ_CLEAR), irq & S_ERRORS);
@@ -832,7 +835,7 @@ receive_byte(uint8_t *byte, uint64_t deadline, bool first)
 		if (first && kicked) {
 			return false;
 		}
-		if (now_us() >= deadline) {
+		if (late) {
 			return false;
 		}
 		rx_wait(deadline, first);

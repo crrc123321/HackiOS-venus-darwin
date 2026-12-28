@@ -31,6 +31,7 @@
 		// framebuffer out through (an SSPP: the sde node's qcom,sde-sspp-off from the MDP's base), its bit in the control
 		// path's CTL_FLUSH, and that control path (qcom,sde-ctl-off); display_probe=1 says which pipe fetches the framebuffer
 		scanout-pipe = <0x0ae05000>;
+		scanout-pipe1 = <0x0ae07000>;   // optional: secondary SSPP pipe for dual-pipe / split-display panels
 		scanout-flush-bit = <0>;
 		ctl0 = <0x0ae16000>;
 	};
@@ -41,6 +42,7 @@
 		tlmm = <0x0f100000>;            // where GPIO 0's registers are; GPIO n's are 0x1000 n further. The pin
 		                                // controller's node (qcom,CODENAME-pinctrl): in Linux's trees its reg; in
 		                                // the vendor's, whose reg is the whole 16 MiB block, 0x100000 above it
+		irq = <240>;                    // optional: TLMM summary GIC SPI interrupt number (for GPIO touch IRQ)
 	};
 
 	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",
@@ -71,6 +73,24 @@
 		wifi-stream = <0x1c00 0x1>;     // for "wifi-wcn6750": the Wi-Fi DSP's (the iommus of qcom,wpss or its
 		                                // remoteproc node)
 		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
+		video-stream = <0x2100 0x0>;    // optional: for "video-vpu2": Venus VPU SMMU stream ID and mask
+	};
+
+	// Qualcomm Venus / VPU 2.0 video accelerator blocks, for the feature "video-vpu2".
+	video {
+		vpu = <0x0aa00000>;             // video-codec@aa00000 register block base
+		videocc = <0x0abf0000>;         // video_cc clock controller base
+		irq = <206>;                    // GIC SPI interrupt number of the VPU
+		pas-id = <9>;                   // TrustZone PAS ID for Venus firmware authentication
+	};
+
+	// PCIe root complex blocks (for PCIe Wi-Fi radios such as QCA6390/WCN6855).
+	pcie {
+		parf = <0x01c00000>;            // PCIe PARF register base
+		phy = <0x01c06000>;             // PCIe QMP PHY register base
+		dbi = <0x60000000>;             // PCIe DBI / ELBI register base
+		config = <0x60100000>;          // PCIe ECAM configuration space base
+		bar = <0x60200000>;             // PCIe MMIO BAR window base
 	};
 
 	// The camera subsystem's blocks, for the feature "camera-sm7325". From the SoC's -camera.dtsi (the
@@ -166,6 +186,7 @@
 		pdc = <0x0b290000>;             // qcom,gmu, reg "kgsl_gmu_pdc_cfg"
 		qfprom = <0x00780000>;          // the fuses (qfprom), where the board's gpu { } speed-fuse and gaming-fuse are
 		tsens = <0x0c265000>;           // optional: the TSENS controller with the GPU's sensors, read once a minute
+		irq = <332>;                    // optional: kgsl_3d0 GIC SPI interrupt number (for hardware fence IRQ)
 	};
 
 	// Temperature, for a board's thermal { }.

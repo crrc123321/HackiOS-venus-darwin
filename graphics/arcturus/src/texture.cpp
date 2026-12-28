@@ -532,7 +532,10 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
             refuse(why, "no UBWC layout for a " + n(desc.width) + " x " + n(desc.height) + " texture on this chip");
             return nullptr;
         }
-        std::shared_ptr<Buffer> buffer = newBuffer(gpu, l.size, why);
+        const bool lazyTarget = !gMakeMemoryless && desc.type == TextureType::k2D && desc.mipLevels == 1 && desc.depth == 1 &&
+                                (desc.usage & kTextureUsageRenderTarget) != 0;
+        bool reused = false;
+        std::shared_ptr<Buffer> buffer = newBuffer(gpu, l.size, why, !lazyTarget, &reused);
         if (buffer == nullptr) return nullptr;
         // The flag buffer zeroed before the GPU first reads or writes the texture. Gallium's freedreno clears the flags
         // of every UBWC resource it allocates before the first write (freedreno_resource.c:213-222, needs_ubwc_clear;
@@ -546,6 +549,9 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
             return nullptr;
         }
         memset(buffer->contents(), 0, data);
+        if (lazyTarget && reused && data < buffer->length()) {
+            buffer->setUnzeroed(data);
+        }
         uint32_t bw = 0, bh = 0;
         fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
         auto log2ceil = [](uint32_t v) { uint32_t r = 0; while ((1u << r) < v) r++; return r; };
@@ -564,9 +570,15 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         return nullptr;
 #endif
     }
-    std::shared_ptr<Buffer> buffer = gMakeMemoryless ? newMemorylessBuffer(gpu, bytes) : newBuffer(gpu, bytes, why);
+    const bool lazyTarget = !gMakeMemoryless && desc.type == TextureType::k2D && desc.mipLevels == 1 && desc.depth == 1 &&
+                            (desc.usage & kTextureUsageRenderTarget) != 0;
+    bool reused = false;
+    std::shared_ptr<Buffer> buffer = gMakeMemoryless ? newMemorylessBuffer(gpu, bytes) : newBuffer(gpu, bytes, why, !lazyTarget, &reused);
     if (buffer == nullptr) {
         return nullptr;
+    }
+    if (lazyTarget && reused) {
+        buffer->setUnzeroed(0);
     }
     return adopt(new Texture(std::move(buffer), desc, info, pitch));
 }
@@ -765,6 +777,9 @@ bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32
     if (buffer_->isMemoryless() && !buffer_->materialize(why)) {
         return false;
     }
+    if (x != 0 || y != 0 || w != desc_.width || h != desc_.height || level != 0 || desc_.mipLevels != 1 || desc_.depth != 1) {
+        buffer_->ensureZeroed();
+    }
     if (contents() == nullptr) {
         return refuse(why, "IOSurface " + n(surface_) + "'s memory is mapped nowhere in this process by the driver: write it through the surface");
     }
@@ -779,6 +794,9 @@ bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32
     // one row at a time, in order: the mapping is write-combined, and a row is the longest run that is contiguous in both
     for (uint32_t r = 0; r < blocksDown(*info_, h); r++) {
         memcpy(dst + uint64_t(r) * L.pitch, src + uint64_t(r) * bytesPerRow, row);
+    }
+    if (x == 0 && y == 0 && w == desc_.width && h == desc_.height && level == 0 && desc_.mipLevels == 1 && desc_.depth == 1) {
+        buffer_->markInitialized();
     }
     return true;
 }
@@ -798,6 +816,7 @@ bool Texture::read(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t 
     if (buffer_->isMemoryless() && !buffer_->materialize(why)) {
         return false;
     }
+    buffer_->ensureZeroed();
     if (contents() == nullptr) {
         return refuse(why, "IOSurface " + n(surface_) + "'s memory is mapped nowhere in this process by the driver: read it through the surface");
     }
@@ -885,6 +904,7 @@ bool Texture::sourceBytes(uint32_t w, uint32_t h, uint32_t d, uint64_t bytesPerR
 bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, void* bytes, uint64_t bytesPerRow,
                          uint64_t bytesPerImage, std::string* why) const {
     if (buffer_->isMemoryless() && !buffer_->materialize(why)) return false;
+    buffer_->ensureZeroed();
     if (!slicesFit(*this, x, y, z, w, h, d, bytesPerRow, bytesPerImage, why) || !regionFits(*this, level, x, y, w, h, bytesPerRow, why)) return false;
     const TextureLevel L = this->level(level);
     const uint64_t row = uint64_t(w) * info_->bytesPerPixel;

@@ -107,11 +107,12 @@ darwin_test_wr(vm_offset_t address, uint32_t value)
 	if (address == GPUCC + 0x106c || address == GPUCC + 0x100c) {
 		value = value & 1 ? value & ~(1u << 31) : value | 1u << 31;
 	}
-	/* the frequency counter: started, it is done at once with a count of the ticks it ran for, 10 a tick of a clock that runs */
+	/* the frequency counter: started, it is done at once with a count of the ticks it ran for, 10 a tick of a clock that runs (1 for CXO = 19.2 MHz) */
 	if (address == GCC + 0x62038 && (value & 1u << 20)) {
 		uint32_t select = *reg(GPUCC + 0x1568) & 0xff;
+		uint32_t mult = (select == 0x1bu) ? 1u : 10u;
 
-		*reg(GCC + 0x6203c) = 1u << 25 | (clock_runs[select] ? (value & 0xfffff) * 10 : 0);
+		*reg(GCC + 0x6203c) = 1u << 25 | (clock_runs[select] ? (value & 0xfffff) * mult : 0);
 	}
 	*reg(address) = value;
 }
@@ -128,6 +129,7 @@ void DarwinGPUStart(void) {}
 void DarwinGPUStop(void) {}
 /* what the GPU's user clients hold, from BoardGPU.cpp (for the log at a fault): none here */
 int darwin_gpu_memory_report(char *out, size_t room) { if (room > 0) { out[0] = 0; } return 0; }
+void darwin_tl(const char *format, ...) __printflike(1, 2);
 void darwin_tl(const char *format __unused, ...) {}
 boolean_t pmap_valid_page(ppnum_t pn __unused) { return TRUE; }
 bool darwin_cpufreq_is_busy(void) { return false; }
@@ -369,6 +371,7 @@ stale_stop_measures_ahb(void)
 	*reg(GPUCC + GPUCC_CX_GDSCR) = GDSC_POWER_ON;
 	*reg(GPUCC + GPUCC_CX_GMU_CBCR) = CBCR_ENABLE;
 	*reg(GPUCC + GPUCC_HUB_AON_CBCR) = CBCR_ENABLE;
+	clock_runs[GPUCC_DEBUG_CXO] = true;     /* crystal runs so the frequency counter is trusted when it reads AHB = 0 */
 	*reg(GPUCC + GPUCC_AHB_CBCR) = 0;
 	clock_runs[GPUCC_DEBUG_AHB] = true;
 	*reg(SMMU + SMMU_SMR(0)) = SMMU_SMR_VALID | SMMU_STREAM_MASK << 16;
@@ -393,6 +396,7 @@ stale_stop_without_ahb(void)
 	*reg(GPUCC + GPUCC_CX_GDSCR) = GDSC_POWER_ON;
 	*reg(GPUCC + GPUCC_CX_GMU_CBCR) = CBCR_ENABLE;
 	*reg(GPUCC + GPUCC_HUB_AON_CBCR) = CBCR_ENABLE;
+	clock_runs[GPUCC_DEBUG_CXO] = true;     /* crystal runs so the frequency counter is trusted when it reads AHB = 0 */
 	CHECK(step_cx_power(), "step 4 goes on");
 	CHECK(logged("the GMU's clocks are off"), "said: %s", log_text);
 	CHECK(writes_to(GMU, GPUCC) == 0 && writes_to(SMMU, SMMU + 0x20000) == 0, "the GMU and the SMMU are not written");

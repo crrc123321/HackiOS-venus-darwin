@@ -50,6 +50,7 @@
 #include <libkern/OSAtomic.h>
 #include <os/atomic_private.h>
 #include <mach/vm_param.h>
+#include <stdarg.h>
 #include <sys/attr.h>
 #include <sys/buf.h>
 #include <sys/content_protection.h>
@@ -260,11 +261,16 @@ static int
 rw_dev_flush(void *ctx)
 {
 	struct apfs_rwmount *rm = ctx;
+	dk_synchronize_t req = { 0 };
 	uint64_t t0 = mach_absolute_time();
 	int error = vnode_get(rm->rm_devvp);
 
 	if (error == 0) {
-		error = VNOP_IOCTL(rm->rm_devvp, DKIOCSYNCHRONIZE, NULL, FWRITE, vfs_context_kernel());
+		/* Upstream 2aa842bb: pass a valid dk_synchronize_t instead of NULL and fall back on ENOTTY. */
+		error = VNOP_IOCTL(rm->rm_devvp, DKIOCSYNCHRONIZE, (caddr_t)&req, FWRITE, vfs_context_kernel());
+		if (error == ENOTTY) {
+			error = VNOP_IOCTL(rm->rm_devvp, DKIOCSYNCHRONIZECACHE, NULL, FWRITE, vfs_context_kernel());
+		}
 		vnode_put(rm->rm_devvp);
 	}
 	rm->rm_t_flush += rw_us(t0);
@@ -2287,19 +2293,24 @@ apfs_rw_listxattr(struct vnop_listxattr_args *ap)
 	struct apfs_rwnode *node = NODE(ap->a_vp);
 	struct apfs_rwmount *rm = node->n_mount;
 	struct lx_ctx lx = { NULL, 0, 0 };
-	int error;
+	/* Upstream 5cdea80c: return EAGAIN if concurrent xattr growth exhausts retries instead of copying an unfilled buffer. */
+	int error = EAGAIN;
 
 	for (int tries = 0; tries < 4; tries++) {
 		lx.used = 0;
 		rw_lock_shared(rm);
 		error = apfs_fs_listxattr(&rm->rm_v, node->n_id, lx_cb, &lx);
 		rw_unlock_shared(rm);
-		if (error || lx.buf != NULL || ap->a_uio == NULL || lx.used == 0) {
-			if (error || lx.used <= lx.room || ap->a_uio == NULL || lx.used == 0) {
-				break;
-			}
+		if (error != 0 || ap->a_uio == NULL || lx.used == 0 || (lx.buf != NULL && lx.used <= lx.room)) {
+			break;
+		}
+		if (lx.buf != NULL) {
 			kfree_data(lx.buf, lx.room);
 			lx.buf = NULL;
+		}
+		if (tries == 3) {
+			error = EAGAIN;
+			break;
 		}
 		lx.room = lx.used + 256;
 		lx.buf = kalloc_data(lx.room, Z_WAITOK | Z_NOFAIL);
@@ -2602,22 +2613,28 @@ apfs_rw_sync(mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
 void
 apfs_rw_sync_all(void)
 {
-	for (;;) {
+	/* Upstream 2aa842bb: busy-lock each mount across rw_commit() and bound passes. */
+	for (unsigned pass = 0; pass < 64; pass++) {
 		struct apfs_rwmount *rm;
-		bool any = false;
+		mount_t mp = NULL;
 
 		lck_mtx_lock(&apfs_rw_list_lock);
 		for (rm = apfs_rw_mounts; rm != NULL; rm = rm->rm_next) {
-			if (rm->rm_dirty && !rm->rm_broken) {
-				any = true;
+			if (!rm->rm_dirty || rm->rm_broken || rm->rm_mp == NULL) {
+				continue;
+			}
+			if (vfs_busy(rm->rm_mp, LK_NOWAIT) == 0) {
+				mp = rm->rm_mp;
 				break;
 			}
 		}
 		lck_mtx_unlock(&apfs_rw_list_lock);
-		if (!any) {
+		if (mp == NULL) {
 			return;
 		}
-		if (rw_commit(rm, true) != 0) {
+		int err = rw_commit(rm, true);
+		vfs_unbusy(mp);
+		if (err != 0) {
 			return;
 		}
 	}
@@ -2723,6 +2740,28 @@ apfs_rw_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ct
 
 /* ---- what it has done: sysctl kern.apfs_rw ---- */
 
+static void __printflike(4, 5)
+rw_sysctl_appendf(char *buf, size_t cap, size_t *used, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (*used + 1 >= cap) {
+		return;
+	}
+	va_start(ap, fmt);
+	n = vsnprintf(buf + *used, cap - *used, fmt, ap);
+	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
+	if ((size_t)n >= cap - *used) {
+		*used = cap - 1;
+	} else {
+		*used += (size_t)n;
+	}
+}
+
 static int
 apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -2732,7 +2771,7 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 
 	lck_mtx_lock(&apfs_rw_list_lock);
 	for (struct apfs_rwmount *rm = apfs_rw_mounts; rm != NULL && used < 4000; rm = rm->rm_next) {
-		used += (size_t)snprintf(buf + used, 8192 - used,
+		rw_sysctl_appendf(buf, 8192, &used,
 		    "%s: xid %llu, %llu free of %llu, %llu commits (%llu ms, longest %llu ms), %llu ops, %llu fsyncs, %llu purged, "
 		    "%llu blocks held (%llu dirty)%s%s%s\n", vfs_statfs(rm->rm_mp)->f_mntonname, (unsigned long long)rm->rm_w.xid,
 		    (unsigned long long)apfs_w_space(&rm->rm_w), (unsigned long long)rm->rm_w.block_count,
@@ -2741,7 +2780,7 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 		    (unsigned long long)rm->rm_fsyncs, (unsigned long long)rm->rm_purged, (unsigned long long)rm->rm_w.nblocks,
 		    (unsigned long long)rm->rm_w.ndirty, rm->rm_broken ? ", BROKEN at " : "",
 		    rm->rm_broken ? rm->rm_broken_why : "", rm->rm_dirty ? ", changes not committed yet" : "");
-		used += (size_t)snprintf(buf + used, 8192 - used,
+		rw_sysctl_appendf(buf, 8192, &used,
 		    "  us/count: device reads %llu/%llu, writes %llu/%llu, flushes %llu/%llu; make %llu/%llu, vnode_create %llu/%llu, "
 		    "remove %llu/%llu, purge %llu, blockmap %llu/%llu, a write's metadata %llu/%llu, cluster_write %llu, "
 		    "push at close %llu/%llu, the lock waited %llu/%llu (shared %llu/%llu), strategy %llu/%llu\n",
@@ -2749,12 +2788,12 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 		    rm->rm_n_make, rm->rm_t_vcreate, rm->rm_n_vcreate, rm->rm_t_remove, rm->rm_n_remove, rm->rm_t_purge, rm->rm_t_map,
 		    rm->rm_n_map, rm->rm_t_wmeta, rm->rm_n_wmeta, rm->rm_t_cwrite, rm->rm_t_push, rm->rm_n_push, rm->rm_t_lock,
 		    rm->rm_n_lock, rm->rm_t_slock, rm->rm_n_slock, rm->rm_t_strategy, rm->rm_n_strategy);
-		used += (size_t)snprintf(buf + used, 8192 - used, "  the lock held (us: count, all, longest):");
+		rw_sysctl_appendf(buf, 8192, &used, "  the lock held (us: count, all, longest):");
 		for (int i = 0; i < HOLD_SITES && rm->rm_hold[i].name != NULL && used < 7800; i++) {
-			used += (size_t)snprintf(buf + used, 8192 - used, " %s %llu/%llu/%llu;", rm->rm_hold[i].name,
+			rw_sysctl_appendf(buf, 8192, &used, " %s %llu/%llu/%llu;", rm->rm_hold[i].name,
 			    rm->rm_hold[i].n, rm->rm_hold[i].us, rm->rm_hold[i].max);
 		}
-		used += (size_t)snprintf(buf + used, 8192 - used, "\n");
+		rw_sysctl_appendf(buf, 8192, &used, "\n");
 	}
 	lck_mtx_unlock(&apfs_rw_list_lock);
 	error = SYSCTL_OUT(req, buf, used + 1);

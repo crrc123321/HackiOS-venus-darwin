@@ -39,13 +39,13 @@ typedef uint32_t CFStringEncoding;
 typedef const void *CFTypeRef, *CFAllocatorRef;
 typedef enum { kCFNumberFloatType = 5, kCFNumberDoubleType = 6 } CFNumberType;
 
-enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING };
+enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING, TYPE_DICTIONARY };
 struct test_cf {
 	CFTypeID type;
 	double number;                  /* a boolean's value, a number's */
 	const char *string;
 };
-typedef const struct test_cf *CFStringRef, *CFBooleanRef, *CFNumberRef;
+typedef const struct test_cf *CFStringRef, *CFBooleanRef, *CFNumberRef, *CFDictionaryRef;
 
 #define kCFAllocatorDefault     NULL
 #define kCFStringEncodingUTF8   0x08000100
@@ -57,6 +57,8 @@ static const struct test_cf true_object = { TYPE_BOOLEAN, 1, NULL }, false_objec
 static CFTypeID CFBooleanGetTypeID(void) { return TYPE_BOOLEAN; }
 static CFTypeID CFNumberGetTypeID(void) { return TYPE_NUMBER; }
 static CFTypeID CFStringGetTypeID(void) { return TYPE_STRING; }
+static CFTypeID CFDictionaryGetTypeID(void) { return TYPE_DICTIONARY; }
+static CFTypeRef CFDictionaryGetValue(CFDictionaryRef dict, CFTypeRef key) { (void)dict; (void)key; return NULL; }
 static CFTypeID CFGetTypeID(CFTypeRef object) { return ((const struct test_cf *)object)->type; }
 static Boolean CFBooleanGetValue(CFBooleanRef b) { return b->number != 0; }
 static CFTypeRef CFRetain(CFTypeRef object) { return object; }
@@ -131,6 +133,9 @@ typedef void (*IMP)(void);
 typedef struct test_method *Method;
 typedef struct test_class *Class;
 struct mach_header;
+#define nil ((id)0)
+static void *const stub_objc_msgSend_ptr = NULL;
+#define objc_msgSend stub_objc_msgSend_ptr
 
 struct test_method {
 	const char *name, *types;

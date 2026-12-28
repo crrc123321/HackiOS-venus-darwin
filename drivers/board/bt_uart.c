@@ -555,9 +555,10 @@ transmit(const uint8_t *bytes, unsigned length)
 		}
 		wr(SE(0x700), word);
 	}
-	/* Allow up to 2 s per packet: QCA6490 streams segments with CTS flow control in download mode 3. */
-	uint64_t deadline = now_us() + 2000000;
-	for (unsigned tries = 0; tries < 2000000; tries++) {
+	/* Allow up to 2 s for large firmware segments (QCA6490 CTS flow control), 200 ms for short control/probe packets. */
+	uint64_t deadline = now_us() + (length > 16 ? 2000000ULL : 200000ULL);
+	for (;;) {
+		uint64_t before = now_us();
 		uint32_t status = rd(SE(0x610));
 
 		if (status & M_ERRORS) {
@@ -568,7 +569,7 @@ transmit(const uint8_t *bytes, unsigned length)
 			wr(SE(0x618), status);
 			return true;
 		}
-		if (now_us() >= deadline) {
+		if (before >= deadline) {
 			break;
 		}
 		(void)uart_drain_rx();
@@ -607,6 +608,9 @@ receive_byte_mode(uint8_t *byte, uint64_t deadline, bool first_byte)
 			bt_active_until = now_us() + 100000ull;
 			return true;
 		}
+		/* Upstream a1458884: sample the clock before the hardware look so preemption never drops a just-arrived byte. */
+		uint64_t now = now_us();
+		bool late = now >= deadline;
 		if (!uart_drain_rx()) {
 			return false;
 		}
@@ -619,8 +623,7 @@ receive_byte_mode(uint8_t *byte, uint64_t deadline, bool first_byte)
 		if (first_byte && __atomic_exchange_n(&bt_rx_kicked, false, __ATOMIC_ACQ_REL)) {
 			return false;
 		}
-		uint64_t now = now_us();
-		if (now >= deadline) {
+		if (late) {
 			return false;
 		}
 		if (!first_byte) {
@@ -731,9 +734,8 @@ uart_loopback(void)
 	}
 	wr(SE(0x22c), 0);
 	/* (said, and nothing more: the controller may answer whatever the engine's own loop gave back) */
-	darwin_say("bt-uart: loopback: %u of %u bytes back%s [%02x %02x %02x %02x %02x]\n", got, (unsigned)sizeof(probe),
-	    got == sizeof(probe) && !memcmp(back, probe, sizeof(probe)) ? ", the same" : "",
-	    got > 0 ? back[0] : 0, got > 1 ? back[1] : 0, got > 2 ? back[2] : 0, got > 3 ? back[3] : 0, got > 4 ? back[4] : 0);
+	darwin_say("bt-uart: loopback: %u of %u bytes back%s\n", got, (unsigned)sizeof(probe),
+	    got == sizeof(probe) && !memcmp(back, probe, sizeof(probe)) ? ", the same" : "");
 	uart_stop_rx();
 	wr(SE(0x630), START);
 }
@@ -1236,6 +1238,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	 * answer depends on; each way is tried in turn, the engine's own loopback first. */
 	{
 		static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
+		const bool is_venus = strcmp(darwin_board()->name, "venus") == 0;
 		bool answered = false;
 
 		darwin_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
@@ -1247,7 +1250,8 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				goto failed;
 			}
 			uart_state("after setup");
-			if (w > 0) {
+			/* On venus (QCA6490), skip initial loopback on w==0 to avoid confusing the controller before first HCI_Reset. */
+			if (w > 0 || !is_venus) {
 				uart_loopback();
 			}
 			darwin_say("bt-uart: sending HCI_Reset\n");
@@ -1263,32 +1267,35 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		goto failed;
 	}
 	if (mode == 2 && W->rampatch != NULL && fw) {
-		static const uint8_t setbaud[] = { 0x01, 0x48, 0xfc, 0x01, 0x11 };
-		int wifi = 0;
+		/* On venus (QCA6490), wait for Wi-Fi calibration and switch UART to 3.2 Mbps before downloading BT firmware. */
+		if (strcmp(darwin_board()->name, "venus") == 0) {
+			static const uint8_t setbaud[] = { 0x01, 0x48, 0xfc, 0x01, 0x11 };
+			int wifi = 0;
 
-		PE_parse_boot_argn("wifi", &wifi, sizeof(wifi));
-		if (wifi != 0) {
-			darwin_say("bt-uart: waiting 3 s for QCA6490 Wi-Fi calibration before BT firmware\n");
-			sleep_us(3000000);
-		}
-		darwin_say("bt-uart: switching to 3200000 bps (EDL_SET_BAUDRATE)\n");
-		wr(SE(0x2ac), (1u << 31) | (1u << 1));
-		if (!transmit(setbaud, sizeof(setbaud))) {
+			PE_parse_boot_argn("wifi", &wifi, sizeof(wifi));
+			if (wifi != 0) {
+				darwin_say("bt-uart: waiting 3 s for QCA6490 Wi-Fi calibration before BT firmware\n");
+				sleep_us(3000000);
+			}
+			darwin_say("bt-uart: switching to 3200000 bps (EDL_SET_BAUDRATE)\n");
+			wr(SE(0x2ac), (1u << 31) | (1u << 1));
+			if (!transmit(setbaud, sizeof(setbaud))) {
+				wr(SE(0x2ac), 0);
+				darwin_say("bt-uart: failed to send EDL_SET_BAUDRATE\n");
+				goto failed;
+			}
+			sleep_us(10000);
+			if (!uart_set_baud_3m2(16)) {
+				wr(SE(0x2ac), 0);
+				goto failed;
+			}
 			wr(SE(0x2ac), 0);
-			darwin_say("bt-uart: failed to send EDL_SET_BAUDRATE\n");
-			goto failed;
+			if (!transmit(getver, sizeof(getver)) || !wait_event(true, false)) {
+				darwin_say("bt-uart: EDL_PATCH_GETVER at 3200000 bps failed\n");
+				goto failed;
+			}
+			darwin_say("bt-uart: switched to 3200000 bps, EDL_PATCH_GETVER ok\n");
 		}
-		sleep_us(10000);
-		if (!uart_set_baud_3m2(16)) {
-			wr(SE(0x2ac), 0);
-			goto failed;
-		}
-		wr(SE(0x2ac), 0);
-		if (!transmit(getver, sizeof(getver)) || !wait_event(true, false)) {
-			darwin_say("bt-uart: EDL_PATCH_GETVER at 3200000 bps failed\n");
-			goto failed;
-		}
-		darwin_say("bt-uart: switched to 3200000 bps, EDL_PATCH_GETVER ok\n");
 		if (!firmware()) {
 			darwin_say("bt-uart: the firmware was not taken\n");
 			goto failed;

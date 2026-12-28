@@ -165,6 +165,15 @@ struct fake_lock darwin_aop_mailbox_lock = { PTHREAD_MUTEX_INITIALIZER }, darwin
 void darwin_spmi_lock(void) { }
 void darwin_spmi_unlock(void) { }
 void darwin_apple80211_summary(void) { }
+/* (a file of the pack the phone's loader read: none here) */
+const uint8_t *darwin_firmware_pack_only(const char *begins __unused, const char *ends __unused, const char **name __unused,
+    uint64_t *size __unused, unsigned *count) { *count = 0; return NULL; }
+void darwin_wifi_pcie_init(void) { }
+void darwin_wifi_pcie_stop(void) { }
+void darwin_wifi_pcie_quiesce(void) { }
+uint32_t darwin_wifi_pcie_option(const char *name __unused) { return 0; }
+bool darwin_wifi_pcie_ready(void) { return false; }
+const uint8_t *darwin_wifi_pcie_driver_file(const char *name __unused, uint64_t *size __unused) { return NULL; }
 const uint8_t *darwin_image_file(const char *dir __unused, const char *name __unused, uint64_t *size __unused, int *disk __unused)
 {
 	return NULL;

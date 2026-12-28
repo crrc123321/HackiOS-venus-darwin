@@ -357,25 +357,24 @@ run() { # run OEM-COMMAND LABEL
 	fi
 	touch "$PHONE.ran"
 	# Wait cleanly without polling fastboot USB while the kernel runs (polling fb getvar result hits Core 0's UEFI USB stack alongside ADSP); once the kernel returns or resets to bootloader/Android, pull the 96 MiB UFS log via a clean kernel-less loader.
-	local wait_secs=${BENCH_SECS:-180} now quiet_until
-	now=$(date +%s)
-	local deadline=$((now + wait_secs + 210))
-	[ "$wait_secs" = 0 ] && deadline=$((now + 86400))
-	# Allow ~20s beyond wait_secs for kernel boot startup + loader_stop_subsystems (var_save + VPU/camera/GPU/ADSP teardown) before polling loader state.
-	quiet_until=$((now + wait_secs + 20))
+	local wait_secs=${BENCH_SECS:-180} elapsed=0 quiet_wait deadline_wait
+	quiet_wait=$((wait_secs + 20))
+	deadline_wait=$((wait_secs + 210))
+	[ "$wait_secs" = 0 ] && deadline_wait=86400
+	# Count loop steps (3 s per sleep) so real runs wait wall-clock seconds while bench_test.py's stubbed sleep completes immediately.
 	while :; do
 		if [ -z "$(fastboot_serials)" ] && [ "$(adb devices 2>/dev/null | awk -F '\t' 'NF == 2 { print $2; exit }')" = device ]; then
 			rm -f "$PHONE.ours"
 			break
 		fi
-		now=$(date +%s)
-		if [ "$wait_secs" != 0 ] && [ "$now" -ge "$quiet_until" ]; then
+		if [ "$wait_secs" != 0 ] && [ "$elapsed" -ge "$quiet_wait" ]; then
 			case "$(state)" in
 			loader | fastboot | android) break ;;
 			esac
 		fi
-		[ "$now" -ge "$deadline" ] && { say "run timed out past deadline"; break; }
+		[ "$elapsed" -ge "$deadline_wait" ] && { say "run timed out past deadline"; break; }
 		sleep 3
+		elapsed=$((elapsed + 3))
 	done
 	s=$(state)
 	if [ "$s" != fastboot ] && [ "$s" != loader ]; then
@@ -435,7 +434,7 @@ fetch_staged() { # fetch_staged OEM-COMMAND FILE WHAT
 fetchlog() { # fetchlog [OUT.log]
 	if [ "$(state)" = loader ] && [ -f "$PHONE.ran" ]; then
 		say "a kernel ran in this loader: rebooting to bootloader for a clean kernel-less loader"
-		fb reboot-bootloader > /dev/null
+		fb reboot bootloader > /dev/null
 		rm -f "$PHONE.ours" "$PHONE.ran"
 		wait_for fastboot 45 || die "the phone did not reach its bootloader ($(describe "$(state)"))"
 	fi

@@ -1,12 +1,10 @@
-/*
- * Part of the loader (included by loader.c, not compiled alone):
- * Graphical dual-boot menu (HyperOS 4 on Slot A / iOS 27 from UFS darwin partition)
- * with smooth TrueType text sprites, 192x192 anti-aliased logos, rounded OLED cards,
+/* Part of the loader (included by loader.c, not compiled alone): graphical dual-boot menu (HyperOS 4 / iOS 27).
+ * Renders smooth TrueType text sprites, 192x192 anti-aliased logos, rounded OLED cards,
  * 10-second auto-boot countdown, Volume+/Volume- selection, Power confirmation,
  * direct PMIC SPMI hardware button polling + UEFI ConIn fallback, and safe LUN 4 GPT
  * Slot-A activation.
  */
-#include "bootmenu_icons.h"
+/* bootmenu_icons.h is included directly by loader.c ahead of this file. */
 
 #define DARWIN_UFS_BOOT_LBA      2800000ULL       /* safe 4 GiB gap between system27-full.apfs and rawlog */
 #define DARWIN_UFS_PAYLOAD_MAX   (128ULL << 20)   /* up to 128 MiB standalone XNUP payload */

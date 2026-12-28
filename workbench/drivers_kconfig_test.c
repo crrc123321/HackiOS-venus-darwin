@@ -17,13 +17,19 @@ static char started[1024];
 STARTS(darwin_bt_uart_init)
 STARTS(darwin_bt_wcn6750_init) STARTS(darwin_hid_init)
 STARTS(darwin_scmi_perf_init)
-STARTS(darwin_input_init) STARTS(darwin_cpufreq_init) STARTS(darwin_virtio_input_init) STARTS(darwin_fts_init)
+STARTS(darwin_input_init) STARTS(darwin_cpufreq_init) STARTS(darwin_virtio_input_init) STARTS(darwin_fts_init) STARTS(darwin_synaptics_init)
 STARTS(darwin_ft5x06_init)
 STARTS(darwin_goodix_init) STARTS(darwin_prof_start) STARTS(darwin_buttons_init) STARTS(darwin_rtc_init) STARTS(darwin_battery_init)
 STARTS(darwin_ufs_init) STARTS(darwin_net_init) STARTS(darwin_adreno_init) STARTS(darwin_backlight_init)
-STARTS(darwin_thermal_init) STARTS(darwin_wifi_init) STARTS(darwin_adsp_init) STARTS(darwin_mpss_init) STARTS(darwin_audio_init)
+STARTS(darwin_thermal_init) STARTS(darwin_wifi_init) STARTS(darwin_adsp_init) STARTS(darwin_slpi_init) STARTS(darwin_mpss_init) STARTS(darwin_audio_init)
 STARTS(darwin_virtio_sound_init) STARTS(darwin_speaker_init) STARTS(darwin_haptic_init) STARTS(darwin_imu_init) STARTS(darwin_torch_init)
-STARTS(darwin_camera_init) STARTS(darwin_virtio_blk_init) STARTS(darwin_sparse_init) STARTS(darwin_apfs_check_init)
+STARTS(darwin_camera_init) STARTS(darwin_video_init) STARTS(darwin_virtio_blk_init) STARTS(darwin_sparse_init) STARTS(darwin_apfs_check_init)
+void darwin_video_stop(void) {}
+void darwin_camera_stop(void) {}
+void darwin_adreno_stop(void) {}
+void darwin_wifi_stop(void) {}
+void darwin_adsp_stop(void) {}
+void darwin_mpss_stop(void) {}
 
 /* a kernel of a fragment that leaves the GPU, two of the touch screens' drivers, the modem and QEMU's disk out */
 #define CONFIG_ADRENO_A6XX      0
@@ -70,7 +76,7 @@ touch_driver_left_out(void)
 	boot_args = "touchscreen=1";
 	darwin_drivers_init();
 	CHECK(strstr(started, "darwin_goodix_init") == NULL, "not started: %s", started);
-	CHECK(logged("touch: this board's Goodix touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX)"), "said: %s", log_text);
+	CHECK(logged("touch: this board's SPI touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX)"), "said: %s", log_text);
 }
 
 /* ... nor the one of a controller on I2C; and the driver that is in the kernel is started on its board */

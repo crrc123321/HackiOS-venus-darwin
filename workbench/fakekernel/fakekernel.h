@@ -18,8 +18,11 @@
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 
-#define __printflike(a, b)      __attribute__((format(printf, a, b)))
+#undef __printflike
+#define __printflike(a, b)      __attribute__((format(__printf__, a, b)))
+#undef __unused
 #define __unused                __attribute__((unused))
+#undef __DEVOLATILE
 #define __DEVOLATILE(type, var) ((type)(uintptr_t)(volatile void *)(var))
 #define MIN(a, b)               ((a) < (b) ? (a) : (b))
 #define MAX(a, b)               ((a) > (b) ? (a) : (b))
@@ -43,6 +46,8 @@ typedef void (*thread_continue_t)(void *, wait_result_t);
 #define NSEC_PER_SEC            1000000000ull
 
 uint64_t mach_absolute_time(void);
+uint64_t mach_continuous_time(void);
+void read_random(void *buffer, unsigned int num_bytes);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 void nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *result);
 void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline);  /* now + interval x scale */
@@ -91,6 +96,7 @@ thread_call_t thread_call_allocate(thread_call_func_t func, thread_call_param_t 
 #define thread_call_allocate_with_options(func, p0, priority, options) thread_call_allocate((func), (p0))
 bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline);
 bool thread_call_cancel(thread_call_t call);
+bool thread_call_cancel_wait(thread_call_t call);
 
 /* memory (kern/kalloc.h): the host's, zeroed */
 #define Z_WAITOK                        0
@@ -292,6 +298,8 @@ int proc_pid(proc_t p);                 /* (fake_pid, whichever process it is) *
 /* (a request's pages, given a kernel address: here they have one already) */
 static inline int buf_map(buf_t bp, caddr_t *io_addr) { *io_addr = (caddr_t)bp->data; return 0; }
 static inline int buf_unmap(buf_t bp) { (void)bp; return 0; }
+static inline int buf_map_range(buf_t bp, caddr_t *io_addr) { *io_addr = (caddr_t)bp->data; return 0; }
+static inline int buf_unmap_range(buf_t bp) { (void)bp; return 0; }
 struct bdevsw {
 	int (*d_open)(dev_t dev, int flags, int type, proc_t p);
 	int (*d_close)(dev_t dev, int flags, int type, proc_t p);

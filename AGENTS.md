@@ -39,13 +39,15 @@
 | `arch/arm64/boot/src/bootmenu.c` & `bootmenu_icons.h` | 脱机图形双启动菜单（HyperOS / iOS 27、PMIC SPMI 按键轮询、离屏局部重绘倒计时、LUN4 GPT 切回 A 槽、读取 UFS LBA 2800000 脱机载荷） |
 | `arch/arm64/boot/mkdualboot.sh` | 一键打包 `ios-boot.img`（`boot_b`）与 `ios-payload.bin`（UFS `darwin` LBA 2800000） |
 | `arch/arm64/kernel/psci_smp.c` & `gic_v3_irq.c` | 满血 8 核拉起、PSCI 深度休眠（24 MHz→19.2 MHz `CNTV` 广播换算 + 5 ms 驻留阈值）、最低 MPIDR 小核 SPI 路由与真实 PSCI 断电关机 |
-| `fs/apfs/apfs_w.c` & `apfs_rw.c` | 原生 APFS 写入引擎（修复大卷 `apfs_w_queues_full()` 误判引发的写盘提交风暴；亮屏 5 s / 息屏 10 s 后台批量提交） |
+| `crypto/` & `workbench/minicrypto_test.c` | ARMv8 硬件密码学指令引擎（骁龙 888 真机启用 `aes` / `ghash` / `sha1` / `sha256`，支持 AES-XTS/GCM 与 ChaCha20-Poly1305，7,584 项测试向量通过） |
+| `fs/apfs/apfs_w.c` & `apfs_rw.c` | 原生 APFS 写入引擎（修复大卷 `apfs_w_queues_full()` 误判引发的写盘提交风暴；亮屏 5 s / 息屏 10 s 后台批量提交；`DKIOCSYNCHRONIZE` 传有效 `dk_synchronize_t` 与 `listxattr` 重试保护） |
 | `kernel/lx/build.sh`、`src/lx_base.c` & `src/lx_bus.c` | QCA6490 `ath11k` 补丁构建（含上游 `dp_rx.c` `quota--` 越界 1 kHz 轮询修复）、事件驱动 LinuxKPI 定时器与息屏 10 Hz Wi-Fi 轮询退避 |
 | `drivers/board/video.c`、`video.h`、`video_hfi_gen1.h`、`drivers/iokit/BoardVideoParavirt.cpp`、`BoardVideoParavirtWire.h` & `workbench/{video_hfi,vtpv_wire}_test.c` | SM8350 Venus / Iris2 VPU 2.0 硬件解码驱动与纯内核 `AppleVideoToolboxParavirtualizationDriver`（MITNC-1.1 独立实现：`videocc` 720 MHz PLL/GDSC、256 MiB `apps_smmu` 4 KiB 离散页动态 IOVA 池、PAS 9 + `SCM_MP_VIDEO_VAR`、0 Hz 中断驱动 GIC SPI 174、HFI Gen1 Split Mode 8-bit NV12 与 10-bit `TP10_UBWC`+`P010` H.264/HEVC 解码引擎、并发 DRC 序列化保护、零中间拷贝 `MiniIOSurface`（`420v`/`420f`/`x420`/`xf20`）回调、iOS 27.2 `'vtpv'`/`bplist00`/大端 `ImageDescription` 协议层及宿主机单测） |
-| `drivers/board/` | SM8350/小米 11 板级驱动（`adreno.c` 硬件 Fence IRQ + RBBM 时钟门控 + 息屏 GX/GMU Slumber + 5 档 DVFS、`cpufreq.c` 3 MB LLCC + 息屏小核亲和、`backlight.c` 亮灭屏联动、`adsp.c`/`slpi.c` SMEM 缓存与息屏降频、`sound_venus.inc`/`venus_cs35_output.inc` 静音暂停与息屏 0 Hz 功放休眠、`thermal.c` `kern.darwin.thermal_pressure` 上报、`goodix.c` TLMM 硬中断、`wifi_pcie.c`、`bt_*` 等） |
+| `drivers/board/` | SM8350/小米 11 板级驱动（`adreno.c` 硬件 Fence IRQ + RBBM 时钟门控 + 息屏 GX/GMU Slumber + 5 档 DVFS + 默认 `gpu_recover=1`、`cpufreq.c` 3 MB LLCC + 息屏小核亲和、`backlight.c` 亮灭屏联动与轮询计数、`adsp.c`/`slpi.c` SMEM 缓存与 `venus` `battmgr` 电流符号规范化、`sound_venus.inc`/`venus_cs35_output.inc` 静音暂停与息屏 0 Hz 功放休眠、`thermal.c` `kern.darwin.thermal_pressure` 上报、`goodix.c` TLMM 硬中断、`ufshc.c` `UNIT ATTENTION` 重试、`drivers.c` 关机统一 `darwin_drivers_stop()`、`wifi.c`/`wifi_pcie.c`、`bt_*` 等） |
 | `drivers/iokit/BoardGPU.cpp`、`MiniIOSurface.cpp` & `MiniIOMobileFramebuffer.cpp` | GPU 提交与息屏延迟 Slumber / 唤醒、`shownWaits`、小 BO 池、GPU 写面跳过冗余缓存刷出、split-pipe 零拷贝显示翻页与息屏 0 Hz VSync |
 | `drivers/iokit/BoardSPU.cpp` & `userland/userland/src/spu_fusion.h` | 原生 `AppleSPUHID` 栈与 SLPI 硬件融合传感器（`rotv`/`game_rv`/`mag_cal`） |
-| `graphics/arcturus/` | Arcturus Engine 2.0（Adreno 660 渲染管线、零 DRAM 延迟分配 `MTLStorageModeMemoryless`、GPU 原生 2-plane NV12/P010 → UBWC `RGBA8`/`RGBA16F` 零 CPU 拷贝转换与 `format 540` 硬件直采、`CommandBuffer::prepend`、0 Hz 空闲 watchdog 退避与 AIR→NIR→IR3 编译器；注意修改时尽量不改动参与 `IOS_CACHE_BUILD` 哈希的头文件，以免令设备持久盘已编译 `.stage` 缓存失效） |
+| `graphics/arcturus/` | Arcturus Engine 2.0（Adreno 660 渲染管线、零 DRAM 延迟分配 `MTLStorageModeMemoryless`、池化 2D RenderTarget 延迟按需清零、AIR sRGB 曲线与 `calculate_*_lod` 修复、GPU 原生 2-plane NV12/P010 → UBWC `RGBA8`/`RGBA16F` 零 CPU 拷贝转换与 `format 540` 硬件直采、`CommandBuffer::prepend`、0 Hz 空闲 watchdog 退避与 AIR→NIR→IR3 编译器；注意修改时尽量不改动参与 `IOS_CACHE_BUILD` 哈希的头文件，以免令设备持久盘已编译 `.stage` 缓存失效） |
+| `userland/userland/src/inject_sb.c` & `inject.c` | SpringBoard 主屏与控制中心图标视图保活、屏蔽控制中心主屏遮挡截图，以及按需诊断钩子（`ca_log=TEXT`、`touch_lat=1` 无限动画捕获、`waitstack=N`） |
 | `userland/userland/mkjobs.py`、`src/thermald.c` & `init/init.c` | iDroid 参考的 78 守护进程精简（`/darwin/xpc/launchd.plist` bindfs 覆盖，零 `failed lookup`）与用户态温控压力守护进程 `/darwin/bin/thermald` |
 | `darwin/userland/` | 用户态构建脚本（`arcturus.sh`、`inj26.sh`、`root26-darwin.sh` 含一次性越狱初始化与开机 `uicache` 自动注册）与小米 11 独立 shim（`inject_wifid.c`、`inject_lsreg.m` 含 Rebuild Icon Cache 重注册钩子、`inject_mictuning.c`、`apple_spu_shim.c`、`iohidlib_shim.c`、`stage_sysapps.m`） |
 | `kernel/patches/` | 面向 Apple XNU 12377 的内核补丁（含 `locore.s` EL0 时间基快速陷阱、`status.c` EL0 `FEAT_SSBS`、`proc_reg.h` Inner-Shareable、`sched_clutch.c` UI 关键线程组、`sys_work_interval.c` Op 6/7/8 与 `bootargs.c` 内核默认 boot-arg 表） |
@@ -75,8 +77,8 @@
 python3 tools/boards.py check
 python3 tools/boards.py status venus
 
-# 运行宿主机单元测试
-make check
+# 运行完整 CI 检查套件（与 .github/workflows/check.yml 保持一致，全部应返回 0）
+make check && kernel/verify.sh && kernel/syntax-check.sh
 
 # 检查修改过的 Shell / Python 脚本语法
 bash -n arch/arm64/boot/build.sh arch/arm64/boot/mkdualboot.sh darwin/userland/inj26.sh darwin/userland/root26-darwin.sh

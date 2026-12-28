@@ -603,7 +603,8 @@ static int mach_timebase_info(mach_timebase_info_data_t *tb) { tb->numer = tb->d
 typedef unsigned int dispatch_qos_class_t;
 typedef long dispatch_once_t;
 typedef void *dispatch_queue_attr_t;
-#define QOS_CLASS_UTILITY       0x11
+#define QOS_CLASS_UTILITY           0x11
+#define QOS_CLASS_USER_INITIATED    0x19
 #define DISPATCH_QUEUE_SERIAL   NULL
 void *_NSConcreteGlobalBlock[32];
 static void

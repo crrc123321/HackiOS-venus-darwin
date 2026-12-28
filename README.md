@@ -4,7 +4,7 @@
 
 # 小米 11 运行原生 iOS 27
 
-**`HackiOS-venus-darwin` · XNU 12377 + 原版 iOS 27.2（iPhone 11 Pro Max 规格）**
+**`HackiOS-venus-darwin` · XNU 12377（`xnu-12377.121.6`）+ 原版 iOS 27.2（iPhone 11 Pro Max 规格）**
 
 基于 [HackiOS](https://github.com/oosexgang/hakios-xnu-kernel) 将 Apple 开源 XNU 内核与未修改的 iOS 27 用户态移植到 **小米 11（Xiaomi Mi 11，骁龙 888 / SM8350，代号 `venus`）**，支持保留原厂 Android / HyperOS 的脱机双系统切换。
 
@@ -27,7 +27,8 @@
 
 - **iPhone 11 Pro Max 点对点级画质**：移植目标规格切换为 iPhone 11 Pro Max，渲染分辨率从 `1792×828` 提升至 `2688×1242`（像素数提升 2.25 倍），在小米 11 2K OLED 屏上接近点对点显示。
 - **APFS 原生数据持久化 & UFS 直启**：采用上游原生 APFS 数据卷方案，直接从 UFS 闪存启动系统，支持正确读取分区容量与跨重启写盘保存应用与设置；并修复大卷 `apfs_w_queues_full()` 误判导致的写盘提交风暴，`/var/jb` 挂载耗时从 ~35 s 降至 ~2 s，UFS 轮询开销下降 95%+。
-- **Arcturus Engine 全局 Metal（`metal_all=1`）与多轮深度性能优化**：支持 `Adreno 660` 硬件 Fence IRQ（100% 零轮询）、RBBM 硬件时钟门控与 5 档按需 DVFS（315–840 MHz，触摸直冲 676 MHz / 50 ms 快速响应）、激活 SM8350 3 MB LLCC 系统缓存（CPUSS 3 MB + GPUHTW 1 MB + GPU SCID 12 1 MB）、实现全格式片上清屏的零 DRAM 延迟分配 `MTLStorageModeMemoryless`、**Adreno 660 GPU 原生 2-plane YCbCr（`NV12`/`P010`）直转 UBWC `RGBA8`/`RGBA16F`（零 CPU 拷贝、零 `IOSurfaceLock`、`format 540` 硬件直采）**，并升级 120 Hz 高优先级无抖动 VSync 与 TE 精准翻页唤醒；300 秒真机实测峰值达 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、P90 **108.3 fps**、**90.1% 帧 `≤ 18 ms`**、GPU 等待中位 `7.95 ms`）。
+- **ARMv8 硬件密码学指令加速与内核健壮性升级**：合并上游 ARMv8 硬件加密引擎（`crypto/`），在骁龙 888 真机实测启用 **`aes` / `ghash` / `sha1` / `sha256`** 硬件指令（SHA-256 验签提速 ~10×，并补齐 AES-XTS、AES-GCM、ChaCha20-Poly1305，7,584 项测试向量零失败）；同步合入默认开启 `gpu_recover=1`（GPU 挂起自愈）、`apfs_rw` `DKIOCSYNCHRONIZE` 结构体与 `listxattr` 修复、`ufshc` `UNIT ATTENTION` 重试、`wifi.c` GLINK 内存屏障、关机/重启统一 `darwin_drivers_stop()` 优雅关停 GPU/Wi-Fi/ADSP、外设超时时钟先采修正，以及 `venus` ADSP `battmgr` 电流符号规范化（正确上报负放电电流与充放电净流状态）。
+- **Arcturus Engine 全局 Metal（`metal_all=1`）与多轮深度性能优化**：支持 `Adreno 660` 硬件 Fence IRQ（100% 零轮询）、RBBM 硬件时钟门控与 5 档按需 DVFS（315–840 MHz，触摸直冲 676 MHz / 50 ms 快速响应）、激活 SM8350 3 MB LLCC 系统缓存（CPUSS 3 MB + GPUHTW 1 MB + GPU SCID 12 1 MB）、实现全格式片上清屏的零 DRAM 延迟分配 `MTLStorageModeMemoryless`、**池化 2D RenderTarget 延迟按需清零（Lazy Zeroing）**、AIR 编译器 sRGB 曲线与 `calculate_*_lod` 纹理 LOD 修复、**SpringBoard 控制中心图标视图保活与遮挡截图屏蔽**（`inject_sb.c`）、**Adreno 660 GPU 原生 2-plane YCbCr（`NV12`/`P010`）直转 UBWC `RGBA8`/`RGBA16F`（零 CPU 拷贝、零 `IOSurfaceLock`、`format 540` 硬件直采）**，并升级 120 Hz 高优先级无抖动 VSync 与 TE 精准翻页唤醒；真机实测峰值达 **123.8 fps**（多段满秒持续 **120 fps**、帧间隔中位 `< 9 ms`、95% 帧 `≤ 15 ms`）。
 - **SM8350 VPU 2.0 原生硬件视频解码（8-bit H.264/HEVC + 10-bit HEVC Main 10）**：自研 SM8350 Venus / Iris2 VPU 2.0 驱动（`/dev/darwin-video`，0 Hz 纯中断唤醒）与纯内核 `AppleVideoToolboxParavirtualizationDriver`（零用户态 dylib 注入）直连原版 `VideoToolbox` / `videocodecd` → `MiniIOSurface`（`420v`/`420f`/`x420`/`xf20`）→ Adreno 660 GPU 原生 2-plane UBWC 渲染全链路；实测 Safari / B 站多视频连续硬解 100% 帧吐出、10-bit HEVC Main 10 P010 逐像素与 FFmpeg 比特级一致、零 SMMU 故障与零 IOVA 泄漏，默认开启 `video=1`。
 - **应用生态与基础 Apple 服务**：修复 App Store、天气等部分 Apple 服务加载；集成 Jailbroken 环境与 TrollStore Lite，支持开机自动注册 `/var/jb/Applications` 与侧载应用，并在 `libdarwin-lsreg.dylib` 中拦截 **Rebuild Icon Cache** 自动重注册，彻底解决重启或刷新图标缓存后 TrollStore Lite 及侧载应用消失的问题。
 - **完整日常外设与真实断电关机**：触屏（接入 TLMM 硬件中断）、双扬声器、听筒、麦克风、18W 有线充 + 无线充电、线性马达全局触感、自动亮度、手电筒、前后多摄、Wi-Fi、蓝牙音频及 iOS 内真实 PSCI 断电关机均已打通。
@@ -42,7 +43,7 @@
 | :---: | --- | --- |
 | ✅ | 触控与按键 | STMicroelectronics FTS 多点触控（已接入 TLMM 硬件中断 `INTID 240`，空闲 SPI 轮询降低 99.9%）、电源键与音量键（自适应 `64 ms / 16 ms` 轮询）正常 |
 | ✅ | 存储与持久化 | UFS 闪存原生启动，APFS 原生数据卷支持读取容量与跨重启持久化 |
-| ✅ | 充电与电量 | 电量百分比显示、18W 有线充电、**无线充电状态显示**可用 |
+| ✅ | 充电与电量 | 电量百分比显示、18W 有线充电、**无线充电状态显示**可用；已规范化 `venus` ADSP `battmgr` 充放电电流符号，净放电电流与剩余时间估算准确上报 |
 | ✅ | 音频基础通路 | CS35L41 双扬声器、听筒、WCD938x 内置麦克风可用 |
 | ✅ | 显示与亮度 | 2688×1242 渲染、手动亮度滑块、OLED 平滑亮灭屏渐变、**自动亮度调节**、手电筒可用 |
 | ✅ | 震动与触感 | AW8697 线性马达与 iOS 系统全局触感反馈可用 |
@@ -51,7 +52,7 @@
 | ✅ | 越狱与三方应用 | Jailbroken 环境 + TrollStore Lite，开机自动注册应用且支持 **Rebuild Icon Cache** 后自动保留图标，可稳定安装第三方 `.ipa` |
 | 🟡 | Wi-Fi | 支持普通家用 WPA2/WPA3 搜索、连接与上网，实测峰值约 ~300 Mbps；可在进入锁屏 **18 秒内自动连上已保存 Wi-Fi**，并已修复上游 `ath11k` 1 kHz 轮询锁死与加入息屏 10 Hz 退避。企业级加密（WPA-Enterprise）未实测；设置页中 Wi-Fi 6 仍显示为 Wi-Fi 5 |
 | 🟡 | 蓝牙 | 支持搜索、配对与蓝牙音频播放，已修复“扬声器发声后再切回蓝牙音频导致蓝牙挂死/反复重启”的 Bug；**蓝牙麦克风不可用** |
-| 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine 2.0 / Adreno 660），完成全栈深度优化（3 MB LLCC、GPU 硬件 Fence IRQ + 50 ms 响应 5 档 DVFS、零 DRAM `Memoryless` 全格式片上清屏、GPU 原生 2-plane NV12/P010 → UBWC `RGBA8`/`RGBA16F` 零 CPU 拷贝转换、`work_interval` 联动预升频、高优先级无合并抖动 120 Hz VSync/TE 翻页唤醒等）；300 秒实测峰值 **123.8 fps**（多段满秒持续 **120 fps**、活跃中位 **82.1 fps**、90.1% 帧 `≤ 18 ms`），发热较早期明显改善 |
+| 🟡 | Metal 与流畅度 | 已打通 `metal_all=1` 全局 Metal（Arcturus Engine 2.0 / Adreno 660），完成全栈深度优化（3 MB LLCC、GPU 硬件 Fence IRQ + 50 ms 响应 5 档 DVFS + 默认 `gpu_recover=1`、零 DRAM `Memoryless` 与池化 RenderTarget 延迟按需清零、AIR sRGB/LOD 修复、SpringBoard 控制中心图标保活与遮挡屏蔽、GPU 原生 2-plane NV12/P010 → UBWC `RGBA8`/`RGBA16F` 零 CPU 拷贝转换、`work_interval` 联动预升频、高优先级无合并抖动 120 Hz VSync/TE 翻页唤醒等）；真机实测峰值 **123.8 fps**（帧间隔中位 `< 9 ms`、95% 帧 `≤ 15 ms`），发热较早期明显改善 |
 | 🟡 | 摄像头 | 前摄与后置多摄（主摄/超广角/微距）硬件均已打通，对焦与调色正常，新增 `3.2x` 作为长焦微距镜头入口，预览理想状态约 30 fps；多摄切换方案偏临时，视觉过渡不够平滑 |
 | 🟡 | 灵动岛 | 充电、手电筒、铃声调节三个场景可正常上岛；因基于 iPhone 11 Pro Max（无灵动岛硬件机型）移植，固件内缺少完整灵动岛逻辑 |
 | 🟡 | 双启动引导器 | 脱机图形菜单（HyperOS / iOS 27、10 秒无闪烁倒计时）已可用，仅支持音量键/电源键交互，暂不支持触屏 |

@@ -33,6 +33,10 @@ vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused) { return 
 void darwin_tl(const char *format __unused, ...) { }
 void darwin_rpmh_lock(void) { }
 void darwin_rpmh_unlock(void) { }
+const uint8_t *darwin_image_file(const char *dir __unused, const char *name __unused, uint64_t *size __unused, int *disk __unused) { return NULL; }
+kern_return_t gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, void (*handler)(void *, uint32_t) __unused, void *ctx __unused) { return KERN_FAILURE; }
+void gic_v3_spi_mask(uint32_t intid __unused) { }
+void gic_v3_spi_detach(uint32_t intid __unused) { }
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1

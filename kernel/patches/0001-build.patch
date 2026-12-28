@@ -150,7 +150,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +215,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +216,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -170,7 +170,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +453,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +454,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -178,7 +178,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +477,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +478,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -414,7 +414,7 @@ diff --git a/makedefs/MakeInc.top b/makedefs/MakeInc.top
 diff --git a/osfmk/conf/files b/osfmk/conf/files
 --- a/osfmk/conf/files
 +++ b/osfmk/conf/files
-@@ -407,3 +407,7 @@ osfmk/corecrypto/ccsha512_ltc_di.c	standard
+@@ -407,3 +407,15 @@ osfmk/corecrypto/ccsha512_ltc_di.c	standard
  
  osfmk/prng/prng_random.c	standard
  osfmk/prng/entropy.c   standard
@@ -422,6 +422,14 @@ diff --git a/osfmk/conf/files b/osfmk/conf/files
 +osfmk/minicrypto/mc_provider.c	standard
 +osfmk/minicrypto/mc_aes.c	standard
 +osfmk/minicrypto/mc_chacha.c	standard
++osfmk/minicrypto/mc_cpu.c	standard
++osfmk/minicrypto/mc_aes_block.c	standard
++osfmk/minicrypto/mc_aes_xts.c	standard
++osfmk/minicrypto/mc_ghash.c	standard
++osfmk/minicrypto/mc_aes_gcm.c	standard
++osfmk/minicrypto/mc_poly1305.c	standard
++osfmk/minicrypto/mc_chachapoly.c	standard
++osfmk/minicrypto/mc_sha_arm.c	standard
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
 --- a/osfmk/conf/files.arm64
 +++ b/osfmk/conf/files.arm64

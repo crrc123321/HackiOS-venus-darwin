@@ -3799,13 +3799,37 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         if ((fetched & deadNow) != 0) queue_.noteRead(open_->kind, open_->ordinal, fetched & deadNow);
         gmemWhy = "a draw into attachments " + std::to_string(wanted & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
     }
-    // Materialize any memoryless texture bound for shader sampling/storage before encoding descriptors.
+    // Materialize any memoryless texture and lazily zero any uninitialized pooled render target before shader sampling/storage.
     for (const Bindings* b : {vsb, fsb}) {
         for (const Texture* t : b->textures) {
-            if (t != nullptr && t->buffer()->isMemoryless() && !t->buffer()->materialize(&why)) {
+            if (t == nullptr) continue;
+            if (t->buffer()->isMemoryless() && !t->buffer()->materialize(&why)) {
                 return fail(why);
             }
+            t->buffer()->ensureZeroed();
         }
+    }
+    // Render pass attachments: zero lazily only when LoadAction::kLoad reads prior pixels; Clear/DontCare overwrites them.
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        const render::Attachment a = render::attachmentOf(pass, i);
+        if (a.texture != nullptr) {
+            if (a.load == LoadAction::kLoad) {
+                a.texture->buffer()->ensureZeroed();
+            } else if (a.load == LoadAction::kClear || i == 0 || ((needs >> i) & 1) != 0) {
+                a.texture->buffer()->markInitialized();
+            }
+        }
+        if (a.resolve != nullptr) {
+            a.resolve->buffer()->markInitialized();
+        }
+    }
+    if (pass.depth != nullptr) {
+        if (pass.depthLoad == LoadAction::kLoad) pass.depth->buffer()->ensureZeroed();
+        else pass.depth->buffer()->markInitialized();
+    }
+    if (pass.stencil != nullptr) {
+        if (pass.stencilLoad == LoadAction::kLoad) pass.stencil->buffer()->ensureZeroed();
+        else pass.stencil->buffer()->markInitialized();
     }
     if (joins && open_->dual && !tileable) {
         // (recorded both ways: the pass goes on in sysmem, what it has so far onto the stream)
@@ -4452,6 +4476,13 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
     if (dst.buffer()->isMemoryless() && !dst.buffer()->materialize(&why)) {
         return fail(why);
     }
+    src.buffer()->ensureZeroed();
+    const TextureLevel dstLvl = dst.level(dstLevel);
+    if (d.x == 0 && d.y == 0 && d.w == dstLvl.width && d.h == dstLvl.height && dst.levels() == 1 && dst.depth() == 1) {
+        dst.buffer()->markInitialized();
+    } else {
+        dst.buffer()->ensureZeroed();
+    }
     Piece table;
     if (!piece(render::kTableBytes, &table, &why)) {
         return fail(std::string("no memory for the copy's table: ") + why);
@@ -4948,13 +4979,20 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     if (!anyLeft && skippedMemoryless) {
         return true;
     }
-    if (cp.color0 != nullptr && cp.load == LoadAction::kClear && cp.color0->buffer()->isMemoryless() && !cp.color0->buffer()->materialize(&why)) return fail(why);
-    for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
-        if (cp.more[i].texture != nullptr && cp.more[i].load == LoadAction::kClear && cp.more[i].texture->buffer()->isMemoryless() &&
-            !cp.more[i].texture->buffer()->materialize(&why)) return fail(why);
+    if (cp.color0 != nullptr && cp.load == LoadAction::kClear) {
+        if (cp.color0->buffer()->isMemoryless() && !cp.color0->buffer()->materialize(&why)) return fail(why);
+        cp.color0->buffer()->markInitialized();
     }
-    if (cp.depth != nullptr && (cp.depthLoad == LoadAction::kClear || cp.stencilLoad == LoadAction::kClear) && cp.depth->buffer()->isMemoryless() &&
-        !cp.depth->buffer()->materialize(&why)) return fail(why);
+    for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
+        if (cp.more[i].texture != nullptr && cp.more[i].load == LoadAction::kClear) {
+            if (cp.more[i].texture->buffer()->isMemoryless() && !cp.more[i].texture->buffer()->materialize(&why)) return fail(why);
+            cp.more[i].texture->buffer()->markInitialized();
+        }
+    }
+    if (cp.depth != nullptr && (cp.depthLoad == LoadAction::kClear || cp.stencilLoad == LoadAction::kClear)) {
+        if (cp.depth->buffer()->isMemoryless() && !cp.depth->buffer()->materialize(&why)) return fail(why);
+        cp.depth->buffer()->markInitialized();
+    }
     Piece table;
     if (!piece(render::kTableBytes, &table, &why)) {
         return fail(std::string("no memory for the pass's table: ") + why);
