@@ -72,11 +72,12 @@ typedef long CFIndex;
 typedef unsigned long CFTypeID;
 typedef int32_t OSStatus;
 typedef int32_t CVReturn;
+typedef uint8_t UInt8;
 typedef uint32_t CFStringEncoding;
 typedef uint32_t CVAttachmentMode, CMAttachmentMode;
 typedef uint64_t CVPixelBufferLockFlags;
 typedef const void *CFTypeRef;
-typedef const struct cf *CFStringRef, *CFNumberRef, *CFBooleanRef, *CFDictionaryRef, *CFArrayRef, *CFAllocatorRef, *CFSetRef;
+typedef const struct cf *CFStringRef, *CFNumberRef, *CFBooleanRef, *CFDictionaryRef, *CFArrayRef, *CFAllocatorRef, *CFSetRef, *CFDataRef;
 typedef struct cf *CFMutableDictionaryRef, *CFMutableSetRef, *CVPixelBufferRef, *CVImageBufferRef, *CVPixelBufferPoolRef,
     *CMSampleBufferRef, *CMClockRef, *CMVideoFormatDescriptionRef;
 typedef enum { kCFNumberSInt64Type = 4, kCFNumberFloatType = 5, kCFNumberDoubleType = 6 } CFNumberType;
@@ -93,7 +94,7 @@ typedef struct {
 } mach_timebase_info_data_t;
 
 #define CF_MAGIC                0x43464f42      /* (a block, or anything else not made here, has none: never counted) */
-enum { T_STRING = 1, T_NUMBER, T_BOOLEAN, T_DICTIONARY, T_ARRAY, T_SET, T_POOL, T_PIXEL_BUFFER, T_CLOCK, T_OTHER, T_DERIVED };
+enum { T_STRING = 1, T_NUMBER, T_BOOLEAN, T_DICTIONARY, T_ARRAY, T_SET, T_DATA, T_NULL, T_POOL, T_PIXEL_BUFFER, T_CLOCK, T_OTHER, T_DERIVED };
 
 struct cf {
 	uint32_t        magic;
@@ -102,6 +103,8 @@ struct cf {
 	double          number;
 	int64_t         integer;
 	const char *    string;
+	uint8_t *       bytes;
+	CFIndex         length;
 	CFIndex         count, capacity;
 	const void **   keys, **values;         /* a dictionary's (a set's keys only), an array's values */
 	struct cf *     attachments;
@@ -126,8 +129,10 @@ static void derived_finalize(struct cf *o);
 #define CFSTR(s)                ({ static struct cf cfstr_ = CF_CONSTANT(T_STRING, .string = (s)); (CFStringRef)&cfstr_; })
 
 static struct cf true_object = CF_CONSTANT(T_BOOLEAN, .number = 1), false_object = CF_CONSTANT(T_BOOLEAN, .number = 0);
+static struct cf null_object = CF_CONSTANT(T_NULL);
 #define kCFBooleanTrue          ((CFBooleanRef)&true_object)
 #define kCFBooleanFalse         ((CFBooleanRef)&false_object)
+#define kCFNull                 ((CFTypeRef)&null_object)
 static const int kCFTypeArrayCallBacks, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, kCFTypeSetCallBacks;
 static struct cf cv_keys[6] = {
 	CF_CONSTANT(T_STRING, .string = "ColorPrimaries"), CF_CONSTANT(T_STRING, .string = "YCbCrMatrix"),
@@ -201,6 +206,7 @@ CFRelease(CFTypeRef p)
 	free(o->keys);
 	free(o->values);
 	free((void *)(o->type == T_STRING ? o->string : NULL));
+	free(o->bytes);
 	if (o->attachments != NULL) {
 		CFRelease(o->attachments);
 	}
@@ -220,9 +226,30 @@ static CFTypeID CFNumberGetTypeID(void) { return T_NUMBER; }
 static CFTypeID CFBooleanGetTypeID(void) { return T_BOOLEAN; }
 static CFTypeID CFDictionaryGetTypeID(void) { return T_DICTIONARY; }
 static CFTypeID CFArrayGetTypeID(void) { return T_ARRAY; }
+static CFTypeID CFNullGetTypeID(void) { return T_NULL; }
 static CFTypeID CVPixelBufferPoolGetTypeID(void) { return T_POOL; }
 static CFTypeID CFGetTypeID(CFTypeRef p) { return counted_object(p) ? ((const struct cf *)p)->type : 0; }
 static Boolean CFBooleanGetValue(CFBooleanRef b) { return b->number != 0; }
+
+static CFDataRef
+CFDataCreate(CFAllocatorRef allocator, const UInt8 *bytes, CFIndex length)
+{
+	struct cf *o = cf_new(T_DATA);
+
+	(void)allocator;
+	o->length = length;
+	if (length > 0) {
+		o->bytes = malloc((size_t)length);
+		memcpy(o->bytes, bytes, (size_t)length);
+	}
+	return o;
+}
+
+static CFIndex
+CFDataGetLength(CFDataRef d)
+{
+	return d != NULL ? d->length : 0;
+}
 
 static Boolean
 CFEqual(CFTypeRef a, CFTypeRef b)
@@ -686,7 +713,7 @@ test_read(int fd, void *buffer, size_t bytes)
 	struct darwin_camera_frame f = { .header_bytes = sizeof(f), .width = WIDTH, .height = HEIGHT, .stride = STRIDE, .format = 1,
 		.black = 64, .exposure_lines = 1000, .line_ns = 10000, .gain = 32, .gain_unity = 32, .gain_max = 512, .frame_lines = 3300,
 		.frame_lines_min = 3300, .frame_lines_max = 60000, .margin = 8, .focus = DARWIN_CAMERA_NO_FOCUS, .chip = "S5KHM2SD",
-		.darwin_back = 0, .darwin_front = 1 };
+		.darwin_back = 0, .darwin_front = 1, .darwin_ultra_p1 = 3, .darwin_macro_p1 = 4 };
 	size_t n;
 
 	if (fd != CAMERA_FD) {
@@ -803,17 +830,19 @@ derived_finalize(struct cf *o)
 	v->base->finalize((CMBaseObjectRef)o);
 }
 
-static int device_class_tag, stream_class_tag;
+static int device_class_tag, stream_class_tag, sync_group_class_tag;
 static CMBaseClassID test_device_class(void) { return &device_class_tag; }
 static CMBaseClassID test_stream_class(void) { return &stream_class_tag; }
+static CMBaseClassID test_sync_group_class(void) { return &sync_group_class_tag; }
 
 /* the names the file looks up: CoreMedia's and CMCapture's functions and keys */
-static CFStringRef dlsym_strings[MD_KEYS + 3];
+static CFStringRef dlsym_strings[MD_KEYS + 5];
 
 static void *
 test_dlsym(void *handle, const char *name)
 {
-	static const char *const ports[3] = { "kFigCapturePortType_BackFacingCamera", "kFigCapturePortType_FrontFacingCamera",
+	static const char *const ports[5] = { "kFigCapturePortType_BackFacingCamera", "kFigCapturePortType_BackFacingSuperWideCamera",
+		"kFigCapturePortType_BackFacingTelephotoCamera", "kFigCapturePortType_FrontFacingCamera",
 		"kFigCaptureSampleBufferAttachmentKey_MetadataDictionary" };
 
 	(void)handle;
@@ -829,8 +858,11 @@ test_dlsym(void *handle, const char *name)
 	if (strcmp(name, "FigCaptureStreamGetClassID") == 0) {
 		return (void *)test_stream_class;
 	}
-	for (int i = 0; i < MD_KEYS + 3; i++) {
-		const char *known = i < 3 ? ports[i] : md_names[i - 3];
+	if (strcmp(name, "FigCaptureSynchronizedStreamsGroupGetClassID") == 0) {
+		return (void *)test_sync_group_class;
+	}
+	for (int i = 0; i < MD_KEYS + 5; i++) {
+		const char *known = i < 5 ? ports[i] : md_names[i - 5];
 
 		if (strcmp(name, known) == 0) {
 			if (dlsym_strings[i] == NULL) {
@@ -870,7 +902,7 @@ static struct {
 	const void *descriptor;
 } handler_block = { NULL, 1 << 28, 0, picture_given, &handler_descriptor };
 
-static CMBaseObjectRef device_made, stream_back;
+static CMBaseObjectRef device_made, stream_back, stream_ultra, stream_tele, stream_front;
 
 static void
 device_make(void)
@@ -879,9 +911,12 @@ device_make(void)
 	CFArrayRef streams = NULL;
 
 	CHECK(darwin_camera_device_create(NULL, NULL, &d) == 0 && d != NULL, "the device is made");
-	CHECK(device_copy_property(d, CFSTR("StreamArray"), NULL, &streams) == 0 && CFArrayGetCount(streams) == 2, "two streams");
+	CHECK(device_copy_property(d, CFSTR("StreamArray"), NULL, &streams) == 0 && CFArrayGetCount(streams) == 4, "four D431 streams");
 	device_made = d;
 	stream_back = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 0);
+	stream_ultra = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 1);
+	stream_tele = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 2);
+	stream_front = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 3);
 	CFRelease(streams);
 }
 
@@ -1095,6 +1130,121 @@ scenario_floats_from_the_graph(void)
 	device_end();
 }
 
+/*
+ * D431 synchronized streams group: Back Wide, Back Ultra Wide and Back Telephoto share one hardware pump;
+ * switching PrimaryStreamConfiguration switches the kernel's physical sensor and routes frames cleanly to the
+ * newly active stream with zero leaked CF or heap objects.
+ */
+static void
+scenario_sync_group_switch(void)
+{
+	CFArrayRef groups = NULL, group_streams = NULL;
+	CMBaseObjectRef group;
+
+	device_make();
+	CHECK(device_copy_property(device_made, CFSTR("SupportedSynchronizedStreamsGroups"), NULL, &groups) == 0 &&
+	    groups != NULL && CFArrayGetCount(groups) == 1, "one back triple sync group");
+	group = (CMBaseObjectRef)CFArrayGetValueAtIndex(groups, 0);
+	CHECK(sync_group_copy_property(group, CFSTR("SupportedStreams"), NULL, &group_streams) == 0 &&
+	    CFArrayGetCount(group_streams) == 3, "three streams in sync group");
+
+	preview_configure(stream_back);
+	preview_configure(stream_ultra);
+	preview_configure(stream_tele);
+	CHECK(sync_group_set_property(group, CFSTR("ActiveStreams"), group_streams) == 0, "ActiveStreams accepted");
+	CHECK(stream_start(stream_back) == 0 && stream_start(stream_ultra) == 0 && stream_start(stream_tele) == 0, "all three start");
+
+	pictures = 0;
+	want_pictures = 5;
+	CHECK(wait_for(enough_pictures, 10000), "wide pictures delivered: %u", pictures);
+	CHECK(kernel.sensor == 0, "wide uses sensor 0: %u", kernel.sensor);
+
+	/* Switch primary to Ultra Wide (sensor 2: darwin_ultra_p1 - 1) */
+	CFDictionaryRef cfg_u = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("PrimaryStream") },
+	    (const void *[]){ stream_ultra }, 1, NULL, NULL);
+	CHECK(sync_group_set_property(group, CFSTR("PrimaryStreamConfiguration"), cfg_u) == 0, "switch primary to ultra");
+	CFRelease(cfg_u);
+	pictures = 0;
+	want_pictures = 5;
+	CHECK(wait_for(enough_pictures, 10000), "ultra pictures delivered: %u", pictures);
+	CHECK(kernel.sensor == 2, "ultra switched kernel to sensor 2: %u", kernel.sensor);
+
+	/* Native Auto-Macro: routing CAM_BACK_ULTRA to Telemacro switches sensor 2 -> 3 and normalizes 2.00x -> 1.00x. */
+	double z2 = 2.0;
+	CFNumberRef z2_num = CFNumberCreate(NULL, kCFNumberDoubleType, &z2);
+	CHECK(stream_set_property(stream_back, CFSTR("ZoomFactor"), z2_num) == 0 &&
+	    fabsf(stream_of(stream_back)->zoom - 1.0f) < 1e-4f,
+	    "multi-cam Wide ZoomFactor 2.00 normalizes to uncropped 1.00x: %.3f", stream_of(stream_back)->zoom);
+	darwin_camera_set_macro_routing(true);
+	CHECK(stream_set_property(stream_ultra, CFSTR("ZoomFactor"), z2_num) == 0 &&
+	    fabsf(stream_of(stream_ultra)->zoom - 1.0f) < 1e-4f,
+	    "macro-routed SuperWide ZoomFactor 2.00 normalizes to uncropped 1.00x: %.3f", stream_of(stream_ultra)->zoom);
+	pictures = 0;
+	want_pictures = 5;
+	CHECK(wait_for(enough_pictures, 10000), "macro-routed ultra pictures delivered: %u", pictures);
+	CHECK(kernel.sensor == 3, "macro-routed ultra switched kernel to telemacro sensor 3: %u", kernel.sensor);
+	darwin_camera_set_macro_routing(false);
+	pictures = 0;
+	want_pictures = 5;
+	CHECK(wait_for(enough_pictures, 10000), "unrouted ultra pictures delivered: %u", pictures);
+	CHECK(kernel.sensor == 2, "clearing macro routing returns ultra to sensor 2: %u", kernel.sensor);
+	CFRelease(z2_num);
+
+	/* Switch primary to Telephoto (sensor 3: darwin_macro_p1 - 1) */
+	CFDictionaryRef cfg_t = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("PrimaryStream") },
+	    (const void *[]){ stream_tele }, 1, NULL, NULL);
+	CHECK(sync_group_set_property(group, CFSTR("PrimaryStreamConfiguration"), cfg_t) == 0, "switch primary to tele");
+	CFRelease(cfg_t);
+	pictures = 0;
+	want_pictures = 5;
+	CHECK(wait_for(enough_pictures, 10000), "tele pictures delivered: %u", pictures);
+	CHECK(kernel.sensor == 3, "tele switched kernel to sensor 3: %u", kernel.sensor);
+
+	/* Verify required sync-group properties: PrimaryStreamConfigurationSupportedKeys, BaseZoomFactorsByPortType & Extrinsics */
+	CFArrayRef psk = NULL;
+	CFDictionaryRef bzf = NULL, ext = NULL;
+	CHECK(sync_group_copy_property(group, CFSTR("PrimaryStreamConfigurationSupportedKeys"), NULL, &psk) == 0 &&
+	    psk != NULL && CFArrayGetCount(psk) == 5, "PrimaryStreamConfigurationSupportedKeys has 5 keys");
+	CHECK(sync_group_copy_property(group, CFSTR("BaseZoomFactorsByPortType"), NULL, &bzf) == 0 &&
+	    bzf != NULL && CFDictionaryGetCount(bzf) == 3, "BaseZoomFactorsByPortType has 3 ports");
+	CHECK(sync_group_copy_property(group, CFSTR("Extrinsics"), NULL, &ext) == 0 &&
+	    ext != NULL && CFDictionaryGetCount(ext) == 3, "Extrinsics has 3 ports");
+	if (ext != NULL) {
+		CFDictionaryRef sw = (CFDictionaryRef)CFDictionaryGetValue(ext, port_super_wide);
+		CFDataRef mat = sw != NULL ? (CFDataRef)CFDictionaryGetValue(sw, port_back) : NULL;
+		CHECK(mat != NULL && CFDataGetLength(mat) == 48, "Extrinsics matrix is 48 bytes (3x4 float)");
+		CFRelease(ext);
+	}
+	CHECK(sync_group_set_property(group, CFSTR("SynchronizationPrimaryStream"), stream_ultra) == 0,
+	    "SynchronizationPrimaryStream writable");
+	CHECK(sync_group_set_property(group, CFSTR("SynchronizationPrimaryStream"), stream_back) == 0,
+	    "SynchronizationPrimaryStream restore");
+	if (psk != NULL) CFRelease(psk);
+	if (bzf != NULL) CFRelease(bzf);
+	CFDictionaryRef ssc = NULL;
+	CHECK(stream_copy_property(stream_back, CFSTR("SynchronizedStreamsSecondaryStreamConfiguration"), NULL, &ssc) == 0 &&
+	    ssc != NULL && CFDictionaryGetValue(ssc, CFSTR("PrimaryToSecondaryFrameRateRatio")) != NULL,
+	    "SynchronizedStreamsSecondaryStreamConfiguration provides PrimaryToSecondaryFrameRateRatio");
+	if (ssc != NULL) CFRelease(ssc);
+
+	/* Verify Q8 ExposureBias round-trip (512 = +1.0 EV, 256 = 0.0 EV) */
+	int64_t ev_in = 512, ev_out = 0;
+	CFNumberRef ev_num = CFNumberCreate(NULL, kCFNumberSInt64Type, &ev_in), ev_got = NULL;
+	CHECK(stream_set_property(stream_back, CFSTR("ExposureBias"), ev_num) == 0, "ExposureBias set");
+	CHECK(stream_copy_property(stream_back, CFSTR("ExposureBias"), NULL, &ev_got) == 0, "ExposureBias copy");
+	CFNumberGetValue(ev_got, kCFNumberSInt64Type, &ev_out);
+	CHECK(ev_out == 512 && fabsf(stream_of(stream_back)->exposure_bias - 1.0f) < 1e-4f,
+	    "ExposureBias Q8 round-trip: raw=%lld ev=%g", (long long)ev_out, stream_of(stream_back)->exposure_bias);
+	CFRelease(ev_got);
+	CFRelease(ev_num);
+
+	CHECK(stream_stop(stream_back) == 0 && stream_stop(stream_ultra) == 0 && stream_stop(stream_tele) == 0, "all three stop");
+	CFRelease(group_streams);
+	CFRelease(groups);
+	device_end();
+	CHECK(outstanding == 0, "zero leaked heap allocations: %ld", outstanding);
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -1103,6 +1253,7 @@ static const struct {
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
 	{ "fault_is_final", scenario_fault_is_final },
 	{ "floats_from_the_graph", scenario_floats_from_the_graph },
+	{ "sync_group_switch", scenario_sync_group_switch },
 };
 
 int

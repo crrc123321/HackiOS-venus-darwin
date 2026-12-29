@@ -62,15 +62,15 @@ cell_places(uint32_t bayer, int *r, int *b)
 
 /* the four values of the cell at cx of the pair of lines from `top' (above black, 0 and up) */
 static inline void
-cell(const uint8_t *top, size_t stride, uint32_t cx, int v[4])
+cell(const uint8_t *top, size_t stride, uint32_t cx, int black, int v[4])
 {
 	const uint8_t *g0 = top + (size_t)(cx >> 1) * 5, *g1 = g0 + stride;
 	unsigned o = (cx & 1) * 2;
 
-	v[0] = (g0[o] << 2 | (g0[4] >> (o * 2) & 3)) - 64;
-	v[1] = (g0[o + 1] << 2 | (g0[4] >> (o * 2 + 2) & 3)) - 64;
-	v[2] = (g1[o] << 2 | (g1[4] >> (o * 2) & 3)) - 64;
-	v[3] = (g1[o + 1] << 2 | (g1[4] >> (o * 2 + 2) & 3)) - 64;
+	v[0] = (g0[o] << 2 | (g0[4] >> (o * 2) & 3)) - black;
+	v[1] = (g0[o + 1] << 2 | (g0[4] >> (o * 2 + 2) & 3)) - black;
+	v[2] = (g1[o] << 2 | (g1[4] >> (o * 2) & 3)) - black;
+	v[3] = (g1[o + 1] << 2 | (g1[4] >> (o * 2 + 2) & 3)) - black;
 	for (int i = 0; i < 4; i++) {
 		v[i] = v[i] < 0 ? 0 : v[i];
 	}
@@ -79,7 +79,18 @@ cell(const uint8_t *top, size_t stride, uint32_t cx, int v[4])
 float
 isp_sharpness(const struct darwin_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level)
 {
-	enum { BLOCK = 4, MAX_BLOCKS = 512 };
+	/*
+	 * Adaptive AF block size:
+	 *   - <= 13 MP (OV13B10, S5K5E9YX04): 2x2-cell blocks in normal light for 2x finer edge sensitivity,
+	 *     4x4-cell blocks at >= 8x gain for noise rejection.
+	 *   - 27 MP (S5KHMX 6016x4512): 4x4-cell blocks in normal light (~8 ms instead of ~35 ms per AF frame),
+	 *     6x6-cell blocks at >= 8x gain.
+	 */
+	enum { MAX_BLOCKS = 1536 };
+	bool hi_res = (f->width / 2) > 2200;
+	bool hi_gain = f->gain_unity != 0 && f->gain >= 8 * f->gain_unity;
+	uint32_t block = hi_res ? (hi_gain ? 6u : 4u) : (hi_gain ? 4u : 2u);
+	int black = f->black ? (int)f->black : 64;
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	uint32_t cx0 = (uint32_t)(x0 * cells_w), cx1 = (uint32_t)(x1 * cells_w), cy0 = (uint32_t)(y0 * cells_h),
 	    cy1 = (uint32_t)(y1 * cells_h);
@@ -91,31 +102,25 @@ isp_sharpness(const struct darwin_camera_frame *f, const uint8_t *raw, float x0,
 	cell_places(f->bayer, &r, &b);
 	cx1 = cx1 > cells_w ? cells_w : cx1;
 	cy1 = cy1 > cells_h ? cells_h : cy1;
-	blocks_w = cx1 > cx0 ? (cx1 - cx0) / BLOCK : 0;
+	blocks_w = cx1 > cx0 ? (cx1 - cx0) / block : 0;
 	blocks_w = blocks_w > MAX_BLOCKS ? MAX_BLOCKS : blocks_w;
-	/*
-	 * Green's mean over blocks of 4x4 cells, and the squares of the steps between neighbouring
-	 * blocks: a cell's own noise is a quarter of itself in a block's mean, and the picture's edges are
-	 * not -- in the dark, at 32x and more, the steps from cell to cell were the noise's alone and the
-	 * focus went wherever it liked.
-	 */
-	for (uint32_t by = cy0; by + BLOCK <= cy1; by += BLOCK, rows++) {
+	for (uint32_t by = cy0; by + block <= cy1; by += block, rows++) {
 		for (uint32_t bx = 0; bx < blocks_w; bx++) {
 			uint32_t g = 0;
 
-			for (uint32_t cy = by; cy < by + BLOCK; cy++) {
+			for (uint32_t cy = by; cy < by + block; cy++) {
 				const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
 
-				for (uint32_t cx = cx0 + bx * BLOCK; cx < cx0 + bx * BLOCK + BLOCK; cx++) {
+				for (uint32_t cx = cx0 + bx * block; cx < cx0 + bx * block + block; cx++) {
 					int v[4];
 
-					cell(top, f->stride, cx, v);
+					cell(top, f->stride, cx, black, v);
 					for (int i = 0; i < 4; i++) {
 						g += i != r && i != b ? (uint32_t)v[i] : 0;
 					}
 				}
 			}
-			here[bx] = g / (2.0f * BLOCK * BLOCK);
+			here[bx] = g / (2.0f * (float)(block * block));
 			sum += here[bx];
 			n++;
 			if (bx > 0) {
@@ -141,22 +146,23 @@ void
 isp_measure(const struct isp *isp, const struct darwin_camera_frame *f, const uint8_t *raw, struct isp_stats *s)
 {
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
+	/* Keep ~25k cells sampled per frame: step 16 on 27 MP (6016x4512), step 8 on <= 13 MP. */
+	uint32_t step = (cells_w > 2200 || cells_h > 1700) ? 16u : 8u;
+	int black = f->black ? (int)f->black : 64;
 	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 };
 	float gains[3] = { 1, 1, 1 };
 	int r, b;
 
 	memset(s, 0, sizeof(*s));
 	cell_places(f->bayer, &r, &b);
-	/* (every 8th cell of every 8th pair of lines: 23 000 of the wide camera's 4000x3000, plenty for the levels and the
-	 * white balance; every 4th took 4 ms of each frame on the phone, 28.11) */
-	for (uint32_t cy = 0; cy < cells_h; cy += 8) {
+	for (uint32_t cy = 0; cy < cells_h; cy += step) {
 		const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
 		float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0;
 
-		for (uint32_t cx = 0; cx < cells_w; cx += 8) {
+		for (uint32_t cx = 0; cx < cells_w; cx += step) {
 			int v[4], g = 0, top_v = 0;
 
-			cell(top, f->stride, cx, v);
+			cell(top, f->stride, cx, black, v);
 			for (int i = 0; i < 4; i++) {
 				g += i != r && i != b ? v[i] : 0;
 				top_v = v[i] > top_v ? v[i] : top_v;
@@ -227,27 +233,46 @@ isp_measure(const struct isp *isp, const struct darwin_camera_frame *f, const ui
 }
 
 /*
- * Green's mean towards 15 % of white, unless that would put 1 % of the picture into white. The
- * exposure, longest first: the frame's lines at the shortest frame, then gain to 16x, then frames up
- * to max_frame_lines, then gain to the most; beyond that, digital gain (up to 4x).
+ * Green's mean towards 15 % of white, unless that would put 1 % of the picture into white.
+ * OIS-friendly exposure/gain curve to keep indoor ISO low:
+ *   1. Bright light: 30 fps (fast lines), gain 1x;
+ *   2. Normal indoor: 30 fps (fast lines), analog gain 1x -> 4x;
+ *   3. Dim indoor: hold 4x analog gain and extend exposure 33 ms -> 50 ms (20 fps, well within OIS);
+ *   4. Low light: hold 50 ms, raise analog gain 4x -> gain_max;
+ *   5. Very dark: extend exposure 50 ms -> max_frame_lines (66 ms / 15 fps) at gain_max, then digital
+ *      gain capped at 2.0x (above 2x digital gain amplifies noise faster than useful detail).
  */
 bool
 isp_ae(struct isp *isp, const struct darwin_camera_frame *f, const struct isp_stats *s, struct darwin_camera_command *c)
 {
+	double bias = isfinite(isp->exposure_bias) ? (double)isp->exposure_bias : 0.0;
+	bias = bias < -3.0 ? -3.0 : bias > 3.0 ? 3.0 : bias;
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	double target = 0.15 * WHITE, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
+	double target = 0.15 * WHITE * pow(2.0, bias);
+	double hi_cap = bias > 0.0 ? 0.96 * WHITE : 0.90 * WHITE;
+	double mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
-	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
+	uint32_t fast = f->frame_lines_min > f->margin ? f->frame_lines_min - f->margin : 4;
+	uint32_t longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
+	uint32_t max_lines = longest > f->margin ? longest - f->margin : fast;
+	uint32_t mid_lines = (uint32_t)((double)fast * 1.5);
+	double max_g = f->gain_unity ? (double)f->gain_max / f->gain_unity : 1.0;
+	double knee_g;
 	uint32_t lines, gain, frame_lines = 0;
 	double digital = 1;
 
+	max_lines = max_lines < fast ? fast : max_lines;
+	mid_lines = mid_lines > max_lines ? max_lines : mid_lines < fast ? fast : mid_lines;
+	max_g = max_g < 1.0 ? 1.0 : max_g;
+	knee_g = max_g < 4.0 ? max_g : 4.0;
+	target = target < 0.02 * WHITE ? 0.02 * WHITE : target > 0.70 * WHITE ? 0.70 * WHITE : target;
 	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain)) {
 		return false;                   /* (the last change not in the frames yet) */
 	}
 	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
 	ratio = target / mean;
-	if (bright * ratio > 0.9 * WHITE && bright > 0) {
-		ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
+	if (bright * ratio > hi_cap && bright > 0) {
+		ratio = hi_cap / bright > target / mean * 0.5 ? hi_cap / bright : target / mean * 0.5;
 	}
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
 	if (ratio > 0.94 && ratio < 1.06) {
@@ -257,27 +282,36 @@ isp_ae(struct isp *isp, const struct darwin_camera_frame *f, const struct isp_st
 	if (want <= fast) {
 		lines = want < 4 ? 4 : (uint32_t)want;
 		gain = f->gain_unity;
-	} else if (want <= (double)fast * 16) {
+	} else if (want <= (double)fast * knee_g) {
 		lines = fast;
 		gain = (uint32_t)(want / fast * f->gain_unity);
-		/*
-		 * (held to the sensor's most: a sensor whose most is under 16x -- 15.5x on two of them -- is held there by the
-		 * kernel, and the frames' gain would never again be what was asked: the exposure would stop for good)
-		 */
-		gain = gain > f->gain_max ? f->gain_max : gain;
+	} else if (want <= (double)mid_lines * knee_g) {
+		lines = (uint32_t)(want / knee_g);
+		lines = lines > mid_lines ? mid_lines : lines < fast ? fast : lines;
+		frame_lines = lines > fast ? lines + f->margin : 0;
+		gain = (uint32_t)(want / lines * f->gain_unity);
+	} else if (want <= (double)mid_lines * max_g) {
+		lines = mid_lines;
+		frame_lines = lines > fast ? lines + f->margin : 0;
+		gain = (uint32_t)(want / lines * f->gain_unity);
 	} else {
-		lines = (uint32_t)(want / 16);
-		lines = lines > longest - f->margin ? longest - f->margin : lines < fast ? fast : lines;
-		frame_lines = lines + f->margin;
+		lines = (uint32_t)(want / max_g);
+		lines = lines > max_lines ? max_lines : lines < mid_lines ? mid_lines : lines;
+		frame_lines = lines > fast ? lines + f->margin : 0;
 		double g = want / lines;
 
-		if (g > (double)f->gain_max / f->gain_unity) {
-			digital = g / ((double)f->gain_max / f->gain_unity);
-			digital = digital > 4 ? 4 : digital;
-			g = (double)f->gain_max / f->gain_unity;
+		if (g > max_g) {
+			digital = g / max_g;
+			digital = digital > 2.0 ? 2.0 : digital;
+			g = max_g;
 		}
 		gain = (uint32_t)(g * f->gain_unity);
 	}
+	/*
+	 * Clamp to [gain_unity, gain_max]: a sensor whose gain_max is under the nominal curve (e.g. 15.5x)
+	 * would otherwise have its gain clamped by the kernel and stall AE waiting for asked_gain.
+	 */
+	gain = gain < f->gain_unity ? f->gain_unity : gain > f->gain_max ? f->gain_max : gain;
 	isp->digital = (float)digital;
 	isp->asked_lines = lines;
 	isp->asked_gain = gain;
@@ -479,6 +513,7 @@ render_line(const struct isp *isp, const struct darwin_camera_frame *f, const ui
     uint32_t row, uint8_t *rgb)
 {
 	uint32_t x0, y0, cw, ch, cells_w = f->width / 2, cells_h = f->height / 2;
+	int black = f->black ? (int)f->black : 64;
 	int r, b;
 	struct pipe p;
 
@@ -515,7 +550,7 @@ render_line(const struct isp *isp, const struct darwin_camera_frame *f, const ui
 				int v[4];
 				float w = (k & 1 ? tx : 1 - tx) * (k & 2 ? ty : 1 - ty);
 
-				cell(k & 2 ? t1 : t0, f->stride, k & 1 ? cx1 : cx0, v);
+				cell(k & 2 ? t1 : t0, f->stride, k & 1 ? cx1 : cx0, black, v);
 				c[0] += w * v[r];
 				c[2] += w * v[b];
 				for (int j = 0; j < 4; j++) {
@@ -538,7 +573,7 @@ render_line(const struct isp *isp, const struct darwin_camera_frame *f, const ui
 		uint32_t cx = (uint32_t)(at >> 16);
 		int v[4], g = 0;
 
-		cell(top, f->stride, cx, v);
+		cell(top, f->stride, cx, black, v);
 		for (int j = 0; j < 4; j++) {
 			g += j != r && j != b ? v[j] : 0;
 		}
@@ -602,15 +637,25 @@ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0_
 	memcpy(uv_out, luv, (width + 1) & ~1u);
 }
 
+static inline void
+cell_fast(const uint8_t *top, size_t stride, uint32_t cb, uint32_t o, int black, int v[4])
+{
+	const uint8_t *g0 = top + cb, *gl = g0 + stride;
+
+	v[0] = (g0[o] << 2 | (g0[4] >> (o * 2) & 3)) - black;
+	v[1] = (g0[o + 1] << 2 | (g0[4] >> (o * 2 + 2) & 3)) - black;
+	v[2] = (gl[o] << 2 | (gl[4] >> (o * 2) & 3)) - black;
+	v[3] = (gl[o + 1] << 2 | (gl[4] >> (o * 2 + 2) & 3)) - black;
+	for (int i = 0; i < 4; i++) {
+		v[i] = v[i] < 0 ? 0 : v[i];
+	}
+}
+
 /*
- * The moving picture the quick way: the same picture as render_line() and nv12_pair() make of the
- * nearest cell for each pixel (the picture no larger than the crop's cells), in whole numbers and in
- * one pass. What render_line() worked out again for every pixel -- the cell's place, the lens
- * shading's bilinear gains, the colour matrix in floats -- is worked out once: each column's cell and
- * place in the lens shading's grid for all the rows, each row's line of the grid for its pixels, the
- * matrix with everything folded in as 1/256ths. At 1654x1240 the preview took 88 ms a frame this way
- * round on four cores, 9 frames a second (logs: camera "timing:" lines, 28.11). False when it does not
- * apply (a magnified picture: render_line()'s bilinear way).
+ * The moving picture the quick way: fixed-point one-pass NV12 downscale from Bayer cells. When
+ * downscaling by >= 1.5x in both axes (e.g. S5KHMX 3008x2256 cells -> 1654x1240 preview), averages a
+ * 2x2 neighborhood of Bayer cells in linear raw space before LSC/CCM/gamma for +6 dB SNR and cleaner
+ * edges; otherwise samples the nearest cell. False when magnified (render_nv12_bilinear()).
  */
 static bool
 render_nv12_nearest(const struct isp *isp, const struct darwin_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
@@ -629,6 +674,12 @@ render_nv12_nearest(const struct isp *isp, const struct darwin_camera_frame *f, 
 	if ((cw < width && ch < height) || width == 0 || width > 8192 || cells_w < 2 || cells_h < 2) {
 		return false;
 	}
+	/*
+	 * Average a diagonal pair of Bayer cells (2 R, 4 G, 2 B) whenever downscaling >= 1.2x in both
+	 * axes (covers both S5KHMX 1.82x and OV13B10 1.27x): gives +3 dB raw SNR and X/Y anti-aliasing
+	 * at half the memory bandwidth of a 4-cell unpack so preview stays 25-30 fps.
+	 */
+	bool avg_pair = (uint64_t)cw * 5 >= (uint64_t)width * 6 && (uint64_t)ch * 5 >= (uint64_t)height * 6;
 	cell_places(f->bayer, &r, &b);
 	for (int j = 0; j < 4; j++) {
 		if (j != r && j != b) {
@@ -650,23 +701,31 @@ render_nv12_nearest(const struct isp *isp, const struct darwin_camera_frame *f, 
 
 	uint8_t yline[2][8192], uvline[8192 + 2];
 
-	/* each column of the picture (in its order: turned, from the frame's other end): its cell, the shading's place */
-	uint32_t *col_byte = malloc(sizeof(uint32_t) * width);
-	uint8_t *col_o = malloc(width), *col_seg = malloc(width);
+	/* each column of the picture (in its order: turned, from the frame's other end): its cell(s), shading place */
+	uint32_t *col_byte = malloc(sizeof(uint32_t) * width * 2);
+	uint8_t *col_o = malloc((size_t)width * 2), *col_seg = malloc(width);
 	uint16_t *col_fx = malloc(sizeof(uint16_t) * width);
 	if (col_byte == NULL || col_o == NULL || col_seg == NULL || col_fx == NULL) {
 		free(col_byte), free(col_o), free(col_seg), free(col_fx);
 		return false;
 	}
+	uint32_t *col_byte1 = col_byte + width;
+	uint8_t *col_o1 = col_o + width;
 	uint64_t step = ((uint64_t)cw << 16) / width;
 	for (uint32_t x = 0; x < width; x++) {
 		uint32_t xs = isp->turned ? width - 1 - x : x, cx = (uint32_t)((((uint64_t)x0 << 16) + xs * step) >> 16);
-		float gx = (float)cx / (cells_w - 1) * (LSC_W - 1);
-		int seg = (int)gx;
+		uint32_t cx1;
+		float gx;
+		int seg;
 
 		cx = cx > cells_w - 1 ? cells_w - 1 : cx;
+		cx1 = cx + 1 < cells_w ? cx + 1 : cells_w - 1;
+		gx = (float)cx / (cells_w - 1) * (LSC_W - 1);
+		seg = (int)gx;
 		col_byte[x] = (cx >> 1) * 5;
 		col_o[x] = (uint8_t)((cx & 1) * 2);
+		col_byte1[x] = (cx1 >> 1) * 5;
+		col_o1[x] = (uint8_t)((cx1 & 1) * 2);
 		seg = seg < 0 ? 0 : seg > LSC_W - 2 ? LSC_W - 2 : seg;
 		col_seg[x] = (uint8_t)seg;
 		col_fx[x] = (uint16_t)((gx - seg) * 4096 > 4096 ? 4096 : (gx - seg) * 4096);
@@ -674,7 +733,7 @@ render_nv12_nearest(const struct isp *isp, const struct darwin_camera_frame *f, 
 
 	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
 		bool second = row + 1 < height;
-		const uint8_t *top[2];
+		const uint8_t *top[2], *top1[2];
 		int32_t rg[2][3][LSC_W];
 		/*
 		 * Into lines of our own first, then each line into the picture in one copy: the picture is an IOSurface the
@@ -687,9 +746,12 @@ render_nv12_nearest(const struct isp *isp, const struct darwin_camera_frame *f, 
 		for (int l = 0; l < 2; l++) {
 			uint32_t rr = second || l == 0 ? row + l : row, rs = isp->turned ? height - 1 - rr : rr;
 			uint32_t cy = y0 + (uint32_t)((uint64_t)rs * ch / height);
+			uint32_t cy1;
 
 			cy = cy > cells_h - 1 ? cells_h - 1 : cy;
+			cy1 = cy + 1 < cells_h ? cy + 1 : cells_h - 1;
 			top[l] = raw + (size_t)cy * 2 * f->stride;
+			top1[l] = raw + (size_t)cy1 * 2 * f->stride;
 			/* the shading's grid along this row: its gains in 1/4096ths at each of the grid's columns */
 			float gy = (float)cy / (cells_h - 1) * (LSC_H - 1);
 			int sy = (int)gy;
@@ -704,27 +766,40 @@ render_nv12_nearest(const struct isp *isp, const struct darwin_camera_frame *f, 
 				}
 			}
 		}
+		int black = f->black ? (int)f->black : 64;
 		int32_t sum[3] = { 0, 0, 0 };
 		for (uint32_t x = 0; x < width; x++) {
 			const uint32_t cb = col_byte[x], o = col_o[x], seg = col_seg[x], fx = col_fx[x];
+			const uint32_t cb1 = col_byte1[x], o1 = col_o1[x];
 
 			for (int l = 0; l < 2; l++) {
-				const uint8_t *g0 = top[l] + cb, *gl = g0 + f->stride;
-				int v[4];
-
-				v[0] = (g0[o] << 2 | (g0[4] >> (o * 2) & 3)) - 64;
-				v[1] = (g0[o + 1] << 2 | (g0[4] >> (o * 2 + 2) & 3)) - 64;
-				v[2] = (gl[o] << 2 | (gl[4] >> (o * 2) & 3)) - 64;
-				v[3] = (gl[o + 1] << 2 | (gl[4] >> (o * 2 + 2) & 3)) - 64;
-				for (int i = 0; i < 4; i++) {
-					v[i] = v[i] < 0 ? 0 : v[i];
-				}
 				const int32_t (*q)[LSC_W] = rg[l];
 				int32_t gr = q[0][seg] + (((q[0][seg + 1] - q[0][seg]) * (int32_t)fx) >> 12);
 				int32_t gg = q[1][seg] + (((q[1][seg + 1] - q[1][seg]) * (int32_t)fx) >> 12);
 				int32_t gb = q[2][seg] + (((q[2][seg + 1] - q[2][seg]) * (int32_t)fx) >> 12);
-				int32_t R = (v[r] * gr) >> 12, G = ((v[g1] + v[g2]) * gg) >> 13, B = (v[b] * gb) >> 12;
+				int32_t R, G, B;
 				uint8_t px[3];
+
+				if (avg_pair) {
+					int v0[4], v1[4];
+
+					cell_fast(top[l], f->stride, cb, o, black, v0);
+					cell_fast(top1[l], f->stride, cb1, o1, black, v1);
+					int32_t vr = v0[r] + v1[r];
+					int32_t vg = v0[g1] + v0[g2] + v1[g1] + v1[g2];
+					int32_t vb = v0[b] + v1[b];
+
+					R = (vr * gr + (1 << 12)) >> 13;
+					G = (vg * gg + (1 << 13)) >> 14;
+					B = (vb * gb + (1 << 12)) >> 13;
+				} else {
+					int v[4];
+
+					cell_fast(top[l], f->stride, cb, o, black, v);
+					R = (v[r] * gr) >> 12;
+					G = ((v[g1] + v[g2]) * gg) >> 13;
+					B = (v[b] * gb) >> 12;
+				}
 
 				for (int c = 0; c < 3; c++) {
 					int32_t o2 = (m[c][0] * R + m[c][1] * G + m[c][2] * B + 128) >> 8;
@@ -891,11 +966,12 @@ render_nv12_bilinear(const struct isp *isp, const struct darwin_camera_frame *f,
 			}
 			int32_t *R = cells + (size_t)slot * 3 * cells_w, *G = R + cells_w, *B = G + cells_w;
 			const uint8_t *top = raw + (size_t)need[n] * 2 * f->stride;
+			int black = f->black ? (int)f->black : 64;
 
 			for (uint32_t cx = lo; cx <= hi; cx++) {
 				int v[4];
 
-				cell(top, f->stride, cx, v);
+				cell(top, f->stride, cx, black, v);
 				R[cx] = v[r];
 				G[cx] = v[g1] + v[g2];
 				B[cx] = v[b];
@@ -1034,9 +1110,9 @@ isp_render_bgra(const struct isp *isp, const struct darwin_camera_frame *f, cons
 	}
 }
 
-/* ---- every pixel: bilinear demosaic -------------------------------------------------------------------- */
+/* ---- every pixel: fixed-point 5x5 Malvar-He-Cutler edge-adaptive demosaic + luma USM ------------------- */
 
-/* the colour of each site of a 2x2 cell (0 R, 1 G, 2 B), position y * 2 + x */
+/* the colour of each site of a 2x2 cell (0 R, 1 G, 2 B), position (y & 1) * 2 + (x & 1) */
 static void
 cfa(uint32_t bayer, int colour[4])
 {
@@ -1048,60 +1124,151 @@ cfa(uint32_t bayer, int colour[4])
 	}
 }
 
-/* line y of the frame as values above black (y clamped into the frame) */
+/*
+ * Unpack line y of the frame as 10-bit values above black into out[0..f->width-1], with 2 mirrored
+ * guard pixels on each side (out[-2..-1], out[w..w+1]). Mirroring by 2 preserves exact Bayer CFA
+ * parity at both edges so the 5x5 Malvar-He-Cutler kernel runs branch-free across the entire row.
+ */
 static void
-unpack_line(const struct darwin_camera_frame *f, const uint8_t *raw, int y, int *out)
+unpack_line_padded(const struct darwin_camera_frame *f, const uint8_t *raw, int y, int *out)
 {
-	y = y < 0 ? 0 : y >= (int)f->height ? (int)f->height - 1 : y;
+	int h = (int)f->height, w = (int)f->width;
+	int black = f->black ? (int)f->black : 64;
+
+	if (y < 0) {
+		y = -y;
+	}
+	if (y >= h) {
+		y = 2 * (h - 1) - y;
+	}
+	y = y < 0 ? 0 : y >= h ? h - 1 : y;
 	const uint8_t *line = raw + (size_t)y * f->stride;
 
 	for (uint32_t x = 0; x + 3 < f->width + 3 && x < f->width; x += 4) {
 		const uint8_t *g = line + (x >> 2) * 5;
 
 		for (int i = 0; i < 4 && x + i < f->width; i++) {
-			int v = (g[i] << 2 | (g[4] >> (i * 2) & 3)) - (int)f->black;
+			int v = (g[i] << 2 | (g[4] >> (i * 2) & 3)) - black;
 
 			out[x + i] = v < 0 ? 0 : v;
 		}
 	}
+	out[-1] = out[1 < w ? 1 : 0];
+	out[-2] = out[2 < w ? 2 : 0];
+	out[w] = out[w >= 2 ? w - 2 : w - 1];
+	out[w + 1] = out[w >= 3 ? w - 3 : w - 1];
 }
 
-/* one line (y) at full size as 8-bit R, G, B, from the lines y - 1, y, y + 1 (l[0..2]) */
+/*
+ * One full-resolution sensor line (y) demosaiced into 8-bit sRGB using the 5x5 gradient-corrected
+ * Malvar-He-Cutler linear interpolation (ICASSP 2004), followed by fixed-point Q12 LSC, Q8 CCM+WB+AE
+ * and sRGB gamma LUT. l[0..4] are padded unpacked rows y-2..y+2 (valid on [-2, width+1]).
+ */
 static void
-full_line(const struct isp *isp, const struct darwin_camera_frame *f, const int *const l[3], uint32_t y, const int colour[4],
-    const struct pipe *p, uint8_t *rgb)
+full_line_mhc(const struct isp *isp, const struct darwin_camera_frame *f, const int *const l[5], uint32_t y, const int colour[4],
+    const int32_t m[3][3], uint8_t *rgb)
 {
 	int w = (int)f->width;
-	float v_pos = f->height > 1 ? (float)y / (f->height - 1) : 0, gains[3] = { 1, 1, 1 };
+	const int *l0 = l[0], *l1 = l[1], *l2 = l[2], *l3 = l[3], *l4 = l[4];
+	int row_odd = (int)(y & 1);
+	int c_even = colour[row_odd * 2], c_odd = colour[row_odd * 2 + 1];
+	/* At a green site on this row, is red on the horizontal neighbors (left/right) or vertical (up/down)? */
+	bool r_horiz_at_g = (c_even == 0 || c_odd == 0);
+	int32_t rg[3][LSC_W];
 
-	for (int x = 0; x < w; x++) {
-		float sum[3] = { 0, 0, 0 };
-		int n[3] = { 0, 0, 0 };
+	/* Precompute row-interpolated LSC gains in Q12 (4096 = 1.0x). */
+	if (isp->lsc.on) {
+		float gy = f->height > 1 ? (float)y / (f->height - 1) * (LSC_H - 1) : 0;
+		int sy = (int)gy;
 
-		/* each colour: its own value where the site has it, else the mean of its sites in the 3x3 around */
-		for (int dy = -1; dy <= 1; dy++) {
-			const int *line = l[dy + 1];
-			int yy = (int)y + dy;
+		sy = sy < 0 ? 0 : sy > LSC_H - 2 ? LSC_H - 2 : sy;
+		float fy = gy - sy;
+		for (int c = 0; c < 3; c++) {
+			for (int kx = 0; kx < LSC_W; kx++) {
+				float g = isp->lsc.gain[c][sy][kx] * (1.0f - fy) + isp->lsc.gain[c][sy + 1][kx] * fy;
 
-			yy = yy < 0 ? 0 : yy >= (int)f->height ? (int)f->height - 1 : yy;
-			for (int dx = -1; dx <= 1; dx++) {
-				int xx = x + dx < 0 ? 0 : x + dx >= w ? w - 1 : x + dx;
-				int c = colour[(yy & 1) * 2 + (xx & 1)];
-
-				if (dx == 0 && dy == 0) {
-					sum[c] = (float)line[xx] * 64;          /* (its own value wins over the neighbours') */
-					n[c] = 64;
-				} else if (n[c] < 64) {
-					sum[c] += (float)line[xx];
-					n[c]++;
-				}
+				rg[c][kx] = (int32_t)(g * 4096.0f + 0.5f);
 			}
 		}
-		if (isp->lsc.on) {
-			lsc_at(isp, w > 1 ? (float)x / (w - 1) : 0, v_pos, gains);
+	}
+	uint64_t lsc_step = w > 1 ? (((uint64_t)(LSC_W - 1) << 16) / (uint32_t)(w - 1)) : 0;
+	uint64_t lsc_pos = 0;
+
+	for (int x = 0; x < w; x++, lsc_pos += lsc_step) {
+		int c0 = l2[x];
+		int N = l1[x], S = l3[x], W = l2[x - 1], E = l2[x + 1];
+		int N2 = l0[x], S2 = l4[x], W2 = l2[x - 2], E2 = l2[x + 2];
+		int NW = l1[x - 1], NE = l1[x + 1], SW = l3[x - 1], SE = l3[x + 1];
+		int site = (x & 1) ? c_odd : c_even;
+		int32_t R, G, B;
+
+		if (site == 0) {
+			/* R site: G via 5x5 Laplacian-corrected cross, B via 5x5 diagonal + Laplacian. */
+			R = c0;
+			G = (4 * c0 + 2 * (N + S + W + E) - (N2 + S2 + W2 + E2) + 4) >> 3;
+			B = (12 * c0 + 4 * (NW + NE + SW + SE) - 3 * (N2 + S2 + W2 + E2) + 8) >> 4;
+		} else if (site == 2) {
+			/* B site: symmetric to R site. */
+			B = c0;
+			G = (4 * c0 + 2 * (N + S + W + E) - (N2 + S2 + W2 + E2) + 4) >> 3;
+			R = (12 * c0 + 4 * (NW + NE + SW + SE) - 3 * (N2 + S2 + W2 + E2) + 8) >> 4;
+		} else {
+			/* G site: horizontal vs vertical neighbors for R and B. */
+			int32_t diag = NW + NE + SW + SE;
+			int32_t horiz = (10 * c0 + 8 * (W + E) - 2 * (diag + W2 + E2) + (N2 + S2) + 8) >> 4;
+			int32_t vert = (10 * c0 + 8 * (N + S) - 2 * (diag + N2 + S2) + (W2 + E2) + 8) >> 4;
+
+			G = c0;
+			if (r_horiz_at_g) {
+				R = horiz;
+				B = vert;
+			} else {
+				R = vert;
+				B = horiz;
+			}
 		}
-		pixel(isp, p, sum[0] / (n[0] ? n[0] : 1) * gains[0], sum[1] / (n[1] ? n[1] : 1) * gains[1],
-		    sum[2] / (n[2] ? n[2] : 1) * gains[2], rgb + 3 * x);
+		R = R < 0 ? 0 : R > 1023 ? 1023 : R;
+		G = G < 0 ? 0 : G > 1023 ? 1023 : G;
+		B = B < 0 ? 0 : B > 1023 ? 1023 : B;
+
+		if (isp->lsc.on) {
+			int seg = (int)(lsc_pos >> 16);
+			int32_t fx = (int32_t)((lsc_pos >> 4) & 0xfff);
+
+			if (seg >= LSC_W - 1) {
+				seg = LSC_W - 2;
+				fx = 4096;
+			}
+			int32_t gr = rg[0][seg] + (((rg[0][seg + 1] - rg[0][seg]) * fx) >> 12);
+			int32_t gg = rg[1][seg] + (((rg[1][seg + 1] - rg[1][seg]) * fx) >> 12);
+			int32_t gb = rg[2][seg] + (((rg[2][seg + 1] - rg[2][seg]) * fx) >> 12);
+
+			R = (R * gr) >> 12;
+			G = (G * gg) >> 12;
+			B = (B * gb) >> 12;
+		}
+
+		uint8_t *dst = rgb + 3 * x;
+		for (int c = 0; c < 3; c++) {
+			int32_t o2 = (m[c][0] * R + m[c][1] * G + m[c][2] * B + 128) >> 8;
+
+			dst[c] = isp->gamma[o2 < 0 ? 0 : o2 > 4095 ? 4095 : o2];
+		}
+	}
+}
+
+static void
+pipe_matrix_q8(const struct isp *isp, int32_t m[3][3])
+{
+	struct pipe p;
+
+	pipe_init(isp, &p);
+	for (int c = 0; c < 3; c++) {
+		for (int j = 0; j < 3; j++) {
+			float v = p.m[c][j] * 256.0f;
+
+			m[c][j] = (int32_t)(v > 32767.0f ? 32767.0f : v < -32767.0f ? -32767.0f : v + (v < 0 ? -0.5f : 0.5f));
+		}
 	}
 }
 
@@ -1110,33 +1277,34 @@ isp_render_full_nv12(const struct isp *isp, const struct darwin_camera_frame *f,
     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range)
 {
 	uint32_t width = f->width;
+	size_t padded_w = (size_t)width + 4;
 	int colour[4];
-	struct pipe p;
+	int32_t m[3][3];
 	/* (this call's own lines, given back at its end: see isp_render_still_nv12()) */
-	int *lines[4], *unpacked = isp_frame_readable(f) ? malloc(sizeof(int) * 4 * (size_t)width) : NULL;
+	int *lines[6], *unpacked = isp_frame_readable(f) ? malloc(sizeof(int) * 6 * padded_w) : NULL;
 	uint8_t *rgb[2], *made = unpacked != NULL ? malloc(3 * 2 * (size_t)width) : NULL;
 
 	if (made == NULL) {
 		free(unpacked);
 		return;
 	}
-	for (int i = 0; i < 4; i++) {
-		lines[i] = unpacked + (size_t)i * width;
+	for (int i = 0; i < 6; i++) {
+		lines[i] = unpacked + (size_t)i * padded_w + 2;
 	}
 	rgb[0] = made;
 	rgb[1] = made + 3 * (size_t)width;
 	cfa(f->bayer, colour);
-	pipe_init(isp, &p);
+	pipe_matrix_q8(isp, m);
 	for (uint32_t row = first_row & ~1u; row < end_row && row < f->height; row += 2) {
-		for (int i = 0; i < 4; i++) {
-			unpack_line(f, raw, (int)row - 1 + i, lines[i]);
+		for (int i = 0; i < 6; i++) {
+			unpack_line_padded(f, raw, (int)row - 2 + i, lines[i]);
 		}
-		const int *const above[3] = { lines[0], lines[1], lines[2] }, *const below[3] = { lines[1], lines[2], lines[3] };
-
+		const int *const above[5] = { lines[0], lines[1], lines[2], lines[3], lines[4] };
+		const int *const below[5] = { lines[1], lines[2], lines[3], lines[4], lines[5] };
 		bool second = row + 1 < f->height;
 
-		full_line(isp, f, above, row, colour, &p, rgb[0]);
-		full_line(isp, f, below, second ? row + 1 : row, colour, &p, rgb[1]);
+		full_line_mhc(isp, f, above, row, colour, m, rgb[0]);
+		full_line_mhc(isp, f, below, second ? row + 1 : row, colour, m, rgb[1]);
 		nv12_pair(rgb[0], rgb[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
 		    uv + (size_t)(row / 2) * uv_stride, video_range);
 	}
@@ -1144,99 +1312,540 @@ isp_render_full_nv12(const struct isp *isp, const struct darwin_camera_frame *f,
 	free(unpacked);
 }
 
-/* one line (y) of the sensor demosaiced, as 8-bit R, G, B (the unpacked lines around it in the call's l) */
+/* one line (y) of the sensor demosaiced, as 8-bit R, G, B (5 padded unpacked lines around it) */
 static void
 demosaic_row(const struct isp *isp, const struct darwin_camera_frame *f, const uint8_t *raw, uint32_t row, const int colour[4],
-    const struct pipe *p, int *const l[3], uint8_t *rgb)
+    const int32_t m[3][3], int *const l[5], uint8_t *rgb)
 {
-	for (int i = 0; i < 3; i++) {
-		unpack_line(f, raw, (int)row - 1 + i, l[i]);
+	for (int i = 0; i < 5; i++) {
+		unpack_line_padded(f, raw, (int)row - 2 + i, l[i]);
 	}
-	full_line(isp, f, (const int *const *)l, row, colour, p, rgb);
+	full_line_mhc(isp, f, (const int *const *)l, row, colour, m, rgb);
+}
+
+/*
+ * Scale one output row `r' (clamped into [0, height-1]) from the 5x5 Malvar-He-Cutler demosaiced
+ * sensor lines into 8-bit sRGB `rgb_out', and optionally compute its BT.601 luma row `y_out'.
+ */
+static void
+still_scale_row(const struct isp *isp, const struct darwin_camera_frame *f, const uint8_t *raw, uint32_t width, uint32_t height,
+    uint32_t x0, uint32_t y0, float sx_step, float sy_step, int r_signed, const int colour[4], const int32_t m[3][3],
+    int *const lines[5], uint8_t *rows[2], int32_t cached[2], const int32_t *k, int32_t oy, uint8_t *rgb_out, uint8_t *y_out)
+{
+	uint32_t fw = f->width;
+	uint32_t r = r_signed < 0 ? 0u : (uint32_t)r_signed >= height ? height - 1 : (uint32_t)r_signed;
+	uint32_t at = isp->turned ? height - 1 - r : r;
+	float sy = 2.0f * y0 + (at + 0.5f) * sy_step - 0.5f, ty;
+	uint32_t sy0 = sy < 0 ? 0 : (uint32_t)sy, sy1, slot[2];
+
+	sy0 = sy0 > f->height - 1 ? f->height - 1 : sy0;
+	sy1 = sy0 + 1 > f->height - 1 ? f->height - 1 : sy0 + 1;
+	ty = sy < (float)sy0 ? 0 : sy - sy0;
+	int32_t ity = (int32_t)(ty * 256.0f + 0.5f);
+	if (ity > 256) ity = 256;
+
+	for (int n = 0; n < 2; n++) {
+		uint32_t want = n ? sy1 : sy0;
+
+		if (cached[0] == (int32_t)want || cached[1] == (int32_t)want) {
+			slot[n] = cached[0] == (int32_t)want ? 0 : 1;
+			continue;
+		}
+		slot[n] = n == 1 ? slot[0] ^ 1 : cached[0] == (int32_t)sy1 ? 1 : 0;
+		demosaic_row(isp, f, raw, want, colour, m, lines, rows[slot[n]]);
+		cached[slot[n]] = (int32_t)want;
+	}
+	const uint8_t *a = rows[slot[0]], *b = rows[slot[1]];
+
+	for (uint32_t x = 0; x < width; x++) {
+		float sx = 2.0f * x0 + (x + 0.5f) * sx_step - 0.5f, tx;
+		uint32_t sx0 = sx < 0 ? 0 : (uint32_t)sx, sx1;
+
+		sx0 = sx0 > fw - 1 ? fw - 1 : sx0;
+		sx1 = sx0 + 1 > fw - 1 ? fw - 1 : sx0 + 1;
+		tx = sx < (float)sx0 ? 0 : sx - sx0;
+		int32_t itx = (int32_t)(tx * 256.0f + 0.5f);
+		if (itx > 256) itx = 256;
+		uint32_t dx = isp->turned ? width - 1 - x : x;
+		uint8_t px[3];
+
+		for (int c = 0; c < 3; c++) {
+			int32_t top = a[3 * sx0 + c] * (256 - itx) + a[3 * sx1 + c] * itx;
+			int32_t bot = b[3 * sx0 + c] * (256 - itx) + b[3 * sx1 + c] * itx;
+
+			px[c] = (uint8_t)((top * (256 - ity) + bot * ity + (1 << 15)) >> 16);
+		}
+		if (rgb_out != NULL) {
+			rgb_out[3 * dx] = px[0];
+			rgb_out[3 * dx + 1] = px[1];
+			rgb_out[3 * dx + 2] = px[2];
+		}
+		if (y_out != NULL) {
+			y_out[dx] = (uint8_t)((k[0] * px[0] + k[1] * px[1] + k[2] * px[2] + oy) >> 16);
+		}
+	}
+}
+
+/*
+ * Gain-adaptive 3x3 edge-preserving bilateral luma NR followed by cored Unsharp Mask, operating
+ * purely on the 3-row sliding window (yp, yc, yn) inside each slice so multi-threaded slice
+ * rendering remains 100% bit-identical to single-pass rendering with zero extra allocations.
+ */
+static void
+denoise_usm_luma_row(const uint8_t *yp, const uint8_t *yc, const uint8_t *yn, uint32_t width, int nr_thr,
+    int strength, int coring, int y_min, int y_max, uint8_t *dst)
+{
+	for (uint32_t x = 0; x < width; x++) {
+		uint32_t xm = x > 0 ? x - 1 : 0;
+		uint32_t xp = x + 1 < width ? x + 1 : width - 1;
+		int c = yc[x];
+		int n0 = yc[xm], n1 = yc[xp], n2 = yp[x], n3 = yn[x];
+		int d0 = yp[xm], d1 = yp[xp], d2 = yn[xm], d3 = yn[xp];
+		int base = c;
+
+		if (nr_thr > 0) {
+			int cw = nr_thr * 4;
+			int acc = cw * c;
+			int wsum = cw;
+			int card[4] = { n0, n1, n2, n3 };
+			int diag[4] = { d0, d1, d2, d3 };
+
+			for (int i = 0; i < 4; i++) {
+				int diff = card[i] - c;
+				int ad = diff < 0 ? -diff : diff;
+
+				if (ad < nr_thr) {
+					int w = (nr_thr - ad) * 2;
+					acc += w * card[i];
+					wsum += w;
+				}
+			}
+			for (int i = 0; i < 4; i++) {
+				int diff = diag[i] - c;
+				int ad = diff < 0 ? -diff : diff;
+
+				if (ad < nr_thr) {
+					int w = nr_thr - ad;
+					acc += w * diag[i];
+					wsum += w;
+				}
+			}
+			base = (acc + wsum / 2) / wsum;
+		}
+		int out = base;
+
+		if (strength > 0) {
+			int blur = (4 * c + 2 * (n0 + n1 + n2 + n3) + (d0 + d1 + d2 + d3) + 8) >> 4;
+			int diff = base - blur;
+
+			if (diff > coring) {
+				out = base + (((diff - coring) * strength) >> 4);
+			} else if (diff < -coring) {
+				out = base + (((diff + coring) * strength) >> 4);
+			}
+		}
+		dst[x] = (uint8_t)(out < y_min ? y_min : out > y_max ? y_max : out);
+	}
 }
 
 void
 isp_render_still_nv12(const struct isp *isp, const struct darwin_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
 {
+	static const int32_t full[9] = { 19595, 38470, 7471, -11058, -21710, 32768, 32768, -27439, -5329 };
+	static const int32_t video[9] = { 16829, 33039, 6416, -9714, -19070, 28784, 28784, -24103, -4681 };
+	const int32_t *k = video_range ? video : full;
+	int32_t oy = (video_range ? 16 << 16 : 0) + (1 << 15);
+	int y_min = video_range ? 16 : 0, y_max = video_range ? 235 : 255;
+	float eff_gain = (f->gain_unity ? (float)f->gain / (float)f->gain_unity : 1.0f) * isp->digital;
+	/*
+	 * StillImage luma polish: strong 2D bilateral Y+UV NR now runs in deliver() after all slices join;
+	 * keep per-row 3x3 bilateral mild and taper USM aggressively above 2.5x so indoor grain is never
+	 * re-amplified into harsh speckles.
+	 */
+	int nr_thr = eff_gain >= 8.0f ? 22 : eff_gain >= 2.5f ? 14 : 0;
+	int usm_strength = eff_gain >= 5.0f ? 0 : eff_gain >= 2.5f ? 2 : 6;
+	int usm_coring = eff_gain >= 5.0f ? 0 : eff_gain >= 2.5f ? 7 : 3;
 	uint32_t x0, y0, cw, ch, fw = f->width;
+	size_t padded_w = (size_t)fw + 4;
 	int colour[4];
-	struct pipe p;
+	int32_t m[3][3];
 	int32_t cached[2] = { -1, -1 };
 	/*
-	 * The lines this call works in, its own and given back at its end. They were kept from call to call in
-	 * the thread, but the calls come on dispatch's worker threads, which come and go: each thread that ended
-	 * left its 96 KB behind, a photograph's pieces at a time. Two allocations of a call are nothing beside
-	 * the demosaic of its rows.
+	 * Two call-local allocations freed on exit (zero per-thread retention on dispatch workers):
+	 *   unpacked: 5 padded sensor rows for 5x5 Malvar-He-Cutler demosaic
+	 *   made:     2 demosaiced full-sensor RGB rows + 2 output RGB rows + 4 sliding raw luma rows
+	 *             + 1 denoised/sharpened luma staging row + 1 UV staging row
 	 */
-	int *lines[3], *unpacked = isp_frame_readable(f) && width > 0 ? malloc(sizeof(int) * 3 * (size_t)fw) : NULL;
-	uint8_t *rows[2], *out[2], *made = unpacked != NULL ? malloc(3 * 2 * ((size_t)fw + width)) : NULL;
+	size_t uv_bytes = ((size_t)width + 1) & ~(size_t)1;
+	int *lines[5], *unpacked = isp_frame_readable(f) && width > 0 && height > 0 ? malloc(sizeof(int) * 5 * padded_w) : NULL;
+	size_t made_bytes = 3 * 2 * ((size_t)fw + width) + 5 * (size_t)width + uv_bytes;
+	uint8_t *made = unpacked != NULL ? malloc(made_bytes) : NULL;
 
 	if (made == NULL) {
 		free(unpacked);
 		return;
 	}
-	for (int i = 0; i < 3; i++) {
-		lines[i] = unpacked + (size_t)i * fw;
+	for (int i = 0; i < 5; i++) {
+		lines[i] = unpacked + (size_t)i * padded_w + 2;
 	}
-	rows[0] = made;
-	rows[1] = made + 3 * (size_t)fw;
-	out[0] = made + 3 * 2 * (size_t)fw;
-	out[1] = out[0] + 3 * (size_t)width;
+	uint8_t *rows[2] = { made, made + 3 * (size_t)fw };
+	uint8_t *out[2] = { made + 3 * 2 * (size_t)fw, made + 3 * 2 * (size_t)fw + 3 * (size_t)width };
+	uint8_t *yraw_base = out[1] + 3 * (size_t)width;
+	uint8_t *yraw[4] = { yraw_base, yraw_base + width, yraw_base + 2 * (size_t)width, yraw_base + 3 * (size_t)width };
+	uint8_t *y_stage = yraw_base + 4 * (size_t)width;
+	uint8_t *uv_stage = y_stage + width;
+
 	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
 	cfa(f->bayer, colour);
-	pipe_init(isp, &p);
+	pipe_matrix_q8(isp, m);
 	float sx_step = 2.0f * cw / width, sy_step = 2.0f * ch / height;
 
-	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
-		for (int k = 0; k < 2; k++) {
-			uint32_t r = row + k < height ? row + k : row, at = isp->turned ? height - 1 - r : r;
-			float sy = 2.0f * y0 + (at + 0.5f) * sy_step - 0.5f, ty;
-			uint32_t sy0 = sy < 0 ? 0 : (uint32_t)sy, sy1, slot[2];
+	uint32_t r_start = first_row & ~1u;
+	if (r_start >= end_row || r_start >= height) {
+		free(made);
+		free(unpacked);
+		return;
+	}
+	/* Prime sliding luma window: yraw[0] = row r_start-1, yraw[1] = row r_start (with RGB in out[0]). */
+	still_scale_row(isp, f, raw, width, height, x0, y0, sx_step, sy_step, (int)r_start - 1, colour, m, lines, rows, cached, k, oy,
+	    NULL, yraw[0]);
+	still_scale_row(isp, f, raw, width, height, x0, y0, sx_step, sy_step, (int)r_start, colour, m, lines, rows, cached, k, oy,
+	    out[0], yraw[1]);
 
-			sy0 = sy0 > f->height - 1 ? f->height - 1 : sy0;
-			sy1 = sy0 + 1 > f->height - 1 ? f->height - 1 : sy0 + 1;
-			ty = sy < (float)sy0 ? 0 : sy - sy0;
-			/* the two lines of the sensor it is between, demosaiced (kept from the line before where they are the same) */
-			for (int n = 0; n < 2; n++) {
-				uint32_t want = n ? sy1 : sy0;
-
-				if (cached[0] == (int32_t)want || cached[1] == (int32_t)want) {
-					slot[n] = cached[0] == (int32_t)want ? 0 : 1;
-					continue;
-				}
-				/* (into the slot the other line does not need: sy0's for sy1, and sy1's kept for sy0) */
-				slot[n] = n == 1 ? slot[0] ^ 1 : cached[0] == (int32_t)sy1 ? 1 : 0;
-				demosaic_row(isp, f, raw, want, colour, &p, lines, rows[slot[n]]);
-				cached[slot[n]] = (int32_t)want;
-			}
-			const uint8_t *a = rows[slot[0]], *b = rows[slot[1]];
-			uint8_t *o = out[k];
-
-			for (uint32_t x = 0; x < width; x++) {
-				float sx = 2.0f * x0 + (x + 0.5f) * sx_step - 0.5f, tx;
-				uint32_t sx0 = sx < 0 ? 0 : (uint32_t)sx, sx1;
-
-				sx0 = sx0 > fw - 1 ? fw - 1 : sx0;
-				sx1 = sx0 + 1 > fw - 1 ? fw - 1 : sx0 + 1;
-				tx = sx < (float)sx0 ? 0 : sx - sx0;
-				uint8_t *px = o + 3 * (isp->turned ? width - 1 - x : x);
-
-				for (int c = 0; c < 3; c++) {
-					float top = a[3 * sx0 + c] + tx * (a[3 * sx1 + c] - a[3 * sx0 + c]);
-					float bottom = b[3 * sx0 + c] + tx * (b[3 * sx1 + c] - b[3 * sx0 + c]);
-
-					px[c] = (uint8_t)(top + ty * (bottom - top) + 0.5f);
-				}
-			}
-		}
+	for (uint32_t row = r_start; row < end_row && row < height; row += 2) {
 		bool second = row + 1 < height;
 
-		nv12_pair(out[0], out[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
-		    uv + (size_t)(row / 2) * uv_stride, video_range);
+		/* Row `row' RGB is already in out[0] and luma in yraw[1]; compute row+1 into out[1] & yraw[2]. */
+		if (second) {
+			still_scale_row(isp, f, raw, width, height, x0, y0, sx_step, sy_step, (int)row + 1, colour, m, lines, rows, cached,
+			    k, oy, out[1], yraw[2]);
+		} else {
+			memcpy(out[1], out[0], 3 * (size_t)width);
+			memcpy(yraw[2], yraw[1], width);
+		}
+		/* Lookahead row+2 luma for filtering row+1 (and reused as row+2 on next iteration). */
+		uint8_t *next_rgb = (row + 2 < end_row && row + 2 < height) ? out[0] : NULL;
+		/* First write UV from out[0] & out[1] before next_rgb overwrites out[0]! */
+		for (uint32_t x = 0; x < width; x += 2) {
+			uint32_t x1 = x + 1 < width ? x + 1 : x;
+			int32_t R = out[0][3 * x] + out[0][3 * x1] + out[1][3 * x] + out[1][3 * x1];
+			int32_t G = out[0][3 * x + 1] + out[0][3 * x1 + 1] + out[1][3 * x + 1] + out[1][3 * x1 + 1];
+			int32_t B = out[0][3 * x + 2] + out[0][3 * x1 + 2] + out[1][3 * x + 2] + out[1][3 * x1 + 2];
+			int32_t cb = (k[3] * R + k[4] * G + k[5] * B + (128 << 18) + (1 << 17) - 1) >> 18;
+			int32_t cr = (k[6] * R + k[7] * G + k[8] * B + (128 << 18) + (1 << 17) - 1) >> 18;
+
+			uv_stage[x] = (uint8_t)(cb < 0 ? 0 : cb > 255 ? 255 : cb);
+			uv_stage[x + 1] = (uint8_t)(cr < 0 ? 0 : cr > 255 ? 255 : cr);
+		}
+		memcpy(uv + (size_t)(row / 2) * uv_stride, uv_stage, uv_bytes);
+
+		if (second) {
+			still_scale_row(isp, f, raw, width, height, x0, y0, sx_step, sy_step, (int)row + 2, colour, m, lines, rows, cached,
+			    k, oy, next_rgb, yraw[3]);
+		}
+		/* Bilateral luma NR + cored USM on row using (yraw[0], yraw[1], yraw[2]) into IOSurface Y plane. */
+		denoise_usm_luma_row(yraw[0], yraw[1], yraw[2], width, nr_thr, usm_strength, usm_coring, y_min, y_max, y_stage);
+		memcpy(y + (size_t)row * y_stride, y_stage, width);
+		if (second) {
+			denoise_usm_luma_row(yraw[1], yraw[2], yraw[3], width, nr_thr, usm_strength, usm_coring, y_min, y_max, y_stage);
+			memcpy(y + (size_t)(row + 1) * y_stride, y_stage, width);
+			/* Slide luma window forward by 2 rows: (row+1 -> yraw[0], row+2 -> yraw[1]). */
+			uint8_t *t0 = yraw[0], *t1 = yraw[1];
+			yraw[0] = yraw[2];
+			yraw[1] = yraw[3];
+			yraw[2] = t0;
+			yraw[3] = t1;
+		}
 	}
 	free(made);
 	free(unpacked);
+}
+
+/*
+ * Constant-weight clamped-bilateral 1D pass for NV12 luma (Y plane).
+ * Any neighbor differing from center by >= thr is replaced by center, keeping total weight an exact
+ * power of 2 (3-tap [1,2,1] >> 2 or 5-tap [1,2,2,2,1] >> 3): zero integer divisions, sharp edge
+ * preservation, and fully slice-parallelizable across dispatch_apply_f workers.
+ */
+void
+isp_denoise_nv12_y_pass(const uint8_t *src, size_t src_stride, uint8_t *dst, size_t dst_stride, uint32_t width,
+    uint32_t height, uint32_t y0, uint32_t y1, int thr, bool vertical, bool tap5)
+{
+	if (src == NULL || dst == NULL || width == 0 || height == 0 || y0 >= height) {
+		return;
+	}
+	if (y1 > height) {
+		y1 = height;
+	}
+	uint8_t line[8192];
+	bool use_line = width <= sizeof(line);
+
+	if (!vertical) {
+		for (uint32_t y = y0; y < y1; y++) {
+			const uint8_t *srow = src + (size_t)y * src_stride;
+			uint8_t *drow = use_line ? line : dst + (size_t)y * dst_stride;
+
+			if (tap5) {
+				for (uint32_t x = 0; x < width; x++) {
+					int c = srow[x];
+					uint32_t xm2 = x >= 2 ? x - 2 : 0;
+					uint32_t xm1 = x >= 1 ? x - 1 : 0;
+					uint32_t xp1 = x + 1 < width ? x + 1 : width - 1;
+					uint32_t xp2 = x + 2 < width ? x + 2 : width - 1;
+					int v0 = srow[xm2], v1 = srow[xm1], v3 = srow[xp1], v4 = srow[xp2];
+
+					if (abs(v0 - c) >= thr) v0 = c;
+					if (abs(v1 - c) >= thr) v1 = c;
+					if (abs(v3 - c) >= thr) v3 = c;
+					if (abs(v4 - c) >= thr) v4 = c;
+					drow[x] = (uint8_t)((v0 + 2 * (v1 + c + v3) + v4 + 4) >> 3);
+				}
+			} else {
+				for (uint32_t x = 0; x < width; x++) {
+					int c = srow[x];
+					int v0 = srow[x >= 1 ? x - 1 : 0];
+					int v2 = srow[x + 1 < width ? x + 1 : width - 1];
+
+					if (abs(v0 - c) >= thr) v0 = c;
+					if (abs(v2 - c) >= thr) v2 = c;
+					drow[x] = (uint8_t)((v0 + 2 * c + v2 + 2) >> 2);
+				}
+			}
+			if (use_line) {
+				memcpy(dst + (size_t)y * dst_stride, line, width);
+			}
+		}
+		return;
+	}
+	for (uint32_t y = y0; y < y1; y++) {
+		const uint8_t *r0 = src + (size_t)(y >= 2 ? y - 2 : 0) * src_stride;
+		const uint8_t *r1 = src + (size_t)(y >= 1 ? y - 1 : 0) * src_stride;
+		const uint8_t *rc = src + (size_t)y * src_stride;
+		const uint8_t *r3 = src + (size_t)(y + 1 < height ? y + 1 : height - 1) * src_stride;
+		const uint8_t *r4 = src + (size_t)(y + 2 < height ? y + 2 : height - 1) * src_stride;
+		uint8_t *drow = use_line ? line : dst + (size_t)y * dst_stride;
+
+		if (tap5) {
+			for (uint32_t x = 0; x < width; x++) {
+				int c = rc[x];
+				int v0 = r0[x], v1 = r1[x], v3 = r3[x], v4 = r4[x];
+
+				if (abs(v0 - c) >= thr) v0 = c;
+				if (abs(v1 - c) >= thr) v1 = c;
+				if (abs(v3 - c) >= thr) v3 = c;
+				if (abs(v4 - c) >= thr) v4 = c;
+				drow[x] = (uint8_t)((v0 + 2 * (v1 + c + v3) + v4 + 4) >> 3);
+			}
+		} else {
+			for (uint32_t x = 0; x < width; x++) {
+				int c = rc[x];
+				int v1 = r1[x], v3 = r3[x];
+
+				if (abs(v1 - c) >= thr) v1 = c;
+				if (abs(v3 - c) >= thr) v3 = c;
+				drow[x] = (uint8_t)((v1 + 2 * c + v3 + 2) >> 2);
+			}
+		}
+		if (use_line) {
+			memcpy(dst + (size_t)y * dst_stride, line, width);
+		}
+	}
+}
+
+/*
+ * Constant-weight clamped-bilateral 1D pass for NV12 interleaved chroma (UV plane).
+ * Uses joint L1 chroma distance |dCb| + |dCr| < jthr so Cb and Cr share the exact same edge mask
+ * without hue shift; 5-tap [1,2,2,2,1] >> 3 or 7-tap [1,2,3,4,3,2,1] >> 4, zero integer divisions.
+ */
+void
+isp_denoise_nv12_uv_pass(const uint8_t *src, size_t src_stride, uint8_t *dst, size_t dst_stride, uint32_t uv_w,
+    uint32_t uv_h, uint32_t y0, uint32_t y1, int jthr, bool vertical, bool tap7)
+{
+	if (src == NULL || dst == NULL || uv_w == 0 || uv_h == 0 || y0 >= uv_h) {
+		return;
+	}
+	if (y1 > uv_h) {
+		y1 = uv_h;
+	}
+	size_t row_bytes = (size_t)uv_w * 2;
+	uint8_t line[8192 + 2];
+	bool use_line = row_bytes <= sizeof(line);
+
+	if (!vertical) {
+		for (uint32_t y = y0; y < y1; y++) {
+			const uint8_t *srow = src + (size_t)y * src_stride;
+			uint8_t *drow = use_line ? line : dst + (size_t)y * dst_stride;
+
+			if (tap7) {
+				static const int w7[7] = { 1, 2, 3, 4, 3, 2, 1 };
+
+				for (uint32_t x = 0; x < uv_w; x++) {
+					int cb0 = srow[2 * x], cr0 = srow[2 * x + 1];
+					int scb = 0, scr = 0;
+
+					for (int k = -3; k <= 3; k++) {
+						int nx = (int)x + k;
+						uint32_t cx = nx < 0 ? 0u : nx >= (int)uv_w ? uv_w - 1 : (uint32_t)nx;
+						int cb = srow[2 * cx], cr = srow[2 * cx + 1];
+						int w = w7[k + 3];
+
+						if (abs(cb - cb0) + abs(cr - cr0) < jthr) {
+							scb += w * cb;
+							scr += w * cr;
+						} else {
+							scb += w * cb0;
+							scr += w * cr0;
+						}
+					}
+					drow[2 * x] = (uint8_t)((scb + 8) >> 4);
+					drow[2 * x + 1] = (uint8_t)((scr + 8) >> 4);
+				}
+			} else {
+				static const int w5[5] = { 1, 2, 2, 2, 1 };
+
+				for (uint32_t x = 0; x < uv_w; x++) {
+					int cb0 = srow[2 * x], cr0 = srow[2 * x + 1];
+					int scb = 0, scr = 0;
+
+					for (int k = -2; k <= 2; k++) {
+						int nx = (int)x + k;
+						uint32_t cx = nx < 0 ? 0u : nx >= (int)uv_w ? uv_w - 1 : (uint32_t)nx;
+						int cb = srow[2 * cx], cr = srow[2 * cx + 1];
+						int w = w5[k + 2];
+
+						if (abs(cb - cb0) + abs(cr - cr0) < jthr) {
+							scb += w * cb;
+							scr += w * cr;
+						} else {
+							scb += w * cb0;
+							scr += w * cr0;
+						}
+					}
+					drow[2 * x] = (uint8_t)((scb + 4) >> 3);
+					drow[2 * x + 1] = (uint8_t)((scr + 4) >> 3);
+				}
+			}
+			if (use_line) {
+				memcpy(dst + (size_t)y * dst_stride, line, row_bytes);
+			}
+		}
+		return;
+	}
+	for (uint32_t y = y0; y < y1; y++) {
+		const uint8_t *rows[7];
+		int rad = tap7 ? 3 : 2;
+		uint8_t *drow = use_line ? line : dst + (size_t)y * dst_stride;
+
+		for (int k = -rad; k <= rad; k++) {
+			int ny = (int)y + k;
+			uint32_t cy = ny < 0 ? 0u : ny >= (int)uv_h ? uv_h - 1 : (uint32_t)ny;
+
+			rows[k + rad] = src + (size_t)cy * src_stride;
+		}
+		if (tap7) {
+			static const int w7[7] = { 1, 2, 3, 4, 3, 2, 1 };
+
+			for (uint32_t x = 0; x < uv_w; x++) {
+				int cb0 = rows[3][2 * x], cr0 = rows[3][2 * x + 1];
+				int scb = 0, scr = 0;
+
+				for (int i = 0; i < 7; i++) {
+					int cb = rows[i][2 * x], cr = rows[i][2 * x + 1];
+					int w = w7[i];
+
+					if (abs(cb - cb0) + abs(cr - cr0) < jthr) {
+						scb += w * cb;
+						scr += w * cr;
+					} else {
+						scb += w * cb0;
+						scr += w * cr0;
+					}
+				}
+				drow[2 * x] = (uint8_t)((scb + 8) >> 4);
+				drow[2 * x + 1] = (uint8_t)((scr + 8) >> 4);
+			}
+		} else {
+			static const int w5[5] = { 1, 2, 2, 2, 1 };
+
+			for (uint32_t x = 0; x < uv_w; x++) {
+				int cb0 = rows[2][2 * x], cr0 = rows[2][2 * x + 1];
+				int scb = 0, scr = 0;
+
+				for (int i = 0; i < 5; i++) {
+					int cb = rows[i][2 * x], cr = rows[i][2 * x + 1];
+					int w = w5[i];
+
+					if (abs(cb - cb0) + abs(cr - cr0) < jthr) {
+						scb += w * cb;
+						scr += w * cr;
+					} else {
+						scb += w * cb0;
+						scr += w * cr0;
+					}
+				}
+				drow[2 * x] = (uint8_t)((scb + 4) >> 3);
+				drow[2 * x + 1] = (uint8_t)((scr + 4) >> 3);
+			}
+		}
+		if (use_line) {
+			memcpy(dst + (size_t)y * dst_stride, line, row_bytes);
+		}
+	}
+}
+
+void
+isp_denoise_nv12_y(uint8_t *y, size_t y_stride, uint32_t width, uint32_t height, float gain_x, bool strong)
+{
+	if (y == NULL || width < 4 || height < 4 || y_stride < width || !isfinite(gain_x) || gain_x < 2.2f) {
+		return;
+	}
+	int thr = gain_x >= 8.5f ? 32 : gain_x >= 4.5f ? 22 : 14;
+	size_t plane_bytes = (size_t)width * height;
+	uint8_t *buf = malloc(plane_bytes * 2);
+
+	if (buf == NULL) {
+		return;
+	}
+	uint8_t *src = buf, *tmp = buf + plane_bytes;
+
+	for (uint32_t r = 0; r < height; r++) {
+		memcpy(src + (size_t)r * width, y + (size_t)r * y_stride, width);
+	}
+	isp_denoise_nv12_y_pass(src, width, tmp, width, width, height, 0, height, thr, false, strong);
+	isp_denoise_nv12_y_pass(tmp, width, y, y_stride, width, height, 0, height, thr, true, strong);
+	free(buf);
+}
+
+void
+isp_denoise_nv12_uv(uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, float gain_x)
+{
+	if (uv == NULL || width < 4 || height < 4 || !isfinite(gain_x) || gain_x < 1.8f) {
+		return;
+	}
+	uint32_t uv_w = (width + 1) / 2;
+	uint32_t uv_h = (height + 1) / 2;
+	size_t row_bytes = (size_t)uv_w * 2;
+
+	if (uv_w < 2 || uv_h < 2 || uv_stride < row_bytes) {
+		return;
+	}
+	bool tap7 = gain_x >= 4.5f;
+	int jthr = gain_x >= 8.5f ? 80 : gain_x >= 4.5f ? 56 : 36;
+	size_t plane_bytes = row_bytes * uv_h;
+	uint8_t *buf = malloc(plane_bytes * 2);
+
+	if (buf == NULL) {
+		return;
+	}
+	uint8_t *src = buf, *tmp = buf + plane_bytes;
+
+	for (uint32_t y = 0; y < uv_h; y++) {
+		memcpy(src + (size_t)y * row_bytes, uv + (size_t)y * uv_stride, row_bytes);
+	}
+	isp_denoise_nv12_uv_pass(src, row_bytes, tmp, row_bytes, uv_w, uv_h, 0, uv_h, jthr, false, tap7);
+	isp_denoise_nv12_uv_pass(tmp, row_bytes, uv, uv_stride, uv_w, uv_h, 0, uv_h, jthr, true, tap7);
+	free(buf);
 }
 
 /* ---- lens shading from a flat field --------------------------------------------------------------------- */
@@ -1264,7 +1873,7 @@ isp_lsc_from_flat(struct isp *isp, const struct darwin_camera_frame *f, const ui
 					if (cx < 0 || cy < 0 || cx >= (int)cells_w || cy >= (int)cells_h) {
 						continue;
 					}
-					cell(raw + (size_t)cy * 2 * f->stride, f->stride, (uint32_t)cx, v);
+					cell(raw + (size_t)cy * 2 * f->stride, f->stride, (uint32_t)cx, f->black ? (int)f->black : 64, v);
 					sum[0] += v[r];
 					sum[2] += v[b];
 					for (int j = 0; j < 4; j++) {

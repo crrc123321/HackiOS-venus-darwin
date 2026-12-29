@@ -38,9 +38,11 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -59,6 +61,7 @@ static unsigned level_said;
 static void
 say(const char *format, ...) __printflike(1, 2);
 static void preview_path(void);
+static void bravo_init(void);
 
 static void
 say(const char *format, ...)
@@ -388,28 +391,61 @@ quality_prioritization(id self, SEL selector)
 }
 
 /*
- * A photograph's noise reduction and fusion scheme, 2 at the most: N104's plist says 4 (unified bracketing), and
- * the graph had FigCaptureStillImageUnifiedBracketingSinkPipeline make its BWUBNode, whose processor coordinator
- * is NRF's: NRF's DenoiseFusePipeline needs kernels with imageblock inputs (adjustEvmPyramidColor), which a GPU
- * without tile shaders has no way to run, so the coordinator failed when the graph went live, and every
- * photograph with it (-16808, "Processor coordinator setup previously failed"; logs/235342-run.log in
- * hakios-sm7325). Scheme 2 is what iOS 16.5 had for this phone (D22's plist): FigCaptureStillImageSinkPipeline,
- * whose noise reduction is BWGNRNode -- passed by below, as it was there.
+ * D431 (iPhone 11 Pro Max) uses native scheme 4 (FigCaptureStillImageUnifiedBracketingSinkPipeline),
+ * which supports all three back cameras (Wide, Ultra Wide, Telephoto) plus Front Camera. Legacy
+ * scheme 2 (FigCaptureStillImageSinkPipeline) only knows Wide + Telephoto and throws
+ * NSInvalidArgumentException ("Input can't be nil") on PortTypeBackSuperWide.
+ *
+ * Inside scheme 4 on iOS 27, BWPhotonicEngineNode (and legacy BWUBNode) runs BWNRFProcessorController
+ * / NRFV1.bundle whose DenoiseFusePipeline requires Apple4 imageblock tile shaders that Adreno 660
+ * lacks (-16808). Skipping processor setup/prewarm (calling [super prepare...]) and forwarding the
+ * captured sample buffer straight to [self output] keeps native D431 triple-cam and front-cam photo
+ * capture working cleanly without loading NRFV1.bundle or triggering legacy scheme-2 crashes.
  */
-static int_getter original_scheme;
-
-static int
-fusion_scheme(id self, SEL selector)
+static BOOL
+no_ub_feature(__unused id self, __unused SEL selector)
 {
-	int asked = original_scheme(self, selector);
-	static bool said;
+	return NO;
+}
 
-	if (asked > 2 && !said) {
-		said = true;
-		say("darwin: cameracaptured: a photograph's noise reduction and fusion scheme %d taken as 2 (GNR, as on 16.5)\n",
-		    asked);
+static id
+empty_array(__unused id self, __unused SEL selector)
+{
+	static CFArrayRef empty;
+
+	if (empty == NULL) {
+		empty = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
 	}
-	return asked > 2 ? 2 : asked;
+	return (id)empty;
+}
+
+static void
+ub_prepare(id self, SEL selector)
+{
+	static bool said;
+	struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+
+	if (!said) {
+		said = true;
+		say("darwin: cameracaptured: %s NRF processor skipped (native scheme 4 passthrough)\n",
+		    class_getName(object_getClass(self)));
+	}
+	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, selector);
+}
+
+static void
+ub_prewarm(__unused id self, __unused SEL selector, __unused id settings, __unused id res_cfg, __unused id input)
+{
+}
+
+static void
+ub_render(id self, __unused SEL selector, void *sample_buffer, __unused id input)
+{
+	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+
+	if (output != nil && sample_buffer != NULL) {
+		((void (*)(id, SEL, void *))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sample_buffer);
+	}
 }
 
 /*
@@ -449,7 +485,46 @@ no_hdr(__unused id self, __unused SEL selector)
 	return NO;
 }
 
-/* A photograph's noise reduction (BWGNRNode) is the iPhone's and never hands the picture back: passed by */
+/*
+ * Disable Spatial Over-Capture ("View Outside the Frame"): on single-IFE Qualcomm hardware only one
+ * CSI sensor streams at a time, so dual-simultaneous wide+ultrawide over-capture stitching is neither
+ * possible nor needed. Disabling it keeps native D431 Back Triple Camera (0.5x / 1x / 2x) while giving
+ * Camera.app clean aspect-correct preview buffers without over-capture layer distortion.
+ */
+static BOOL
+no_spatial_overcapture(__unused id self, __unused SEL selector)
+{
+	static bool said;
+
+	if (!said) {
+		said = true;
+		say("darwin: cameracaptured: spatial over-capture disabled (single-IFE native triple-cam mode)\n");
+	}
+	return NO;
+}
+
+/*
+ * Disable hardware Geometric Distortion Correction (GDC): on iPhone 11 Pro Max (D431), PortTypeBackSuperWide
+ * advertises hardware GDC in AVCaptureSession.plist, which causes -[BWMultiStreamCameraSourceNode
+ * _updateOutputIDMappingsForStreamingOutputs] to fail configure: with -12780 when our software ISP has no
+ * Apple GDC calibration/hardware path. Disabling GDC across source attributes and source-node configuration
+ * unlocks native D431 Back Triple Camera (0.5x / 1x / 2x) cleanly, matching iDroid and K90.
+ */
+static BOOL
+no_gdc(__unused id self, __unused SEL selector)
+{
+	static bool said;
+
+	if (!said) {
+		said = true;
+		say("darwin: cameracaptured: hardware GDC disabled (no Apple ISP distortion hardware)\n");
+	}
+	return NO;
+}
+
+/*
+ * A photograph's noise reduction (BWGNRNode) is the iPhone's and never hands the picture back: passed by.
+ */
 static void
 gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id input)
 {
@@ -545,150 +620,984 @@ camera_init(void)
 	if (replace("FigCaptureStillImageSettings", "qualityPrioritization", "i@:", (IMP)quality_prioritization, &was)) {
 		original_quality = (int_getter)was;
 	}
-	if (replace("FigCaptureSourceAttributes", "stillImageNoiseReductionAndFusionScheme", "i@:", (IMP)fusion_scheme, &was)) {
-		original_scheme = (int_getter)was;
-	}
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
+	replace("FigCaptureSourceVideoFormat", "isSpatialOverCaptureSupported", "B@:", (IMP)no_spatial_overcapture, NULL);
+	replace("FigCaptureSourceVideoFormat", "isDeepFusionSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isDigitalFlashSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isDeferredPhotoProcessingSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStillImageDisparitySupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStillImageDepthSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStreamingDisparitySupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStreamingDepthSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStreamingDepthOnlyPrivatelySupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isZeroShutterLagWithDepthSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "supportedDepthDataFormats", "@@:", (IMP)empty_array, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStereoFusionSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStereoPhotoCaptureSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isStereoVideoCaptureSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isCinematicVideoSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isCinematicFramingSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isCinematicMetadataCaptureSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isRedEyeReductionSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isSemanticStyleRenderingSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isSmartStyleRenderingSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isApplyStandardSmartStyleForStillsWhenNoStyleRequestedSupported", "B@:",
+	    (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceVideoFormat", "isLearnedFusionSupported", "B@:", (IMP)no_ub_feature, NULL);
+	replace("FigCaptureSourceAttributes", "geometricDistortionCorrectionSupported", "B@:", (IMP)no_gdc, NULL);
+	replace("FigCaptureSourceExtendedAttributes", "geometricDistortionCorrectionExpandsImageDimensions", "B@:",
+	    (IMP)no_gdc, NULL);
+	replace("FigCaptureSourceExtendedAttributes", "geometricDistortionCorrectionForSmartCropEnabled", "B@:",
+	    (IMP)no_gdc, NULL);
+	replace("FigCaptureSourceConfiguration", "geometricDistortionCorrectionEnabled", "B@:", (IMP)no_gdc, NULL);
+	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionSupported", "B@:",
+	    (IMP)no_gdc, NULL);
+	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionOnPreviewOutputEnabled", "B@:",
+	    (IMP)no_gdc, NULL);
+	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionOnVideoCaptureOutputEnabled",
+	    "B@:", (IMP)no_gdc, NULL);
+	replace("BWMultiStreamCameraSourceNodeConfiguration", "geometricDistortionCorrectionOnStillImageOutputEnabled",
+	    "B@:", (IMP)no_gdc, NULL);
+	replace("BWMultiStreamCameraSourceNodeConfiguration", "maximumGeometricDistortionCorrectionEnabled", "B@:",
+	    (IMP)no_gdc, NULL);
+	replace("BWPhotonicEngineNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)ub_prepare, NULL);
+	replace("BWPhotonicEngineNode", "handleStillImagePrewarmWithSettings:resourceConfig:forInput:", "v@:@@@",
+	    (IMP)ub_prewarm, NULL);
+	replace("BWPhotonicEngineNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)ub_render, NULL);
+	replace("BWUBNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)ub_prepare, NULL);
+	replace("BWUBNode", "handleStillImagePrewarmWithSettings:resourceConfig:forInput:", "v@:@@@", (IMP)ub_prewarm, NULL);
+	replace("BWUBNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)ub_render, NULL);
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
-	/*
-	 * The preview stitcher joins the wide camera's preview with the ultra wide's (the frame's outside); there is
-	 * one camera here, and its Core Image kernels (BWPreviewStitcherNodeCoreImageArchive's, compiled anew by
-	 * our Metal compiler) gave pictures of zeros: the preview's frames were displayed (BWImageQueueSinkNode, about
-	 * 8 a second) and every one of them was black, green where the zoom button's glass took its colour. The wide
-	 * camera's buffer is passed on as it is; the Preview Scaler after it makes it the preview's size.
-	 */
-	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
 	if (replace("BWNodeOutput", "emitSampleBuffer:", "v@:^{}", (IMP)emit_sample_buffer, &was)) {
 		original_emit = (emit_fn)was;
 	}
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
+	bravo_init();
 	preview_path();
 	register_hevc_encoder();
 	say("darwin: cameracaptured: the camera is the kernel's (/dev/darwin-camera)\n");
 }
 
-/*
- * The Preview Scaler (a BWPixelTransferNode of the preview sink, crop mode 1) crops each buffer to the rect in its
- * metadata ("FinalCropRect"), which the preview stitcher wrote NaN (its camera information has no base zoom factor
- * here): the transfer from a NaN rect is -21774 and the preview stays dark. In crop mode 0 the node takes the whole
- * buffer: the preview is the camera's picture as it is, its overscan included, but a picture.
- */
-typedef void (*crop_mode_fn)(id, SEL, int);
-static crop_mode_fn original_set_crop_mode;
+/* ---- BWBravoStreamSelector: Wide-first single-IFE switching + native Apple Auto-Macro grafting ------ */
 
 /*
- * The stitcher, passed by (below), also turned the camera's landscape buffer (4032x3024) into the preview's
- * portrait (828x1792), by the rotation the graph gives it (setRotationDegrees:). Passed by, the Preview Scaler
- * scaled the landscape buffer into the portrait one and wrote only bands of it: the rest of each frame stayed the
- * YCbCr black of an unwritten buffer (logs/054046-run.log, fb_yuv's profile). The rotation (and front preview
- * mirroring, if set on the stitcher) is handed to the Preview Scaler instead, while Camera.app sizes the preview
- * sublayer to 3:4 so the uncropped 4:3 frame keeps 1:1 aspect ratio and full 1.0x FOV.
+ * D431 Back Triple Camera uses BWBravoStreamSelector to choose which constituent stream
+ * (_superWideStream 1.0x, _wideStream 1.929x, _teleStream 3.8117x) is the active master stream, and
+ * exposes two outputs that directly drive Camera.app's official yellow flower Macro Control button:
+ *   - _preferredMasterStreamIgnoringEligibleFallbackPortTypes -> _autoMacroSuggested (show flower icon)
+ *   - _recommendedMasterStream                                -> _autoMacroActive    (yellow vs slashed)
+ *
+ * When the user taps Camera.app's native yellow flower button, AVFCapture updates
+ * -[BWBravoStreamSelector setEligibleFallbackPortTypes:] (adding or removing PortTypeBackSuperWide).
+ *
+ * On Xiaomi Mi 11 (venus), Ultra Wide (OV13B10) is fixed-focus while the third lens (S5K5E9YX04 +
+ * DW9800) is a dedicated 5 MP AF telemacro (~3-10 cm), and Wide (S5KHMX, 27.14 MP binned + OIS)
+ * covers 1x+ normal/distant zoom cleanly:
+ *   - 0.5x (zoom < wide_base): SuperWide -> OV13B10 Ultra Wide (macro reset & routing OFF).
+ *   - 1x+  (zoom >= wide_base):
+ *       * Normal/distant scene: preferred=Wide, recommended=Wide -> S5KHMX Wide (flower hidden).
+ *       * Close-up scene (darwin_camera_macro_scene() == true):
+ *           - preferred=SuperWide -> Camera.app natively pops up the official yellow flower button;
+ *           - If PortTypeBackSuperWide is eligible (flower ON, Apple default): recommended=SuperWide
+ *             with darwin_camera_set_macro_routing(true), so camera_device.c routes the logical
+ *             SuperWide stream to physical sensor 3 (S5K5E9YX04 Telemacro + DW9800 AF) at 1.0x FOV;
+ *           - If user tapped the flower OFF (PortTypeBackSuperWide removed from eligibleFallbackPortTypes):
+ *             recommended=Wide with darwin_camera_set_macro_routing(false) -> slashed flower stays
+ *             visible on screen while staying on S5KHMX Wide until user taps back ON or pulls away.
+ */
+extern bool darwin_camera_macro_scene(void);
+extern void darwin_camera_macro_reset(void);
+extern void darwin_camera_set_macro_routing(bool active);
+
+typedef id (*bravo_recommend_fn)(id, SEL, id, id, float, BOOL, int, BOOL, id, id);
+typedef void (*bravo_set_fb_fn)(id, SEL, id);
+static bravo_recommend_fn original_bravo_recommend;
+static bravo_set_fb_fn original_bravo_set_fallback;
+static Ivar ivar_wide, ivar_tele, ivar_super_wide, ivar_rec_master, ivar_pref_master;
+
+/* Track whether Camera.app explicitly configured eligibleFallbackPortTypes and whether SuperWide is allowed. */
+static bool bravo_fallback_configured;
+static bool bravo_super_wide_allowed = true;
+
+static bool
+array_has_super_wide(id port_types)
+{
+	if (port_types == nil || CFGetTypeID((CFTypeRef)port_types) != CFArrayGetTypeID()) {
+		return false;
+	}
+	CFIndex n = CFArrayGetCount((CFArrayRef)port_types);
+
+	for (CFIndex i = 0; i < n; i++) {
+		CFTypeRef item = CFArrayGetValueAtIndex((CFArrayRef)port_types, i);
+
+		if (item != NULL && CFGetTypeID(item) == CFStringGetTypeID() &&
+		    CFEqual((CFStringRef)item, CFSTR("PortTypeBackSuperWide"))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+bravo_set_eligible_fallback(id self, SEL sel, id port_types)
+{
+	original_bravo_set_fallback(self, sel, port_types);
+	bool allowed = array_has_super_wide(port_types);
+	bool prev = __atomic_exchange_n(&bravo_super_wide_allowed, allowed, __ATOMIC_ACQ_REL);
+	bool was_cfg = __atomic_exchange_n(&bravo_fallback_configured, true, __ATOMIC_ACQ_REL);
+
+	if (!was_cfg || prev != allowed) {
+		say("darwin: cameracaptured: bravo macro fallback %s by client\n",
+		    allowed ? "ENABLED (flower ON)" : "DISABLED (flower OFF)");
+	}
+}
+
+static float
+stream_base_zoom(id stream, float fallback)
+{
+	SEL sel = sel_registerName("baseZoomFactor");
+
+	if (stream == nil || !class_respondsToSelector(object_getClass(stream), sel)) {
+		return fallback;
+	}
+	float z = ((float (*)(id, SEL))objc_msgSend)(stream, sel);
+	return isfinite(z) && z > 0.1f ? z : fallback;
+}
+
+static id
+bravo_recommend_master(id self, SEL sel, id current_master, id stats_by_port, float zoom_factor,
+    BOOL is_auto_flash, int digital_flash_mode, BOOL is_stationary, id detected_objects, id cam_ctrl_master)
+{
+	id orig = original_bravo_recommend(self, sel, current_master, stats_by_port, zoom_factor,
+	    is_auto_flash, digital_flash_mode, is_stationary, detected_objects, cam_ctrl_master);
+	id wide = ivar_wide != NULL ? object_getIvar(self, ivar_wide) : nil;
+	id tele = ivar_tele != NULL ? object_getIvar(self, ivar_tele) : nil;
+	id super_wide = ivar_super_wide != NULL ? object_getIvar(self, ivar_super_wide) : nil;
+
+	if (wide == nil && tele == nil && super_wide == nil) {
+		return orig;
+	}
+	float wide_base = stream_base_zoom(wide, 1.929f);
+	id pick = wide != nil ? wide : orig;
+	id pref = pick;
+	bool macro_suggested = false;
+	bool macro_active = false;
+
+	if (super_wide != nil && wide != nil && zoom_factor < wide_base - 0.05f) {
+		/* Explicit 0.5x Ultra Wide: clear macro and route SuperWide directly to OV13B10 (sensor 2). */
+		darwin_camera_macro_reset();
+		darwin_camera_set_macro_routing(false);
+		pick = super_wide;
+		pref = super_wide;
+	} else if (wide != nil) {
+		/*
+		 * Only advertise & engage Auto-Macro near 1x (< 1.45x Wide, i.e. < ~2.8x device zoom) when
+		 * SuperWide is part of the virtual device. Zooming to 2x+ clears macro so the yellow flower
+		 * never sticks on higher zoom presets.
+		 *
+		 * IMPORTANT: When exiting macro back to Wide (pick == wide), do NOT clear macro_routing_active
+		 * here before PrimaryStreamConfiguration switches hw_active_stream to Back Camera; otherwise
+		 * hw_worker would briefly see CAM_BACK_ULTRA with routing=false and power up OV13B10 (3->2->0).
+		 * sync_group_set_property("PrimaryStreamConfiguration") clears macro_routing_active atomically
+		 * when switching away from CAM_BACK_ULTRA so hardware switches 3 -> 0 in one direct hop.
+		 */
+		if (zoom_factor >= wide_base * 1.45f) {
+			if (darwin_camera_macro_scene()) {
+				darwin_camera_macro_reset();
+			}
+			pick = wide;
+			pref = wide;
+		} else {
+			macro_suggested = (super_wide != nil && darwin_camera_macro_scene());
+			if (macro_suggested) {
+				bool allowed = !__atomic_load_n(&bravo_fallback_configured, __ATOMIC_ACQUIRE) ||
+				    __atomic_load_n(&bravo_super_wide_allowed, __ATOMIC_ACQUIRE);
+
+				pref = super_wide;
+				macro_active = allowed;
+				pick = allowed ? super_wide : wide;
+				if (allowed) {
+					darwin_camera_set_macro_routing(true);
+				}
+			} else {
+				pick = wide;
+				pref = wide;
+			}
+		}
+	} else if (super_wide != nil) {
+		darwin_camera_set_macro_routing(false);
+		pick = super_wide;
+		pref = super_wide;
+	}
+	if (pick != nil) {
+		static id last_pick, last_pref;
+		static bool last_macro;
+
+		if (pick != last_pick || pref != last_pref || macro_active != last_macro) {
+			last_pick = pick;
+			last_pref = pref;
+			last_macro = macro_active;
+			say("darwin: cameracaptured: bravo switch zoom=%.3f -> %s (pref=%s, wide=%.3f%s)\n",
+			    zoom_factor,
+			    macro_active ? "Telemacro(SuperWide)" :
+			    pick == super_wide ? "SuperWide" : pick == tele ? "Tele" : "Wide",
+			    pref == super_wide ? (macro_suggested ? "MacroFlower" : "SuperWide") : "Wide",
+			    wide_base,
+			    macro_active ? ", flower=ON" : macro_suggested ? ", flower=OFF" : "");
+		}
+		/* Always write both ivars so _serviceBravoStreamSelection sees preferred != recommended on flower OFF. */
+		if (ivar_rec_master != NULL) {
+			object_setIvar(self, ivar_rec_master, pick);
+		}
+		if (ivar_pref_master != NULL) {
+			object_setIvar(self, ivar_pref_master, pref);
+		}
+	}
+	return pick != nil ? pick : orig;
+}
+
+static void
+bravo_init(void)
+{
+	Class cls = objc_getClass("BWBravoStreamSelector");
+	IMP was = NULL;
+
+	if (cls == Nil) {
+		return;
+	}
+	ivar_wide = class_getInstanceVariable(cls, "_wideStream");
+	ivar_tele = class_getInstanceVariable(cls, "_teleStream");
+	ivar_super_wide = class_getInstanceVariable(cls, "_superWideStream");
+	ivar_rec_master = class_getInstanceVariable(cls, "_recommendedMasterStream");
+	ivar_pref_master = class_getInstanceVariable(cls, "_preferredMasterStreamIgnoringEligibleFallbackPortTypes");
+	if (replace("BWBravoStreamSelector", "setEligibleFallbackPortTypes:", "v@:@",
+	    (IMP)bravo_set_eligible_fallback, &was)) {
+		original_bravo_set_fallback = (bravo_set_fb_fn)was;
+	}
+	if (replace("BWBravoStreamSelector",
+	    "recommendMasterStreamUsingCurrentMasterStream:frameStatisticsByPortType:zoomFactor:isAutoFlashScene:"
+	    "digitalFlashMode:isStationary:detectedObjects:cameraControlsStatisticsMasterStream:",
+	    "@@:@@fBiB@@", (IMP)bravo_recommend_master, &was)) {
+		original_bravo_recommend = (bravo_recommend_fn)was;
+		say("darwin: cameracaptured: BWBravoStreamSelector single-IFE + native Auto-Macro enabled\n");
+	}
+}
+
+/* ---- Surgical preview stitcher bypass + FinalCropRect sanitizer (StillImage/Magnifier untouched) ---- */
+
+/*
+ * BWPreviewStitcherNode's Core Image Metal archive renders black on Adreno/Arcturus, so we pass its
+ * incoming buffer straight through to the downstream preview BWPixelTransferNode and carry ONLY that
+ * stitcher's (rotationDegrees, flipH, flipV) on a non-propagating sample-buffer attachment.
+ *
+ * Unlike the legacy global setCropMode:(1->0) + setRotationDegrees:90 hack -- which corrupted
+ * StillImage orientation/aspect and stretched Magnifier & third-party apps -- we leave EVERY
+ * BWPixelTransferNode's native cropMode and native rotation untouched except when a buffer explicitly
+ * came through a bypassed stitcher, and sanitize only missing/NaN/aspect-mismatched FinalCropRect
+ * metadata with an exact centered aspect-fill normalized rect.
  */
 typedef void (*rotation_fn)(id, SEL, int);
 typedef void (*flip_fn)(id, SEL, BOOL);
+typedef void (*render_fn)(id, SEL, CMSampleBufferRef, id);
+typedef void (*set_media_cfg_fn)(id, SEL, id, id);
+typedef int (*conn_dim_fn)(id, SEL);
+typedef void *(*cv_get_surf_fn)(CVImageBufferRef);
+typedef int32_t (*iosurf_lock_fn)(void *, uint32_t, uint32_t *);
+
+#define DARWIN_IOSURFACE_LOCK_AVOID_SYNC 2u
+
+static conn_dim_fn original_conn_output_width;
+static conn_dim_fn original_conn_output_height;
+static set_media_cfg_fn original_input_set_media_cfg;
+static flip_fn original_transfer_set_pass;
 static rotation_fn original_stitcher_rotation;
-static rotation_fn original_transfer_rotation;
 static flip_fn original_stitcher_flip_h;
 static flip_fn original_stitcher_flip_v;
-static int stitcher_rotation = -1;
-static int stitcher_flip_h = -1;
-static int stitcher_flip_v = -1;
+static render_fn original_transfer_render;
+static render_fn original_iq_render;
+static cv_get_surf_fn cv_get_iosurface;
+static iosurf_lock_fn iosurf_lock, iosurf_unlock;
 
+static const char *node_name_cstr(id node, char *buf, size_t len);
+
+/*
+ * System-wide square-pixel preview sizing (Camera.app, Magnifier, and all third-party camera apps):
+ * Apps typically request a full-screen 19.5:9 preview sink (1242x2688) while BWPreviewStitcherNode is
+ * bypassed into Preview Scaler (cropMode=0). Without matching the preview connection's dimensions to the
+ * active source format aspect ratio, Preview Scaler stretches the 4:3 (or 16:9) sensor frame into 1242x2688
+ * and every client outside Camera.app renders vertically stretched.
+ *
+ * FigCapturePreviewSinkPipeline reads [FigVideoCaptureConnectionConfiguration outputWidth/outputHeight]
+ * for BOTH Preview Scaler's buffer pool AND BWImageQueueSinkNode's ImageQueueWidth/ImageQueueHeight
+ * notification to AVCaptureVideoPreviewLayer. Returning the largest even rectangle inscribed inside
+ * (orig_w, orig_h) that matches the source format aspect ratio (e.g. 1242x2688 + 4:3 -> 1242x1656,
+ * 16:9 -> 1242x2208) strictly for preview sinks (sinkType == 1) delivers native 1:1 square pixels to
+ * every app via AVCaptureVideoPreviewLayer's own videoGravity while saving ~38% preview GPU/pool work.
+ */
 static void
-apply_transfer_flip(id node, int degrees)
+preview_connection_dims(id self, int *out_w, int *out_h)
 {
-	Class cls = object_getClass(node);
-	SEL sel_fh = sel_registerName("setFlipHorizontal:");
-	SEL sel_fv = sel_registerName("setFlipVertical:");
-	bool fh = stitcher_flip_h > 0;
-	bool fv = stitcher_flip_v > 0;
-	/*
-	 * stitcher flip flags are in the unrotated landscape buffer's coordinates, while
-	 * BWPixelTransferNode's VTPixelRotationSession flips after rotationDegrees: so 90/270
-	 * degree turns swap horizontal and vertical axes.
-	 */
-	bool xfer_fh = (degrees == 90 || degrees == 270) ? fv : fh;
-	bool xfer_fv = (degrees == 90 || degrees == 270) ? fh : fv;
+	int orig_w = original_conn_output_width(self, sel_registerName("outputWidth"));
+	int orig_h = original_conn_output_height(self, sel_registerName("outputHeight"));
 
-	if (degrees == 0) {
-		xfer_fh = false;
-		xfer_fv = false;
+	*out_w = orig_w;
+	*out_h = orig_h;
+	if (orig_w <= 0 || orig_h <= 0) {
+		return;
 	}
-	if (class_respondsToSelector(cls, sel_fh)) {
-		((void (*)(id, SEL, BOOL))objc_msgSend)(node, sel_fh, (BOOL)xfer_fh);
+	SEL sel_sink = sel_registerName("sinkConfiguration");
+	if (!class_respondsToSelector(object_getClass(self), sel_sink)) {
+		return;
 	}
-	if (class_respondsToSelector(cls, sel_fv)) {
-		((void (*)(id, SEL, BOOL))objc_msgSend)(node, sel_fv, (BOOL)xfer_fv);
+	id sink = ((id (*)(id, SEL))objc_msgSend)(self, sel_sink);
+	SEL sel_type = sel_registerName("sinkType");
+	if (sink == nil || !class_respondsToSelector(object_getClass(sink), sel_type)) {
+		return;
 	}
+	/* Only adjust VideoPreview sinks (sinkType == 1); StillImage/MovieFile/VideoData stay untouched. */
+	if (((int (*)(id, SEL))objc_msgSend)(sink, sel_type) != 1) {
+		return;
+	}
+	int src_w = 4, src_h = 3;
+	SEL sel_src = sel_registerName("sourceConfiguration");
+	if (class_respondsToSelector(object_getClass(self), sel_src)) {
+		id src = ((id (*)(id, SEL))objc_msgSend)(self, sel_src);
+		SEL sel_fmt = sel_registerName("requiredFormat");
+		if (src != nil && class_respondsToSelector(object_getClass(src), sel_fmt)) {
+			id fmt = ((id (*)(id, SEL))objc_msgSend)(src, sel_fmt);
+			SEL sel_fd = sel_registerName("formatDescription");
+			if (fmt != nil && class_respondsToSelector(object_getClass(fmt), sel_fd)) {
+				CMFormatDescriptionRef fd = ((CMFormatDescriptionRef (*)(id, SEL))objc_msgSend)(fmt, sel_fd);
+				if (fd != NULL) {
+					CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(fd);
+					if (d.width > 0 && d.height > 0) {
+						src_w = d.width;
+						src_h = d.height;
+					}
+				}
+			}
+		}
+	}
+	int hi = src_w >= src_h ? src_w : src_h;
+	int lo = src_w >= src_h ? src_h : src_w;
+	int want_w = orig_w > orig_h ? hi : lo;
+	int want_h = orig_w > orig_h ? lo : hi;
+	int new_w, new_h;
+
+	if ((int64_t)orig_w * want_h > (int64_t)orig_h * want_w) {
+		new_h = orig_h;
+		new_w = (int)(((int64_t)orig_h * want_w + want_h / 2) / want_h);
+	} else {
+		new_w = orig_w;
+		new_h = (int)(((int64_t)orig_w * want_h + want_w / 2) / want_w);
+	}
+	new_w &= ~1;
+	new_h &= ~1;
+	if (new_w < 2 || new_h < 2 || new_w > orig_w || new_h > orig_h) {
+		return;
+	}
+	int dw = orig_w - new_w;
+	int dh = orig_h - new_h;
+	if (dw <= 2 && dh <= 2) {
+		return;
+	}
+	*out_w = new_w;
+	*out_h = new_h;
+
+	static struct { int ow, oh, nw, nh, sw, sh; } seen[8];
+	static unsigned n_seen;
+	static pthread_mutex_t dim_lock = PTHREAD_MUTEX_INITIALIZER;
+	bool fresh = false;
+
+	pthread_mutex_lock(&dim_lock);
+	bool dup = false;
+	for (unsigned i = 0; i < n_seen; i++) {
+		if (seen[i].ow == orig_w && seen[i].oh == orig_h && seen[i].nw == new_w && seen[i].nh == new_h &&
+		    seen[i].sw == src_w && seen[i].sh == src_h) {
+			dup = true;
+			break;
+		}
+	}
+	if (!dup && n_seen < 8) {
+		seen[n_seen++] = (typeof(seen[0])){ orig_w, orig_h, new_w, new_h, src_w, src_h };
+		fresh = true;
+	}
+	pthread_mutex_unlock(&dim_lock);
+	if (fresh) {
+		say("darwin: cameracaptured: preview connection %dx%d -> %dx%d (src %dx%d)\n",
+		    orig_w, orig_h, new_w, new_h, src_w, src_h);
+	}
+}
+
+static int
+conn_output_width(id self, __unused SEL sel)
+{
+	int w, h;
+
+	preview_connection_dims(self, &w, &h);
+	return w;
+}
+
+static int
+conn_output_height(id self, __unused SEL sel)
+{
+	int w, h;
+
+	preview_connection_dims(self, &w, &h);
+	return h;
+}
+
+/*
+ * Single-IFE D431 Back Triple Camera fix (-16831): with spatial over-capture disabled, single-IFE
+ * hardware only streams one sensor at a time so upstream nodes emit only PrimaryFormat (outKeys=nil).
+ * Multi-cam nodes (BWPreviewStitcherNode, BWIrisStagingNode, etc.) still register an input requirement
+ * for "SynchronizedSlaveFrame", causing BWNodeConnection resolveCommonBufferFormat to fail with -16831.
+ * Omitting "SynchronizedSlaveFrame" on BWNodeInput lets Back Triple Camera Photo commit cleanly.
+ */
+static void
+input_set_media_cfg(id self, SEL sel, id cfg, id key)
+{
+	if (cfg != nil && key != nil &&
+	    CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID() &&
+	    CFEqual((CFTypeRef)key, CFSTR("SynchronizedSlaveFrame"))) {
+		static unsigned said;
+
+		if (said < 6) {
+			id node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
+			char nbuf[48];
+
+			said++;
+			say("darwin: cameracaptured: omitted SynchronizedSlaveFrame input on %s (%s) (single-IFE)\n",
+			    node != nil ? class_getName(object_getClass(node)) : "nil",
+			    node_name_cstr(node, nbuf, sizeof(nbuf)));
+		}
+		return;
+	}
+	original_input_set_media_cfg(self, sel, cfg, key);
+}
+
+/*
+ * Prevent Preview Scaler (BWPixelTransferNode) from entering Conditional passthrough / shared-pool
+ * mode at graph-build time (before -[BWGraph commitConfigurationWithID:]). Because we bypass
+ * BWPreviewStitcherNode and let Preview Scaler perform the GPU rotation into 1242x2688, leaving
+ * passesBuffersThroughWhenPossible=YES at graph commit caused two bugs:
+ *   1. BWGraph shared/undersized Preview Scaler's pool (1 buffer -> Frame #2 PixelTransferFailure);
+ *   2. Mutating passesBuffersThroughWhenPossible=NO later at render time broke BWGraph's shared-pool
+ *      invariant ("Only outputs where passthroughMode = Conditional have shared pools" NSException).
+ * Forcing NO here gives Preview Scaler its own full multi-buffer pool before commitConfiguration.
+ */
+static void
+transfer_set_pass(id self, SEL sel, BOOL passes)
+{
+	char nbuf[48];
+
+	if (passes && strcmp(node_name_cstr(self, nbuf, sizeof(nbuf)), "Preview Scaler") == 0) {
+		static bool said;
+
+		if (!said) {
+			said = true;
+			say("darwin: cameracaptured: Preview Scaler passthrough disabled before graph commit (own pool)\n");
+		}
+		passes = NO;
+	}
+	original_transfer_set_pass(self, sel, passes);
+}
+
+#define MAX_STITCHERS 8
+struct stitcher_state {
+	id      node;
+	int     rotation;
+	bool    flip_h;
+	bool    flip_v;
+};
+static struct stitcher_state stitchers[MAX_STITCHERS];
+static pthread_mutex_t stitcher_lock = PTHREAD_MUTEX_INITIALIZER;
+static CFStringRef md_attach_key;
+
+static struct stitcher_state *
+stitcher_slot_locked(id node, bool create)
+{
+	struct stitcher_state *empty = NULL;
+
+	for (int i = 0; i < MAX_STITCHERS; i++) {
+		if (stitchers[i].node == node) {
+			return &stitchers[i];
+		}
+		if (stitchers[i].node == nil && empty == NULL) {
+			empty = &stitchers[i];
+		}
+	}
+	if (!create) {
+		return NULL;
+	}
+	if (empty == NULL) {
+		empty = &stitchers[0];
+	}
+	empty->node = node;
+	empty->rotation = -1;
+	empty->flip_h = false;
+	empty->flip_v = false;
+	return empty;
 }
 
 static void
 stitcher_set_rotation(id self, SEL sel, int degrees)
 {
-	stitcher_rotation = degrees;
+	pthread_mutex_lock(&stitcher_lock);
+	stitcher_slot_locked(self, true)->rotation = degrees;
+	pthread_mutex_unlock(&stitcher_lock);
 	original_stitcher_rotation(self, sel, degrees);
 }
 
 static void
 stitcher_set_flip_h(id self, SEL sel, BOOL flip)
 {
-	stitcher_flip_h = flip ? 1 : 0;
+	pthread_mutex_lock(&stitcher_lock);
+	stitcher_slot_locked(self, true)->flip_h = flip ? true : false;
+	pthread_mutex_unlock(&stitcher_lock);
 	original_stitcher_flip_h(self, sel, flip);
 }
 
 static void
 stitcher_set_flip_v(id self, SEL sel, BOOL flip)
 {
-	stitcher_flip_v = flip ? 1 : 0;
+	pthread_mutex_lock(&stitcher_lock);
+	stitcher_slot_locked(self, true)->flip_v = flip ? true : false;
+	pthread_mutex_unlock(&stitcher_lock);
 	original_stitcher_flip_v(self, sel, flip);
 }
 
 static void
-transfer_set_rotation(id self, SEL sel, int degrees)
+stitcher_render(id self, __unused SEL sel, CMSampleBufferRef sbuf, __unused id input)
 {
-	original_transfer_rotation(self, sel, degrees);
-	if (degrees == 0) {
-		apply_transfer_flip(self, 0);
+	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+
+	if (output == nil) {
+		return;
+	}
+	if (sbuf != NULL) {
+		int rot = 90;
+		bool fh = false, fv = false;
+
+		pthread_mutex_lock(&stitcher_lock);
+		struct stitcher_state *st = stitcher_slot_locked(self, false);
+		if (st != NULL) {
+			rot = st->rotation >= 0 ? st->rotation : 90;
+			fh = st->flip_h;
+			fv = st->flip_v;
+		}
+		pthread_mutex_unlock(&stitcher_lock);
+		/* Pack (rot, fh, fv) into one non-propagating CFNumber attached strictly for the downstream transfer node. */
+		int32_t packed = (rot & 0xffff) | (fh ? (1 << 16) : 0) | (fv ? (1 << 17) : 0);
+		CFNumberRef tag = CFNumberCreate(NULL, kCFNumberSInt32Type, &packed);
+
+		if (tag != NULL) {
+			CMSetAttachment(sbuf, CFSTR("DarwinStitcherBypassed"), tag, kCMAttachmentMode_ShouldNotPropagate);
+			CFRelease(tag);
+		}
+	}
+	((void (*)(id, SEL, CMSampleBufferRef))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sbuf);
+}
+
+static bool
+dict_get_double(CFDictionaryRef d, CFStringRef key, double *out)
+{
+	CFTypeRef v = CFDictionaryGetValue(d, key);
+
+	if (v == NULL || CFGetTypeID(v) != CFNumberGetTypeID()) {
+		return false;
+	}
+	return CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, out) && isfinite(*out);
+}
+
+static void
+dict_put_double(CFMutableDictionaryRef d, CFStringRef key, double val)
+{
+	CFNumberRef n = CFNumberCreate(NULL, kCFNumberDoubleType, &val);
+
+	if (n != NULL) {
+		CFDictionarySetValue(d, key, n);
+		CFRelease(n);
 	}
 }
 
 static void
-set_crop_mode(id self, SEL sel, int mode)
+apply_stitcher_transform(id node, int degrees, bool fh, bool fv)
 {
-	static int told;
+	Class cls = object_getClass(node);
+	SEL sel_get_crop = sel_registerName("cropMode");
+	SEL sel_set_crop = sel_registerName("setCropMode:");
+	SEL sel_get_rot = sel_registerName("rotationDegrees");
+	SEL sel_set_rot = sel_registerName("setRotationDegrees:");
+	SEL sel_get_fh = sel_registerName("flipHorizontal");
+	SEL sel_set_fh = sel_registerName("setFlipHorizontal:");
+	SEL sel_get_fv = sel_registerName("flipVertical");
+	SEL sel_set_fv = sel_registerName("setFlipVertical:");
+	SEL sel_live = sel_registerName("makeCurrentConfigurationLive");
+	bool changed = false;
 
-	if (mode == 1 && !told) {
-		told = 1;
-		say("darwin: cameracaptured: a pixel transfer's crop mode 1 (the buffer's FinalCropRect) taken as 0\n");
+	/*
+	 * Switch ONLY the bypassed-stitcher preview node to cropMode=0 (VTPixelRotationSessionRotateImage
+	 * on Adreno 660 GPU). Do NOT mutate passesBuffersThroughWhenPossible here: transfer_set_pass()
+	 * already disables passthrough before -[BWGraph commitConfigurationWithID:] so Preview Scaler
+	 * owns a full multi-buffer pool and never violates BWGraph's shared-pool invariant.
+	 */
+	if (class_respondsToSelector(cls, sel_set_crop)) {
+		int cur_crop = class_respondsToSelector(cls, sel_get_crop) ?
+		    ((int (*)(id, SEL))objc_msgSend)(node, sel_get_crop) : -1;
+		if (cur_crop != 0) {
+			((void (*)(id, SEL, int))objc_msgSend)(node, sel_set_crop, 0);
+			changed = true;
+		}
 	}
-	original_set_crop_mode(self, sel, mode == 1 ? 0 : mode);
-	if (mode == 1) {
-		SEL rotate = sel_registerName("setRotationDegrees:");
-		int degrees = stitcher_rotation >= 0 ? stitcher_rotation : 90;
+	/* Front sensor already carries upside_down in board.dts for upright stills; turn preview 90 instead of 270. */
+	if (degrees == 270) {
+		degrees = 90;
+	}
+	/* VTPixelRotationSession flips after rotationDegrees:, so 90/270 turns swap H and V axes. */
+	bool want_fh = (degrees == 90 || degrees == 270) ? fv : fh;
+	bool want_fv = (degrees == 90 || degrees == 270) ? fh : fv;
+	if (degrees == 0) {
+		want_fh = false;
+		want_fv = false;
+	}
+	if (class_respondsToSelector(cls, sel_set_rot)) {
+		int cur_rot = class_respondsToSelector(cls, sel_get_rot) ?
+		    ((int (*)(id, SEL))objc_msgSend)(node, sel_get_rot) : -1;
+		if (cur_rot != degrees) {
+			((void (*)(id, SEL, int))objc_msgSend)(node, sel_set_rot, degrees);
+			changed = true;
+		}
+	}
+	if (class_respondsToSelector(cls, sel_set_fh)) {
+		BOOL cur_fh = class_respondsToSelector(cls, sel_get_fh) ?
+		    ((BOOL (*)(id, SEL))objc_msgSend)(node, sel_get_fh) : NO;
+		if ((cur_fh != NO) != want_fh) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(node, sel_set_fh, (BOOL)want_fh);
+			changed = true;
+		}
+	}
+	if (class_respondsToSelector(cls, sel_set_fv)) {
+		BOOL cur_fv = class_respondsToSelector(cls, sel_get_fv) ?
+		    ((BOOL (*)(id, SEL))objc_msgSend)(node, sel_get_fv) : NO;
+		if ((cur_fv != NO) != want_fv) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(node, sel_set_fv, (BOOL)want_fv);
+			changed = true;
+		}
+	}
+	/*
+	 * BWPixelTransferNode only copies _cropMode/_rotationDegrees/_flip* into its live ivars inside
+	 * -_makeCurrentConfigurationLive (scheduled by -makeCurrentConfigurationLive). Promote our
+	 * stitcher-derived preview transform live now so VTPixelRotationSessionRotateImage runs immediately.
+	 */
+	if (changed && class_respondsToSelector(cls, sel_live)) {
+		((void (*)(id, SEL))objc_msgSend)(node, sel_live);
+	}
+}
 
-		/* front camera carries upside-down in board.dts for upright stills; turn preview 90 instead of 270 */
-		if (degrees == 270) {
-			degrees = 90;
-		}
-		if (class_respondsToSelector(object_getClass(self), rotate)) {
-			((void (*)(id, SEL, int))objc_msgSend)(self, rotate, degrees);
-			say("darwin: cameracaptured: the Preview Scaler turns the camera's buffer by %d degrees (the stitcher's, which is "
-			    "passed by%s)\n", degrees, stitcher_rotation >= 0 ? "" : "; none given yet: 90");
-			apply_transfer_flip(self, degrees);
-		} else {
-			say("darwin: cameracaptured: the Preview Scaler has no setRotationDegrees: the preview stays unturned\n");
+static const char *
+node_name_cstr(id node, char *buf, size_t len)
+{
+	SEL sel_name = sel_registerName("name");
+
+	strlcpy(buf, "?", len);
+	if (node != nil && class_respondsToSelector(object_getClass(node), sel_name)) {
+		CFTypeRef nm = ((CFTypeRef (*)(id, SEL))objc_msgSend)(node, sel_name);
+
+		if (nm != NULL && CFGetTypeID(nm) == CFStringGetTypeID()) {
+			CFStringGetCString((CFStringRef)nm, buf, (CFIndex)len, kCFStringEncodingUTF8);
 		}
 	}
+	return buf;
+}
+
+static size_t
+node_dim(id node, SEL sel)
+{
+	Class cls = object_getClass(node);
+	Method m = class_getInstanceMethod(cls, sel);
+
+	if (m == NULL) {
+		return 0;
+	}
+	if (types_are(m, "Q@:") || types_are(m, "q@:")) {
+		return (size_t)((unsigned long (*)(id, SEL))objc_msgSend)(node, sel);
+	}
+	return (size_t)((unsigned int (*)(id, SEL))objc_msgSend)(node, sel);
+}
+
+static void
+node_output_dims(id node, size_t *out_w, size_t *out_h)
+{
+	size_t w = node_dim(node, sel_registerName("outputWidth"));
+	size_t h = node_dim(node, sel_registerName("outputHeight"));
+
+	if (w == 0 || h == 0) {
+		/*
+		 * When outputWidth/outputHeight are 0 ("match live format"), BWPixelTransferNode reads
+		 * dimensions from [[self output] liveFormat] (-width / -height).
+		 */
+		SEL sel_out = sel_registerName("output");
+		SEL sel_fmt = sel_registerName("liveFormat");
+
+		if (class_respondsToSelector(object_getClass(node), sel_out)) {
+			id out = ((id (*)(id, SEL))objc_msgSend)(node, sel_out);
+			if (out != nil && class_respondsToSelector(object_getClass(out), sel_fmt)) {
+				id fmt = ((id (*)(id, SEL))objc_msgSend)(out, sel_fmt);
+				if (fmt != nil) {
+					if (w == 0) w = node_dim(fmt, sel_registerName("width"));
+					if (h == 0) h = node_dim(fmt, sel_registerName("height"));
+				}
+			}
+		}
+	}
+	*out_w = w;
+	*out_h = h;
+}
+
+static void
+log_transfer_once(id node, int crop_mode, int rot, int raw_rot, bool raw_fh, bool raw_fv,
+    size_t in_w, size_t in_h, size_t out_w, size_t out_h,
+    double cx, double cy, double cw, double ch, bool from_stitcher)
+{
+	static id seen[16];
+	static unsigned n_seen;
+	static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+	bool fresh = false;
+
+	pthread_mutex_lock(&log_lock);
+	bool found = false;
+	for (unsigned i = 0; i < n_seen; i++) {
+		if (seen[i] == node) {
+			found = true;
+			break;
+		}
+	}
+	if (!found && n_seen < 16) {
+		seen[n_seen++] = node;
+		fresh = true;
+	}
+	pthread_mutex_unlock(&log_lock);
+	if (fresh) {
+		char nbuf[48];
+
+		say("darwin: cameracaptured: pixel transfer (%s): cropMode=%d rot=%d (raw=%d fh=%d fv=%d) "
+		    "in=%zux%zu out=%zux%zu crop=(%.3f,%.3f %.3fx%.3f)%s\n",
+		    node_name_cstr(node, nbuf, sizeof(nbuf)), crop_mode, rot,
+		    raw_rot, raw_fh ? 1 : 0, raw_fv ? 1 : 0, in_w, in_h, out_w, out_h, cx, cy, cw, ch,
+		    from_stitcher ? " [stitcher-bypass]" : "");
+	}
+}
+
+static void
+transfer_render(id self, SEL sel, CMSampleBufferRef sbuf, id input)
+{
+	bool from_stitcher = false;
+	int raw_rot = -1;
+	bool raw_fh = false, raw_fv = false;
+	int crop_mode = 0, rot = 0;
+	size_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
+	double fx = 0, fy = 0, fw = 1, fh = 1;
+
+	if (sbuf != NULL) {
+		CFTypeRef tag = CMGetAttachment(sbuf, CFSTR("DarwinStitcherBypassed"), NULL);
+
+		if (tag != NULL && CFGetTypeID(tag) == CFNumberGetTypeID()) {
+			int32_t packed = 0;
+
+			if (CFNumberGetValue((CFNumberRef)tag, kCFNumberSInt32Type, &packed)) {
+				from_stitcher = true;
+				raw_rot = packed & 0xffff;
+				raw_fh = (packed & (1 << 16)) != 0;
+				raw_fv = (packed & (1 << 17)) != 0;
+				apply_stitcher_transform(self, raw_rot, raw_fh, raw_fv);
+			}
+			CMRemoveAttachment(sbuf, CFSTR("DarwinStitcherBypassed"));
+		}
+
+		Class cls = object_getClass(self);
+		SEL sel_crop = sel_registerName("cropMode");
+		SEL sel_rot = sel_registerName("rotationDegrees");
+		CVImageBufferRef img = CMSampleBufferGetImageBuffer(sbuf);
+
+		crop_mode = class_respondsToSelector(cls, sel_crop) ?
+		    ((int (*)(id, SEL))objc_msgSend)(self, sel_crop) : 0;
+		rot = class_respondsToSelector(cls, sel_rot) ?
+		    ((int (*)(id, SEL))objc_msgSend)(self, sel_rot) : 0;
+		in_w = img != NULL ? CVPixelBufferGetWidth(img) : 0;
+		in_h = img != NULL ? CVPixelBufferGetHeight(img) : 0;
+		node_output_dims(self, &out_w, &out_h);
+
+		if (!from_stitcher && crop_mode == 1 && md_attach_key != NULL) {
+			CFTypeRef md_raw = CMGetAttachment(sbuf, md_attach_key, NULL);
+			CFDictionaryRef md = (md_raw != NULL && CFGetTypeID(md_raw) == CFDictionaryGetTypeID()) ?
+			    (CFDictionaryRef)md_raw : NULL;
+			CFTypeRef fc_raw = md != NULL ? CFDictionaryGetValue(md, CFSTR("FinalCropRect")) : NULL;
+			bool valid = false;
+
+			if (fc_raw != NULL && CFGetTypeID(fc_raw) == CFDictionaryGetTypeID()) {
+				CFDictionaryRef fcd = (CFDictionaryRef)fc_raw;
+
+				if (dict_get_double(fcd, CFSTR("X"), &fx) && dict_get_double(fcd, CFSTR("Y"), &fy) &&
+				    dict_get_double(fcd, CFSTR("Width"), &fw) && dict_get_double(fcd, CFSTR("Height"), &fh) &&
+				    fw > 0.001 && fh > 0.001 && fw <= 1.001 && fh <= 1.001 && fx >= -0.001 && fy >= -0.001) {
+					valid = true;
+				}
+			}
+
+			/*
+			 * For non-stitcher cropMode=1 nodes (e.g. Magnifier, third-party apps), sanitize only
+			 * missing/NaN or uncropped {0,0,1,1} FinalCropRect when aspect differs from output.
+			 * StillImage (4032x3024 -> 4032x3024) has matching aspect and is left 100% untouched.
+			 */
+			bool swapped = (rot == 90 || rot == 270);
+			double base_x = valid ? fx : 0.0, base_y = valid ? fy : 0.0;
+			double base_w = valid ? fw : 1.0, base_h = valid ? fh : 1.0;
+			double crop_in_w = (double)in_w * base_w;
+			double crop_in_h = (double)in_h * base_h;
+			double eff_w = swapped ? crop_in_h : crop_in_w;
+			double eff_h = swapped ? crop_in_w : crop_in_h;
+			bool trivial_full = valid && fw > 0.99 && fh > 0.99;
+			bool aspect_diff = (eff_w > 0 && eff_h > 0 && out_w > 0 && out_h > 0) &&
+			    fabs((eff_w / eff_h) - ((double)out_w / (double)out_h)) > 0.02 * ((double)out_w / (double)out_h);
+
+			if (!valid || (trivial_full && aspect_diff)) {
+				double cx = base_x + base_w * 0.5;
+				double cy = base_y + base_h * 0.5;
+				double cw = base_w, ch = base_h;
+
+				if (eff_w > 0 && eff_h > 0 && out_w > 0 && out_h > 0) {
+					double eff_ar = eff_w / eff_h;
+					double out_ar = (double)out_w / (double)out_h;
+
+					if (eff_ar > out_ar) {
+						double keep = out_ar / eff_ar;
+						if (swapped) {
+							ch *= keep;
+						} else {
+							cw *= keep;
+						}
+					} else if (eff_ar < out_ar) {
+						double keep = eff_ar / out_ar;
+						if (swapped) {
+							cw *= keep;
+						} else {
+							ch *= keep;
+						}
+					}
+				}
+				fx = cx - cw * 0.5;
+				fy = cy - ch * 0.5;
+				if (fx < 0.0) fx = 0.0;
+				if (fy < 0.0) fy = 0.0;
+				fw = cw;
+				fh = ch;
+
+				CFMutableDictionaryRef new_md = md != NULL ?
+				    CFDictionaryCreateMutableCopy(NULL, 0, md) :
+				    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+				CFMutableDictionaryRef rect_dict = CFDictionaryCreateMutable(NULL, 4,
+				    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+				if (new_md != NULL && rect_dict != NULL) {
+					dict_put_double(rect_dict, CFSTR("X"), fx);
+					dict_put_double(rect_dict, CFSTR("Y"), fy);
+					dict_put_double(rect_dict, CFSTR("Width"), fw);
+					dict_put_double(rect_dict, CFSTR("Height"), fh);
+					CFDictionarySetValue(new_md, CFSTR("FinalCropRect"), rect_dict);
+					CMSetAttachment(sbuf, md_attach_key, new_md, kCMAttachmentMode_ShouldPropagate);
+				}
+				if (rect_dict != NULL) CFRelease(rect_dict);
+				if (new_md != NULL) CFRelease(new_md);
+			}
+		}
+	}
+	original_transfer_render(self, sel, sbuf, input);
+	if (sbuf != NULL) {
+		log_transfer_once(self, crop_mode, rot, raw_rot, raw_fh, raw_fv,
+		    in_w, in_h, out_w, out_h, fx, fy, fw, fh, from_stitcher);
+	}
+}
+
+/*
+ * Single-IFE multi-cam passthrough for BWSlaveFrameSynchronizerNode: on Qualcomm hardware with one
+ * active CSI stream at a time, slave cameras produce 0 frames while the active master streams at 30 fps.
+ * Apple's stock BWSlaveFrameSynchronizerNode holds/drops master frames waiting for synchronized slave
+ * frames, blacking out Back Triple Camera, Back Video, and Magnifier. Forwarding each incoming frame
+ * directly to [self output] lets every active back camera stream through immediately.
+ */
+static void
+slave_sync_render(id self, __unused SEL sel, CMSampleBufferRef sbuf, __unused id input)
+{
+	static bool said;
+	id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+
+	if (output != nil && sbuf != NULL) {
+		if (!said) {
+			said = true;
+			say("darwin: cameracaptured: BWSlaveFrameSynchronizerNode single-IFE passthrough active\n");
+		}
+		((void (*)(id, SEL, CMSampleBufferRef))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sbuf);
+	}
+}
+
+/*
+ * Bump MiniIOSurface's seed before BWImageQueueSinkNode hands a GPU-rotated NV12 surface to backboardd:
+ * VTPixelRotationSessionRotateImage (VTMTSComputeFunction) writes the 2-buffer preview pool purely via
+ * Metal compute without CPU IOSurfaceLock/Unlock, so IOSurfaceGetSeed() otherwise stays constant after
+ * frame 1 and ArcturusEngine's GPU YCbCr->UBWC RGBA8 converter caches frame 1 forever. Locking/unlocking
+ * with kIOSurfaceLockAvoidSync advances shared()->seed without GPU stalls or CPU cache flushes.
+ */
+static void
+image_queue_render(id self, SEL sel, CMSampleBufferRef sbuf, id input)
+{
+	if (sbuf != NULL && cv_get_iosurface != NULL && iosurf_lock != NULL && iosurf_unlock != NULL) {
+		CVImageBufferRef img = CMSampleBufferGetImageBuffer(sbuf);
+		void *surf = img != NULL ? cv_get_iosurface(img) : NULL;
+
+		if (surf != NULL && iosurf_lock(surf, DARWIN_IOSURFACE_LOCK_AVOID_SYNC, NULL) == 0) {
+			iosurf_unlock(surf, DARWIN_IOSURFACE_LOCK_AVOID_SYNC, NULL);
+		}
+	}
+	original_iq_render(self, sel, sbuf, input);
 }
 
 static void
 preview_path(void)
 {
-	IMP crop, rotation, xfer_rot, fh, fv;
+	IMP set_mc, set_pass, rotation, fh, fv, xfer_render, iq_render;
+	CFStringRef *md = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
 
+	md_attach_key = md != NULL ? *md : NULL;
+	cv_get_iosurface = (cv_get_surf_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetIOSurface");
+	iosurf_lock = (iosurf_lock_fn)dlsym(RTLD_DEFAULT, "IOSurfaceLock");
+	iosurf_unlock = (iosurf_lock_fn)dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
+	{
+		Class conn_cls = objc_getClass("FigVideoCaptureConnectionConfiguration");
+		Method mw = conn_cls ? class_getInstanceMethod(conn_cls, sel_registerName("outputWidth")) : NULL;
+		Method mh = conn_cls ? class_getInstanceMethod(conn_cls, sel_registerName("outputHeight")) : NULL;
+
+		if (types_are(mw, "i@:") && types_are(mh, "i@:")) {
+			original_conn_output_width = (conn_dim_fn)method_getImplementation(mw);
+			original_conn_output_height = (conn_dim_fn)method_getImplementation(mh);
+			method_setImplementation(mw, (IMP)conn_output_width);
+			method_setImplementation(mh, (IMP)conn_output_height);
+		} else {
+			say("darwin: cameracaptured: no FigVideoCaptureConnectionConfiguration outputWidth/outputHeight: left alone\n");
+		}
+	}
+	if (replace("BWNodeInput", "setMediaConfiguration:forAttachedMediaKey:", "v@:@@",
+	    (IMP)input_set_media_cfg, &set_mc)) {
+		original_input_set_media_cfg = (set_media_cfg_fn)set_mc;
+	}
+	if (replace("BWPixelTransferNode", "setPassesBuffersThroughWhenPossible:", "v@:B",
+	    (IMP)transfer_set_pass, &set_pass)) {
+		original_transfer_set_pass = (flip_fn)set_pass;
+	}
+	replace("BWSlaveFrameSynchronizerNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)slave_sync_render, NULL);
 	if (replace("BWPreviewStitcherNode", "setRotationDegrees:", "v@:i", (IMP)stitcher_set_rotation, &rotation)) {
 		original_stitcher_rotation = (rotation_fn)rotation;
 	}
@@ -698,11 +1607,12 @@ preview_path(void)
 	if (replace("BWPreviewStitcherNode", "setFlipVertical:", "v@:B", (IMP)stitcher_set_flip_v, &fv)) {
 		original_stitcher_flip_v = (flip_fn)fv;
 	}
-	if (replace("BWPixelTransferNode", "setRotationDegrees:", "v@:i", (IMP)transfer_set_rotation, &xfer_rot)) {
-		original_transfer_rotation = (rotation_fn)xfer_rot;
+	replace("BWPreviewStitcherNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)stitcher_render, NULL);
+	if (replace("BWPixelTransferNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)transfer_render, &xfer_render)) {
+		original_transfer_render = (render_fn)xfer_render;
 	}
-	if (replace("BWPixelTransferNode", "setCropMode:", "v@:i", (IMP)set_crop_mode, &crop)) {
-		original_set_crop_mode = (crop_mode_fn)crop;
+	if (replace("BWImageQueueSinkNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)image_queue_render, &iq_render)) {
+		original_iq_render = (render_fn)iq_render;
 	}
 }
 

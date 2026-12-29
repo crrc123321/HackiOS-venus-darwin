@@ -101,6 +101,9 @@ struct stream_class {
 	OSStatus        (*stop)(CMBaseObjectRef);
 	OSStatus        (*add_attachments)(CMBaseObjectRef, CMSampleBufferRef, CFDictionaryRef);
 };
+struct sync_group_class {
+	uint64_t        version;                /* 1: BWFigCaptureSynchronizedStreamsGroup stop falls back to stopping streams */
+};
 struct vtable {
 	const void *    reserved;
 	const struct base_class *base;
@@ -115,7 +118,10 @@ static OSStatus (*derived_create)(CFAllocatorRef, const struct vtable *, CMBaseC
 static void *(*derived_storage)(CMBaseObjectRef);
 static CMBaseClassID (*device_class_id)(void);
 static CMBaseClassID (*stream_class_id)(void);
+static CMBaseClassID (*sync_group_class_id)(void);
 static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
+static CFStringRef port_super_wide;     /* kFigCapturePortType_BackFacingSuperWideCamera */
+static CFStringRef port_telephoto;      /* kFigCapturePortType_BackFacingTelephotoCamera */
 static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */
 
 /*
@@ -160,8 +166,13 @@ find_functions(void)
 	derived_storage = dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
 	device_class_id = dlsym(RTLD_DEFAULT, "FigCaptureDeviceGetClassID");
 	stream_class_id = dlsym(RTLD_DEFAULT, "FigCaptureStreamGetClassID");
+	sync_group_class_id = dlsym(RTLD_DEFAULT, "FigCaptureSynchronizedStreamsGroupGetClassID");
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingCamera");
 	port_back = port != NULL ? *port : NULL;
+	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingSuperWideCamera");
+	port_super_wide = port != NULL ? *port : CFSTR("PortTypeBackSuperWide");
+	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingTelephotoCamera");
+	port_telephoto = port != NULL ? *port : CFSTR("PortTypeBackTelephoto");
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_FrontFacingCamera");
 	port_front = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
@@ -306,9 +317,19 @@ static const struct prop stream_props[] = {
 	{ "FocusNow", "Collection", "WriteOnly" }, { "PeakTrackingFocusNow", "Collection", "WriteOnly" },
 	{ "LockAFNow", "Boolean", "WriteOnly" }, { "ManualFocusNow", "Collection", "WriteOnly" },
 	{ "AFWindowParams", "Collection", "ReadWrite" }, { "AutoFocusMode", "Number", "ReadWrite" },
+	/* Required by BWFigVideoCaptureStream init when the stream belongs to a SynchronizedStreamsGroup. */
+	{ "SynchronizedStreamsSecondaryStreamConfiguration", "Collection", "ReadWrite" },
 }, device_props[] = {
 	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
 	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
+}, sync_group_props[] = {
+	{ "SupportedStreams", "Collection", "ReadOnly" },
+	{ "SynchronizationPrimaryStream", "Object", "ReadWrite" },
+	{ "ActiveStreams", "Collection", "ReadWrite" },
+	{ "PrimaryStreamConfiguration", "Collection", "ReadWrite" },
+	{ "PrimaryStreamConfigurationSupportedKeys", "Collection", "ReadOnly" },
+	{ "BaseZoomFactorsByPortType", "Collection", "ReadWrite" },
+	{ "Extrinsics", "Collection", "ReadOnly" },
 };
 
 static CFDictionaryRef
@@ -337,7 +358,7 @@ struct fmt {
 	bool            sifr;
 	int             fes_width, fes_height, crop_width, crop_height;
 };
-#define FORMATS 3
+#define FORMATS 4
 
 /* ---- the formats ----------------------------------------------------------------------------------- */
 
@@ -449,65 +470,83 @@ static void let_go(struct output *out);
 #define OUTPUTS 3
 static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
 
-#define MAX_ZOOM        30              /* (up to 15x display zoom when 1x sits at ZoomFactor 2.0) */
+#define MAX_ZOOM        24              /* allows true 10x+ digital zoom on Wide in multi-cam (1x sits at 2.0x) */
+#define MAX_STREAMS     4
 
-/*
- * The device's cameras, a stream each, as the iPhone X's are in CMCapture's D22/AVCaptureSession.plist
- * (its devices' uniqueIDs, and the stream formats its formats and presets are matched to by sensor size
- * and frame rate). Which of the phone's sensors is the back camera and which the front one is the
- * board's (camera { } darwin-sensor and darwin-front), and so is whether a sensor's pictures are upside down:
- * the kernel says it in every frame's header. It gives one sensor's frames at a time; a stream's frames
- * start with its own sensor's (see worker()).
- */
+/* Set while D431 Back Triple / Dual-Wide synchronized streams group is driving multi-cam zoom. */
+static bool sync_group_active;
 
-static const struct camera {
-	bool            front;          /* the front camera (else the back one) */
-	const char      *name, *unique_id;
-	double          focal_length, f_number, pixel_size, fov;
-	struct fmt      formats[FORMATS];       /* those there are (width 0 after the last) */
-	/*
-	 * The camera module's sensor, as ModuleInfo's "sensorID" (0: not answered). cameracaptured looks it up
-	 * in CMCapture.framework/<the identity's model>/CameraSetup.plist (TuningParameters, "0x0503") for the
-	 * camera's tuning and its camera information. Without it the camera had no information at all: no
-	 * BaseZoomFactor, read as 0, which the preview stitcher divides by, so the preview's crop was NaN, the
-	 * Preview Scaler's picture 16x16 and every transfer -21774 (a dark preview).
-	 */
-	uint32_t        module_sensor_id;
-	/*
-	 * The zoom the camera's own picture is at, in the units the graph asks in (ZoomFactor). With the identity an
-	 * iPhone 11, Camera.app sees a dual wide camera: 1.0 is the ultra-wide's picture, and its "1x" asks the wide
-	 * camera for 2.0 -- which was taken as a digital zoom of 2 on the wide sensor: every picture, the photograph too,
-	 * the middle quarter of the sensor, and the preview made the slow way, bilinearly between cells, at 9 a second
-	 * (28.11). 0: 1.
-	 */
-	double          base_zoom;
-} cameras[2] = {
-#ifdef DARWIN_IOS27
-	/*
-	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
-	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
-	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
-	 */
-	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
-	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
-	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 2.0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
-	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
-	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
-	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },
-#else
-	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
-	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
-	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
-	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
-#endif
+enum cam_role {
+	CAM_BACK_WIDE = 0,
+	CAM_BACK_ULTRA = 1,
+	CAM_BACK_TELE = 2,
+	CAM_FRONT = 3,
 };
 
-/* the kernel's sensor whose frames a camera shows: the board's; a phone with no front camera gives the back one's */
-static uint32_t
-sensor_of(const struct camera *camera, const struct darwin_camera_frame *head)
-{
-	return camera->front && head->darwin_front != DARWIN_CAMERA_NONE ? head->darwin_front : head->darwin_back;
-}
+/*
+ * Native D431 (iPhone 11 Pro Max) 4-stream camera definitions matching CMCapture's
+ * D431/AVCaptureSession.plist and D431/CameraSetup.plist:
+ *   - PortTypeBack          (0x0503, AF):        Xiaomi Mi 11 S5KHMX wide (6016x4512 hardware 2x2 binned)
+ *   - PortTypeBackSuperWide (0x0372, fixed):     Xiaomi Mi 11 OV13B10 ultra-wide (4208x3120)
+ *   - PortTypeBackTelephoto (0x0356, AF):        Xiaomi Mi 11 S5K5E9YX04 telemacro (2592x1944)
+ *   - PortTypeFront         (0x0514, fixed):     Xiaomi Mi 11 S5K3T2 front (2592x1940 hardware 2x2 binned)
+ *
+ * Each stream exposes 4 formats in priority order:
+ *   [0] Photo (full-res 4:3, no FES)
+ *   [1] Photo FES companion / Video-4by3-Medium-Resolution (4:3 StillImage 4032x3024!)
+ *   [2] Video-FullSensor-FES-30 (16:9 1080p/720p video)
+ *   [3] Video-60 / Video-30 (16:9 4K video)
+ * Putting [1] (4:3 crop) before [2] (16:9 crop) guarantees Photo FES resolution gets 4032x3024 4:3
+ * stills instead of 16:9 4224x2376 stills while Video-FullSensor-FES-30 still matches [2] by SensorCrop.
+ */
+static const struct camera {
+	enum cam_role   role;
+	bool            front;
+	bool            has_actuator;   /* ModuleActuatorID = 1 if true, 0 if fixed-focus (matches D431 CameraSetup.plist) */
+	const char      *name, *unique_id;
+	double          focal_length, f_number, pixel_size, fov;
+	struct fmt      formats[FORMATS];
+	uint32_t        module_sensor_id;
+	double          base_zoom;
+} cameras[] = {
+#ifdef DARWIN_IOS27
+	{ CAM_BACK_WIDE, false, true, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0",
+	  4.25, 1.8, 1.4, 68.0,
+	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 },
+	    { 4224, 3168, 30, true, 2304, 1728, 4032, 3024 },
+	    { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } },
+	  0x0503, 1.0 },
+	{ CAM_BACK_ULTRA, false, false, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5",
+	  1.54, 2.4, 1.0, 120.0,
+	  { { 4224, 3024, 30, true, 0, 0, 4032, 3024 },
+	    { 4224, 3024, 30, true, 2304, 1648, 4032, 3024 },
+	    { 4224, 3024, 30, true, 2304, 1648, 4224, 2376 },
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } },
+	  0x0372, 1.0 },
+	{ CAM_BACK_TELE, false, true, "Back Telephoto Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:2",
+	  6.0, 2.0, 1.0, 41.0,
+	  { { 4224, 3024, 30, true, 0, 0, 4032, 3024 },
+	    { 4224, 3024, 30, true, 2304, 1648, 4032, 3024 },
+	    { 4224, 3024, 30, true, 2304, 1648, 4224, 2376 },
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } },
+	  0x0356, 1.0 },
+	{ CAM_FRONT, true, false, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1",
+	  2.71, 2.2, 1.0, 70.0,
+	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 },
+	    { 4032, 3024, 30, true, 2112, 1584, 4032, 3024 },
+	    { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
+	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } },
+	  0x0514, 1.0 },
+#else
+	{ CAM_BACK_WIDE, false, true, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0",
+	  4.0, 1.8, 1.22, 65.0,
+	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } }, 0, 1.0 },
+	{ CAM_FRONT, true, false, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1",
+	  2.87, 2.2, 1.0, 70.0,
+	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } }, 0, 1.0 },
+#endif
+};
 
 static uint32_t
 back_ultra_of(const struct darwin_camera_frame *head)
@@ -521,6 +560,37 @@ back_macro_of(const struct darwin_camera_frame *head)
 	return head->darwin_macro_p1 != 0 ? (uint32_t)(head->darwin_macro_p1 - 1) : DARWIN_CAMERA_NONE;
 }
 
+static bool macro_scene_active;
+static bool macro_routing_active;       /* true while native Auto-Macro routes PortTypeBackSuperWide to Telemacro */
+static unsigned macro_reset_gen;
+
+/* Physical kernel sensor index mapped to each logical D431 stream role (graceful fallback to wide). */
+static uint32_t
+sensor_of(const struct camera *camera, const struct darwin_camera_frame *head)
+{
+	switch (camera->role) {
+	case CAM_FRONT:
+		return head->darwin_front != DARWIN_CAMERA_NONE ? head->darwin_front : head->darwin_back;
+	case CAM_BACK_ULTRA: {
+		if (__atomic_load_n(&macro_routing_active, __ATOMIC_ACQUIRE)) {
+			uint32_t m = back_macro_of(head);
+			if (m != DARWIN_CAMERA_NONE) {
+				return m;
+			}
+		}
+		uint32_t u = back_ultra_of(head);
+		return u != DARWIN_CAMERA_NONE ? u : head->darwin_back;
+	}
+	case CAM_BACK_TELE: {
+		uint32_t m = back_macro_of(head);
+		return m != DARWIN_CAMERA_NONE ? m : head->darwin_back;
+	}
+	case CAM_BACK_WIDE:
+	default:
+		return head->darwin_back;
+	}
+}
+
 struct stream {
 	CFArrayRef      formats;
 	CFDictionaryRef supported;
@@ -528,10 +598,12 @@ struct stream {
 	CFDictionaryRef metadata;       /* the last frame's (frame_metadata()), for a buffer that has none of its own */
 	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
+	unsigned        still_af_wait;  /* frames waited for active AF sweep to settle before capturing still */
 	int             format_index;
 	double          min_fps, max_fps;
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
-	float           zoom_asked;     /* ...and the ZoomFactor itself, in the graph's units (cameras[].base_zoom) */
+	float           zoom_asked;     /* ...and the ZoomFactor itself, in the graph's units */
+	float           exposure_bias;  /* ExposureBias in EV stops [-3, +3] */
 	const struct camera *camera;
 	CFStringRef     port;
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
@@ -539,11 +611,8 @@ struct stream {
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
 	struct output   out[OUTPUTS];
 	pthread_mutex_t lock;
-	pthread_t       worker;
-	/* (running and worker_started change only under run_lock, in the starts and stops: see stream_begin()) */
-	bool            running;        /* the worker is to go on: false asks it to end */
-	bool            worker_started; /* there is a worker to be joined */
-	bool            worker_done;    /* the worker has ended, by itself or asked to: set by the worker alone, as it ends */
+	bool            wanted;         /* reserved or started by the graph (guarded by hw_lock) */
+	bool            worker_done;    /* mirrored from shared hw_worker on fault/stop for tests */
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	int             torch;
 	uint64_t        frames, stills_given;
@@ -558,54 +627,9 @@ stream_of(CMBaseObjectRef o)
 }
 
 static bool
-is_stream_sensor(const struct stream *s, const struct darwin_camera_frame *head, uint32_t sensor)
+is_back_sync_stream(const struct stream *s)
 {
-	if (s->camera->front) {
-		return sensor == sensor_of(s->camera, head);
-	}
-	return sensor == head->darwin_back ||
-	    (back_ultra_of(head) != DARWIN_CAMERA_NONE && sensor == back_ultra_of(head)) ||
-	    (back_macro_of(head) != DARWIN_CAMERA_NONE && sensor == back_macro_of(head));
-}
-
-/*
- * Desired physical sensor and ISP crop factor for the requested ZoomFactor.
- * When an ultra-wide lens is advertised (D431 0.5x/1x/2x dial), ZoomFactor 1.0 = 0.5x and 2.0 = 1.0x:
- *   - < 1.0x uses ultra-wide (no crop at 0.5x);
- *   - 3.2x (3.15x..3.35x) uses telemacro if present (no crop);
- *   - everything else >= 1.0x uses wide S5KHMX with normalized digital crop (1.0x at UI 1x).
- */
-static void
-back_zoom_plan(const struct stream *s, float req_zoom, uint64_t local_frames, const struct darwin_camera_frame *f,
-    uint32_t *want_sensor, float *isp_zoom)
-{
-	uint32_t wide = f->darwin_back;
-	uint32_t ultra = back_ultra_of(f);
-	uint32_t macro = back_macro_of(f);
-
-	if (s->camera->front || ultra == DARWIN_CAMERA_NONE) {
-		*want_sensor = sensor_of(s->camera, f);
-		*isp_zoom = s->zoom;
-		return;
-	}
-	float disp = req_zoom * 0.5f;
-
-	if (local_frames < 10) {
-		*want_sensor = wide;
-	} else if (disp < 0.98f) {
-		*want_sensor = ultra;
-	} else if (macro != DARWIN_CAMERA_NONE && disp >= 3.15f && disp <= 3.35f) {
-		*want_sensor = macro;
-	} else {
-		*want_sensor = wide;
-	}
-	if (f->sensor == ultra) {
-		*isp_zoom = req_zoom < 1.0f ? 1.0f : req_zoom;
-	} else if (f->sensor == macro) {
-		*isp_zoom = 1.0f;
-	} else {
-		*isp_zoom = disp < 1.0f ? 1.0f : disp;
-	}
+	return s != NULL && !s->camera->front;
 }
 
 static int
@@ -640,7 +664,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		 * (a fixed focus) on the front one.
 		 */
 		put(info, "ModuleLensID", number_i(1));
-		put(info, "ModuleActuatorID", number_i(port_front != NULL && CFEqual(s->port, port_front) ? 0 : 1));
+		put(info, "ModuleActuatorID", number_i(s->camera->has_actuator ? 1 : 0));
 		put(info, "ModuleIntegratorID", number_i(1));
 		value = info;
 	} else if (key_is(key, "UniqueID") || key_is(key, "ModelID")) {
@@ -659,8 +683,11 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = number_f(s->max_fps);
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
-	} else if (key_is(key, "TorchLevel") || key_is(key, "ExposureBias")) {
+	} else if (key_is(key, "TorchLevel")) {
 		value = number_f(0);
+	} else if (key_is(key, "ExposureBias")) {
+		/* FigImageControl_SetExposureBias encodes ExposureBias as Q8 linear gain: round(256 * 2^EV). */
+		value = number_i((int64_t)llround(256.0 * pow(2.0, s->exposure_bias)));
 	} else if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled")) {
 		/*
 		 * ReadWrite, but the capture-graph builder READS these back while it builds the graph
@@ -755,6 +782,17 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = number_i(1000000 / 15);
 	} else if (key_is(key, "MaximumAllowedFrameRate")) {
 		value = number_f(s->max_fps);
+	} else if (key_is(key, "SynchronizedStreamsSecondaryStreamConfiguration")) {
+		/*
+		 * Required by -[BWFigVideoCaptureStream initWithCaptureStream:...]: reads
+		 * PrimaryToSecondaryFrameRateRatio (1 = same frame rate) whenever the stream is part of a
+		 * FigCaptureSynchronizedStreamsGroup. Without this key in SupportedPropertiesDictionary,
+		 * BWFigVideoCaptureStream init fails with -12783 on all back streams (triple & single).
+		 */
+		CFMutableDictionaryRef cfg = (CFMutableDictionaryRef)new_dict();
+
+		put(cfg, "PrimaryToSecondaryFrameRateRatio", number_i(1));
+		value = cfg;
 	} else {
 		say_once("stream: no answer for", key, NULL);
 		return ERR_NOT_AVAILABLE;
@@ -819,6 +857,12 @@ af_window(struct stream *s, CFTypeRef value)
 	s->af_window[3] = (float)(y0 + height);
 }
 
+static void
+merge_dict_entry(const void *key, const void *value, void *context)
+{
+	CFDictionarySetValue((CFMutableDictionaryRef)context, key, value);
+}
+
 static OSStatus
 stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 {
@@ -834,7 +878,12 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			return ERR_PARAM;
 		}
 		s->format_index = (int)i;
-		say("stream: format %lld", (long long)i);
+		{
+			static unsigned fmt_said;
+			if (fmt_said++ < 16) {
+				say("stream: %s format %lld", s->camera->name, (long long)i);
+			}
+		}
 		return 0;
 	}
 	if (key_is(key, "ZoomFactor")) {
@@ -848,18 +897,51 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberDoubleType, &zoom);
 		}
-		/* (in the sensor's own terms: what the graph asked over the camera's base zoom, never less than the whole sensor;
-		 * NaN: 1, not a NaN crop) */
-		double base = s->camera->base_zoom > 0 ? s->camera->base_zoom : 1;
+		/*
+		 * Convert CMCapture's ZoomFactor into sensor digital crop (>= 1.0). In D431 synchronized
+		 * multi-cam sessions, Camera.app Photo UI 1x sends ZoomFactor=2.00 (and 2x sends 4.00);
+		 * normalizing Wide (and Auto-Macro-routed SuperWide) by 2.00 matches Video mode's uncropped
+		 * 1.00x sensor FOV at UI 1x instead of adding an unintended 1.10x crop. Single-camera
+		 * sessions keep base=1.0.
+		 */
+		double base = s->camera->base_zoom > 0 ? s->camera->base_zoom : 1.0;
+
+		if (__atomic_load_n(&sync_group_active, __ATOMIC_ACQUIRE)) {
+			if (s->camera->role == CAM_BACK_WIDE) {
+				base = 2.0;
+			} else if (s->camera->role == CAM_BACK_ULTRA) {
+				base = __atomic_load_n(&macro_routing_active, __ATOMIC_ACQUIRE) ? 2.0 : 1.0;
+			} else if (s->camera->role == CAM_BACK_TELE) {
+				base = 3.8117;
+			}
+		}
 
 		zoom = !(zoom >= 1) ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
 		s->zoom_asked = (float)zoom;
 		zoom = zoom / base;
 		zoom = !(zoom >= 1) ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
 		if (fabs(zoom - s->zoom) >= 0.25 || (zoom == 1) != (s->zoom == 1)) {
-			say("stream: zoom %.2fx asked, %.2fx of the sensor", s->zoom_asked, zoom);
+			say("stream: %s zoom %.2fx asked, %.2fx of the sensor", s->camera->name, s->zoom_asked, zoom);
 		}
 		s->zoom = (float)zoom;
+		return 0;
+	}
+	if (key_is(key, "ExposureBias")) {
+		/*
+		 * FigImageControl_SetExposureBias (CMCapture) sends Q8 linear gain: round(256 * 2^EV) in [1, 65535],
+		 * where 256 = 0.0 EV (1.0x), 512 = +1.0 EV, 128 = -1.0 EV.
+		 */
+		double raw = 256.0;
+
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberDoubleType, &raw);
+		}
+		double ev = (isfinite(raw) && raw > 0.0) ? log2(raw / 256.0) : 0.0;
+		ev = ev < -3.0 ? -3.0 : ev > 3.0 ? 3.0 : ev;
+		if (fabs(ev - s->exposure_bias) >= 0.05) {
+			say("stream: %s exposure bias %.2f EV (raw %.0f)", s->camera->name, ev, raw);
+		}
+		s->exposure_bias = (float)ev;
 		return 0;
 	}
 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
@@ -894,11 +976,35 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			}
 			out = &s->out[k];
 			if (configs) {
-				if (out->config != NULL) {
-					CFRelease(out->config);
+				if (values[i] != NULL && CFGetTypeID(values[i]) == CFDictionaryGetTypeID()) {
+					if (out->config != NULL && !CFDictionaryContainsKey(values[i], CFSTR("BufferPool"))) {
+						/*
+						 * iOS 27 scheme 4 (prepareForStillImageCaptureWithFirmwareStillImageOutput...)
+						 * sends partial VideoOutputConfigurations updates (e.g. RetainedBufferCount)
+						 * right before StillImageCaptureNow. Merge into the existing config instead of
+						 * replacing it so the graph's BufferPool is preserved.
+						 */
+						CFMutableDictionaryRef merged = CFDictionaryCreateMutableCopy(NULL, 0, out->config);
+
+						if (merged != NULL) {
+							CFDictionaryApplyFunction(values[i], merge_dict_entry, merged);
+							CFRelease(out->config);
+							out->config = merged;
+						}
+					} else {
+						if (out->config != NULL) {
+							CFRelease(out->config);
+						}
+						let_go(out);
+						out->config = CFRetain(values[i]);
+					}
+				} else {
+					if (out->config != NULL) {
+						CFRelease(out->config);
+					}
+					let_go(out);
+					out->config = NULL;
 				}
-				let_go(out);
-				out->config = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ? CFRetain(values[i]) : NULL;
 			} else if (enabled) {
 				int64_t on = 1;
 
@@ -912,6 +1018,14 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				CFTypeRef h = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
 
+				/*
+				 * CMCapture clears a stream output's handler by passing kCFNull ([NSNull null])
+				 * under "PixelBufferHandler". Treat kCFNull as NULL so deliver() never invokes
+				 * _OBJC_CLASS_$___NSCFType as a block pointer (SIGBUS).
+				 */
+				if (h != NULL && (h == kCFNull || CFGetTypeID(h) == CFNullGetTypeID())) {
+					h = NULL;
+				}
 				if (out->handler != NULL) {
 					CFRelease(out->handler);
 				}
@@ -966,6 +1080,19 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			af_window(s, value);
 		} else if (key_is(key, "LockAFNow")) {
 			s->af_locked = true;
+		} else if (key_is(key, "AutoFocusMode")) {
+			/*
+			 * CMCapture sends LockAFNow -> AFWindowParams -> AutoFocusMode="AutoFocusModeMatrix"
+			 * on Photo mode entry/resume to configure continuous AF without sending ContinuousAutoFocusNow.
+			 * Unlock AF on any automatic mode so Photo mode keeps focusing smoothly.
+			 */
+			char mode[64] = "";
+
+			if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID() &&
+			    CFStringGetCString(value, mode, sizeof(mode), kCFStringEncodingUTF8) &&
+			    strstr(mode, "Manual") == NULL && strstr(mode, "Locked") == NULL) {
+				s->af_locked = false;
+			}
 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 		    key_is(key, "PeakTrackingFocusNow")) {
 			s->af_locked = false;
@@ -1042,7 +1169,7 @@ render_piece(void *context, size_t i)
 }
 
 static CVPixelBufferRef
-output_buffer(struct output *out)
+output_buffer(struct stream *s, struct output *out)
 {
 	CVPixelBufferPoolRef pool = NULL;
 	CVPixelBufferRef pb = NULL;
@@ -1060,6 +1187,53 @@ output_buffer(struct output *out)
 		pool = (CVPixelBufferPoolRef)value;
 	}
 	if (pool == NULL) {
+#ifdef __APPLE__
+		/*
+		 * Fallback for iOS 27 scheme 4 StillImage when BWMultiStreamCameraSourceNode defers
+		 * StillImage pool creation (no BufferPool key in out->config): allocate an IOSurface-backed
+		 * CVPixelBuffer directly at the configured StillImage dimensions and pixel format.
+		 */
+		if (strcmp(out->name, "StillImage") == 0) {
+			const struct fmt *fmt = &s->camera->formats[s->format_index >= 0 && s->format_index < FORMATS ? s->format_index : 0];
+			uint32_t w = (uint32_t)(fmt->crop_width ? fmt->crop_width : (fmt->width ? fmt->width : 4032));
+			uint32_t h = (uint32_t)(fmt->crop_height ? fmt->crop_height : (fmt->height ? fmt->height : 3024));
+			uint32_t pf = PF_420F;
+
+			if (out->config != NULL) {
+				double cw = dict_number(out->config, "Width", 0);
+				double ch = dict_number(out->config, "Height", 0);
+				double cpf = dict_number(out->config, "PixelFormat", 0);
+
+				if (cw >= 64 && ch >= 64) {
+					w = (uint32_t)cw;
+					h = (uint32_t)ch;
+				}
+				if (cpf == PF_420F || cpf == PF_420V || cpf == PF_BGRA) {
+					pf = (uint32_t)cpf;
+				}
+			}
+			CFDictionaryRef empty = CFDictionaryCreate(NULL, NULL, NULL, 0,
+			    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			const void *keys[] = { kCVPixelBufferIOSurfacePropertiesKey };
+			const void *vals[] = { empty };
+			CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 1,
+			    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+			CVReturn cr = CVPixelBufferCreate(NULL, w, h, pf, attrs, &pb);
+
+			if (attrs != NULL) CFRelease(attrs);
+			if (empty != NULL) CFRelease(empty);
+			if (cr == kCVReturnSuccess && pb != NULL) {
+				if (!out->said_shape) {
+					out->said_shape = true;
+					say("%s: allocated fallback IOSurface pixel buffer (%ux%u %c%c%c%c)",
+					    out->name, w, h, pf >> 24, pf >> 16 & 255, pf >> 8 & 255, pf & 255);
+				}
+				return pb;
+			}
+		}
+#else
+		(void)s;
+#endif
 		if (!out->said_shape) {
 			out->said_shape = true;
 			say("%s: no pool of the graph's in the configuration: no pictures", out->name);
@@ -1161,6 +1335,15 @@ frame_metadata(const struct isp *isp, const struct darwin_camera_frame *f, const
 
 		md_put(m, MD_ZOOM, number_f(applied));
 	}
+	/* Tag synchronized multi-cam streams as primary with monotonic capture ID for single-IFE graphs. */
+	if (st_of != NULL && is_back_sync_stream(st_of)) {
+		CFDictionarySetValue(m, CFSTR("SynchronizedStreamsIsPrimaryStream"), kCFBooleanTrue);
+		CFNumberRef cid = number_i((int64_t)f->sequence);
+		if (cid != NULL) {
+			CFDictionarySetValue(m, CFSTR("SynchronizedStreamsCaptureID"), cid);
+			CFRelease(cid);
+		}
+	}
 	return m;
 }
 
@@ -1175,6 +1358,92 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 	    CVPixelBufferGetBaseAddressOfPlane(pb, 1) != NULL && CVPixelBufferGetBytesPerRowOfPlane(pb, 0) >= width &&
 	    CVPixelBufferGetBytesPerRowOfPlane(pb, 1) >= ((size_t)width + 1) / 2 * 2 && CVPixelBufferGetHeightOfPlane(pb, 0) >= height &&
 	    CVPixelBufferGetHeightOfPlane(pb, 1) >= ((size_t)height + 1) / 2;
+}
+
+struct nr_job {
+	const uint8_t   *src;
+	size_t          src_stride;
+	uint8_t         *dst;
+	size_t          dst_stride;
+	uint32_t        w, h, pieces;
+	int             thr;
+	bool            vertical, wide_tap, is_uv, copy_only;
+};
+
+static void
+nr_piece(void *context, size_t i)
+{
+	struct nr_job *j = context;
+	uint32_t y0 = (uint32_t)((uint64_t)j->h * i / j->pieces);
+	uint32_t y1 = (uint32_t)((uint64_t)j->h * (i + 1) / j->pieces);
+
+	if (j->copy_only) {
+		size_t rb = j->is_uv ? (size_t)j->w * 2 : (size_t)j->w;
+
+		for (uint32_t y = y0; y < y1; y++) {
+			memcpy(j->dst + (size_t)y * j->dst_stride, j->src + (size_t)y * j->src_stride, rb);
+		}
+	} else if (j->is_uv) {
+		isp_denoise_nv12_uv_pass(j->src, j->src_stride, j->dst, j->dst_stride, j->w, j->h, y0, y1,
+		    j->thr, j->vertical, j->wide_tap);
+	} else {
+		isp_denoise_nv12_y_pass(j->src, j->src_stride, j->dst, j->dst_stride, j->w, j->h, y0, y1,
+		    j->thr, j->vertical, j->wide_tap);
+	}
+}
+
+/*
+ * Run 8-core parallel edge-preserving Luma (Y) and Chroma (UV) bilateral NR on an NV12 pixel buffer
+ * in ordinary RAM (line-copied from/to the IOSurface so uncached GPU pages are never read/written
+ * byte-at-a-time). Zero divisions; adds only ~2-3 ms on 1654x1240 Preview and ~20 ms on 4032x3024 Still.
+ */
+static void
+deliver_denoise_nv12(CVPixelBufferRef pb, uint32_t width, uint32_t height, float eff_gain, bool is_still,
+    uint32_t pieces, dispatch_qos_class_t qos)
+{
+	if (!isfinite(eff_gain) || eff_gain < 1.8f || width < 4 || height < 4) {
+		return;
+	}
+	bool do_y = eff_gain >= 2.2f;
+	uint32_t uv_w = (width + 1) / 2, uv_h = (height + 1) / 2;
+	size_t y_bytes = (size_t)width * height;
+	size_t uv_rb = (size_t)uv_w * 2;
+	size_t uv_bytes = uv_rb * uv_h;
+	size_t plane_bytes = (do_y && y_bytes > uv_bytes) ? y_bytes : uv_bytes;
+	uint8_t *scratch = malloc(plane_bytes * 2);
+
+	if (scratch == NULL) {
+		return;
+	}
+	uint8_t *a = scratch, *b = scratch + plane_bytes;
+	dispatch_queue_t q = dispatch_get_global_queue(qos, 0);
+
+	if (do_y) {
+		uint8_t *y_plane = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+		size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+		int y_thr = eff_gain >= 8.5f ? 32 : eff_gain >= 4.5f ? 22 : 14;
+		struct nr_job cj = { y_plane, y_stride, a, width, width, height, pieces, 0, false, false, false, true };
+		struct nr_job hj = { a, width, b, width, width, height, pieces, y_thr, false, is_still, false, false };
+		struct nr_job vj = { b, width, y_plane, y_stride, width, height, pieces, y_thr, true, is_still, false, false };
+
+		dispatch_apply_f(pieces, q, &cj, nr_piece);
+		dispatch_apply_f(pieces, q, &hj, nr_piece);
+		dispatch_apply_f(pieces, q, &vj, nr_piece);
+	}
+	{
+		uint8_t *uv_plane = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+		size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+		bool tap7 = eff_gain >= 4.5f;
+		int jthr = eff_gain >= 8.5f ? 80 : eff_gain >= 4.5f ? 56 : 36;
+		struct nr_job cj = { uv_plane, uv_stride, a, uv_rb, uv_w, uv_h, pieces, 0, false, false, true, true };
+		struct nr_job hj = { a, uv_rb, b, uv_rb, uv_w, uv_h, pieces, jthr, false, tap7, true, false };
+		struct nr_job vj = { b, uv_rb, uv_plane, uv_stride, uv_w, uv_h, pieces, jthr, true, tap7, true, false };
+
+		dispatch_apply_f(pieces, q, &cj, nr_piece);
+		dispatch_apply_f(pieces, q, &hj, nr_piece);
+		dispatch_apply_f(pieces, q, &vj, nr_piece);
+	}
+	free(scratch);
 }
 
 /* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
@@ -1193,11 +1462,11 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	 */
 	if (lock != NULL) {
 		pthread_mutex_lock(lock);
-		pb = s->graph_running && out->handler != NULL && out->config != NULL ? output_buffer(out) : NULL;
+		pb = s->graph_running && out->handler != NULL && out->config != NULL ? output_buffer(s, out) : NULL;
 		name = out->name;
 		pthread_mutex_unlock(lock);
 	} else {
-		pb = output_buffer(out);
+		pb = output_buffer(s, out);
 		name = out->name;
 	}
 	if (pb == NULL) {
@@ -1269,6 +1538,11 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			    __atomic_load_n(&job.done, __ATOMIC_ACQUIRE), job.pieces);
 		}
 		usleep(200);
+	}
+	if (pf != PF_BGRA) {
+		float eff_gain = (f->gain_unity ? (float)f->gain / (float)f->gain_unity : 1.0f) * isp->digital;
+
+		deliver_denoise_nv12(pb, width, height, eff_gain, job.still, job.pieces, qos);
 	}
 	if (!job.still) {
 		render_wall += mach_absolute_time() - began;
@@ -1391,6 +1665,7 @@ still_queue(struct stream *s, struct output *out, const struct isp *isp, const s
 	j->s = s;
 	j->out = out;
 	j->isp = *isp;
+	j->isp.tuning = NULL;   /* isp_render_still_nv12 uses ccm/lsc/wb/gamma directly; never retain live tuning ptr */
 	j->f = *f;
 	j->metadata = metadata != NULL ? CFRetain(metadata) : NULL;
 	__atomic_add_fetch(&s->stills_pending, 1, __ATOMIC_ACQUIRE);
@@ -1458,11 +1733,67 @@ colour_temperature(const struct isp *isp)
  * -- it finds what was tapped however far out of focus it was, where the climb gave up on the flat
  * of the curve.
  */
+/*
+ * VCM actuator DAC direction on Mi 11 (AK7377 on Wide S5KHMX, DW9800 on Telemacro S5K5E9YX04):
+ *   AF_NEAR (16)  = physical infinity / distant focus stop (low coil current)
+ *   AF_FAR  (768) = physical close-up / macro focus stop (high coil current; >700 approaches LDO5 limit)
+ * (Legacy constant names AF_NEAR/AF_FAR are kept as-is for host tests.)
+ */
 enum { AF_WATCH, AF_STEADY, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
-#define AF_NEAR         16              /* (off the stop at 0) */
-#define AF_FAR          768             /* (its module file's actuator region goes to 700; near 1023 the PM8008i's LDO5 said over-current) */
+#define AF_NEAR         16              /* (off the infinity stop at 0) */
+#define AF_FAR          768             /* (close-up stop; near 1023 the PM8008i's LDO5 said over-current) */
 #define AF_STEP         48
 #define AF_FINE         12
+
+/*
+ * Smart macro auto-switch thresholds (calibrated for 0-10 cm on Xiaomi Mi 11 S5KHMX AK7377 <-> DW9800):
+ *   - Normal indoor / far focus on Wide AK7377 sits at 280..360; 15-20 cm sits at ~420..440 (sharp);
+ *   - At 0-10 cm (at or inside S5KHMX's ~10 cm optical MFD), Wide either:
+ *       (1) focuses at close-up DAC >= 500 with real contrast (sharpness >= 0.012) [~8-10 cm], OR
+ *       (2) drives to the close-up stop (DAC >= 640) on a lit scene (level >= 15, sharpness >= 0.002)
+ *           with close-up contrast higher than normal-distance sweep (160..420) by > 1.15x [~0-8 cm
+ *           sub-MFD where S5KHMX cannot focus sharply, e.g. AF=760 sharpness=0.003 vs far=0.0012].
+ *     Requiring level >= 15 and near > far * 1.15 prevents dark/covered lenses (0.000) and flat walls
+ *     from false-triggering or ping-ponging.
+ *   - On Telemacro, pulling away past ~10 cm pins DW9800 <= 180, settles <= 260 blurry (< 0.025), or
+ *     finishes a full sweep globally blurry (< 0.012) -> return directly to Wide (sensor 3 -> 0).
+ *   - If user tapped Apple's yellow flower OFF (staying on Wide), macro_scene_active clears once Wide
+ *     focuses sharply at normal distance (<= 440, sharpness >= 0.035) so the slashed flower hides cleanly.
+ */
+#define MACRO_ENTER_HIGH_DAC    500
+#define MACRO_ENTER_MIN_SHARP   0.012f
+#define MACRO_ENTER_STOP_DAC    640
+#define MACRO_ENTER_STOP_SHARP  0.002f
+#define MACRO_ENTER_BLUR_DAC    450
+#define MACRO_EXIT_LOW_DAC      180
+#define MACRO_EXIT_BLUR_DAC     260
+#define MACRO_EXIT_BLUR_SHARP   0.025f
+#define MACRO_EXIT_FLAT_SHARP   0.012f
+#define MACRO_WIDE_CLEAR_DAC    440
+#define MACRO_WIDE_CLEAR_SHARP  0.035f
+#define MACRO_ENTER_FRAMES      4       /* ~0.16 s settled 0-10 cm close-up -> fast flower popup */
+#define MACRO_EXIT_FRAMES       10      /* ~0.40 s settled >10 cm -> clean return to Wide */
+#define MACRO_COOLDOWN_FRAMES   30      /* ~1.2 s hysteresis to prevent lens ping-ponging */
+
+bool
+darwin_camera_macro_scene(void)
+{
+	return __atomic_load_n(&macro_scene_active, __ATOMIC_ACQUIRE);
+}
+
+void
+darwin_camera_set_macro_routing(bool active)
+{
+	__atomic_store_n(&macro_routing_active, active, __ATOMIC_RELEASE);
+}
+
+void
+darwin_camera_macro_reset(void)
+{
+	__atomic_store_n(&macro_scene_active, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&macro_routing_active, false, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&macro_reset_gen, 1, __ATOMIC_RELEASE);
+}
 
 struct af {
 	int             state;
@@ -1478,6 +1809,10 @@ struct af {
 	unsigned        unlike, steady, steps;
 	bool            now;            /* asked for: no waiting for the picture to keep still */
 	bool            sweep;          /* ... and the whole travel measured */
+	bool            escalated;      /* climb already escalated to a full sweep for this blur event */
+	bool            sweep_done;     /* most recent search completed a full sweep */
+	float           sweep_inf_sharp, sweep_near_sharp; /* max sharpness in 160..420 (far) vs 640..768 (near) */
+	bool            sweep_near_rising;                 /* true when close-up stop is sharper than far range */
 	float           sum_sharpness, sum_level;
 	unsigned        measured;
 	unsigned        tick;           /* (frames while watching: a measurement every 4th) */
@@ -1548,7 +1883,7 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 			af->unlike = 0;
 			return;
 		}
-		if (af->sharpness > 0 && ++af->unlike < 30) {
+		if (af->sharpness > 0 && ++af->unlike < 3) {
 			return;
 		}
 		af->state = AF_STEADY;
@@ -1564,14 +1899,19 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 		}
 		af->last_sharpness = sharpness;
 		af->last_level = level;
-		if (af->steady < 10 && !af->now) {
+		if (af->steady < 4 && !af->now) {
 			return;
 		}
 		af->now = false;
+		af->sweep_done = false;
+		af->sweep_near_rising = false;
 		if (af->sweep) {
 			af->sweep = false;
+			af->escalated = true;
 			af->state = AF_SWEEP;
 			af->best_sharpness = -1;
+			af->sweep_inf_sharp = 0;
+			af->sweep_near_sharp = 0;
 			af->worse = 0;
 			af->steps = 0;
 			af->way = af->at - AF_NEAR < AF_FAR - af->at ? 1 : -1;
@@ -1611,6 +1951,19 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 			af_go(device, af, (uint32_t)next);
 			return;
 		}
+		if (!af->escalated && af->best_sharpness < 0.015f) {
+			/* Climb stalled on a flat out-of-focus plateau: run one full travel sweep. */
+			af->escalated = true;
+			af->state = AF_SWEEP;
+			af->best_sharpness = -1;
+			af->sweep_inf_sharp = 0;
+			af->sweep_near_sharp = 0;
+			af->worse = 0;
+			af->steps = 0;
+			af->way = af->at - AF_NEAR < AF_FAR - af->at ? 1 : -1;
+			af_go(device, af, af->way > 0 ? AF_NEAR : AF_FAR);
+			return;
+		}
 		af->state = AF_FINE_SEARCH;
 		af->fine_to = af->best + 2 * AF_FINE > AF_FAR ? AF_FAR : af->best + 2 * AF_FINE;
 		af_go(device, af, af->best > 2 * AF_FINE + AF_NEAR ? af->best - 2 * AF_FINE : AF_NEAR);
@@ -1618,17 +1971,27 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 	}
 	case AF_SWEEP:
 		say("focus: sweep: %u %.4f", af->at, sharpness);
+		if (af->at >= 160 && af->at <= 420 && sharpness > af->sweep_inf_sharp) {
+			af->sweep_inf_sharp = sharpness;
+		}
+		if (af->at >= 640 && sharpness > af->sweep_near_sharp) {
+			af->sweep_near_sharp = sharpness;
+		}
 		if (sharpness > af->best_sharpness) {
 			af->best = af->at;
 			af->best_sharpness = sharpness;
 			af->worse = 0;
-		} else if (sharpness < af->best_sharpness * 0.85f) {
+		} else if (af->best_sharpness >= 0.10f && sharpness < af->best_sharpness * 0.65f) {
+			/* Only early-stop past a strong real contrast peak, never on a transient motion spike. */
 			af->worse++;
 		}
 		if (af->worse < 2 && (int)af->at + af->way * AF_STEP >= AF_NEAR && (int)af->at + af->way * AF_STEP <= AF_FAR) {
 			af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
 			return;
 		}
+		af->sweep_done = true;
+		af->sweep_near_rising = (af->sweep_near_sharp >= 0.0014f &&
+		    af->sweep_near_sharp > af->sweep_inf_sharp * 1.15f);
 		af->state = AF_FINE_SEARCH;
 		af->fine_to = af->best + 2 * AF_FINE > AF_FAR ? AF_FAR : af->best + 2 * AF_FINE;
 		af_go(device, af, af->best > 2 * AF_FINE + AF_NEAR ? af->best - 2 * AF_FINE : AF_NEAR);
@@ -1650,6 +2013,13 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike = 0;
+		/*
+		 * Allow future blur events to re-sweep if we focused cleanly OR if the sweep peak was a
+		 * transient hand-motion spike that vanished on settle (< 30% of best_sharpness).
+		 */
+		if (sharpness >= 0.02f || (af->best_sharpness > 0.02f && sharpness < af->best_sharpness * 0.30f)) {
+			af->escalated = false;
+		}
 		say("focus: the lens at %u after %u moves (sharpness %.3f)", af->at, af->steps, sharpness);
 		return;
 	}
@@ -1689,25 +2059,99 @@ same_shape(const struct darwin_camera_frame *f, const struct darwin_camera_frame
  */
 static bool kernel_fault;
 
-static void *
-worker(void *context)
+/*
+ * Single shared hardware frame pump for /dev/darwin-camera.
+ *
+ * Qualcomm's IFE-lite RDI0 streams one physical CSI sensor at a time, while D431's Back Triple Camera
+ * activates up to 3 logical streams (PortTypeBack, PortTypeBackSuperWide, PortTypeBackTelephoto) in a
+ * FigCaptureSynchronizedStreamsGroup. A single worker thread reads /dev/darwin-camera and delivers
+ * frames to whichever logical stream is currently selected as `hw_active_stream' (by the sync group's
+ * PrimaryStreamConfiguration/ActiveStreams, or by single-camera stream_begin).
+ *
+ * Lock hierarchy (deadlock-free):
+ *   hw_lock -> active_lock (leaf, never held across pthread_join or I/O)
+ *   hw_worker NEVER acquires hw_lock; it only takes active_lock briefly to snapshot hw_active_stream.
+ *   device_finalize joins hw_worker BEFORE releasing d->streams so every stream in all_streams[] stays
+ *   alive for the entire lifetime of hw_worker.
+ */
+static CMBaseObjectRef all_streams[MAX_STREAMS];
+static int num_streams;
+static pthread_mutex_t hw_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t active_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t hw_thread;
+static bool hw_worker_started;
+static bool hw_running;
+static CMBaseObjectRef hw_active_stream;        /* unretained; owned by device->streams while hw_worker runs */
+static CMBaseObjectRef hw_sync_primary;         /* current PrimaryStream requested by sync group */
+
+/* Per-physical-sensor ISP/AF state saved across lens switches so AE/AWB/AF snap cleanly on return. */
+#define MAX_PHYS_SENSORS 8
+struct sensor_state {
+	bool            valid;
+	float           wb[3];
+	bool            wb_ready;
+	float           digital;
+	float           lux, cct;
+	uint32_t        exposure_lines, gain, frame_lines;
+	uint32_t        af_at;
+	bool            has_af;
+};
+
+static CMBaseObjectRef
+hw_get_active(void)
 {
-	CMBaseObjectRef o = context;
-	struct stream *s = stream_of(o);
+	CMBaseObjectRef o;
+
+	pthread_mutex_lock(&active_lock);
+	o = hw_active_stream;
+	if (o != NULL) {
+		CFRetain(o);
+	}
+	pthread_mutex_unlock(&active_lock);
+	return o;
+}
+
+static void
+hw_set_active(CMBaseObjectRef o)
+{
+	pthread_mutex_lock(&active_lock);
+	hw_active_stream = o;
+	pthread_mutex_unlock(&active_lock);
+}
+
+static void
+hw_mark_workers_done(void)
+{
+	/* Mirror worker termination to each stream's worker_done for fault/lifecycle observability. */
+	pthread_mutex_lock(&active_lock);
+	for (int i = 0; i < num_streams; i++) {
+		if (all_streams[i] != NULL) {
+			__atomic_store_n(&stream_of(all_streams[i])->worker_done, true, __ATOMIC_RELEASE);
+		}
+	}
+	pthread_mutex_unlock(&active_lock);
+}
+
+static void *
+hw_worker(void *context)
+{
+	(void)context;
 	struct darwin_camera_frame head;
 	struct isp isp;
 	struct isp_stats st;
+	struct sensor_state cache[MAX_PHYS_SENSORS];
 	uint8_t *buffer = NULL;
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u;
-	uint32_t switching_to = ~0u, pending_sensor = ~0u;
-	unsigned pending_frames = 0, switch_wait = 0;
-	uint64_t local_frames = 0;
-	bool switched = false;
+	uint32_t switching_to = ~0u;
+	unsigned switch_wait = 0;
+	unsigned macro_dwell = 0, macro_cooldown = 0;
+	unsigned last_macro_gen = __atomic_load_n(&macro_reset_gen, __ATOMIC_ACQUIRE);
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	int device = open(DARWIN_CAMERA_DEVICE, O_RDWR), failures = 0;
 
+	memset(cache, 0, sizeof(cache));
 	pthread_setname_np("darwin-camera");
 	/*
 	 * The frames' pump, at the interface's QoS: as a plain thread (timeshare 31) it was the first to go without a core when
@@ -1720,8 +2164,7 @@ worker(void *context)
 			__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
 		}
 		say("no %s (%s): no frames", DARWIN_CAMERA_DEVICE, strerror(errno));
-		/* (the next start takes this one back and makes a worker anew: not taken for one still running) */
-		__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
+		hw_mark_workers_done();
 		return NULL;
 	}
 	isp_init(&isp);
@@ -1730,14 +2173,20 @@ worker(void *context)
 	mach_timebase_info(&tb);
 	uint64_t t_read = 0, t_stats = 0, t_af = 0, t_out[OUTPUTS] = { 0 }, n_out[OUTPUTS] = { 0 }, t_wait = 0, window_start = 0, window_frames = 0;
 	uint64_t mark = mach_absolute_time();
-	unsigned trace_frames = 0;
-	uint64_t trace_from = 0, trace_cpu = 0, trace_busy = 0, trace_wall = 0;
-	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
+
+	while (__atomic_load_n(&hw_running, __ATOMIC_ACQUIRE) && failures < 5) {
+		CMBaseObjectRef active = hw_get_active();
+		struct stream *s = active != NULL ? stream_of(active) : NULL;
 		ssize_t n;
 
+		if (s == NULL) {
+			usleep(2000);
+			continue;
+		}
 		if (buffer == NULL) {
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
+				CFRelease(active);
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
 				if (n < 0 && errno == EIO) {
 					say("the kernel's camera has had a fault: no frames");
@@ -1746,55 +2195,53 @@ worker(void *context)
 				}
 				continue;
 			}
-			if (!is_stream_sensor(s, &head, head.sensor)) {
-				/* another stream's frames (the kernel's last sensor): changed, and the next ones belong to this stream */
-				if (!switched) {
-					struct darwin_camera_command c = { .command = DARWIN_CAMERA_SENSOR, .a = sensor_of(s->camera, &head), .b = ~0u };
+			uint32_t want = sensor_of(s->camera, &head);
 
-					switched = true;
-					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a, s->camera->name);
-					(void)write(device, &c, sizeof(c));
+			if (head.sensor != want) {
+				if (switching_to != want || ++switch_wait >= 30) {
+					struct darwin_camera_command sc = { .command = DARWIN_CAMERA_SENSOR, .a = want, .b = ~0u };
+
+					switching_to = want;
+					switch_wait = 0;
+					say("switching sensor %u -> %u (%s)", head.sensor, want, s->camera->name);
+					(void)write(device, &sc, sizeof(sc));
 				}
+				CFRelease(active);
 				continue;
 			}
-			/*
-			 * (a header that no buffer is to be sized from, or whose frame the ISP would read past the end of: anything
-			 * but RAW10, too small, or lines too short for their pixels -- any stride of at least the width was taken
-			 * here, where RAW10 takes five bytes for four pixels)
-			 */
+			switching_to = ~0u;
+			switch_wait = 0;
 			if (head.header_bytes < sizeof(head) || head.header_bytes > 4096 || !isp_frame_readable(&head) ||
 			    (uint64_t)head.stride * head.height > (64u << 20)) {
+				CFRelease(active);
 				failures++;
 				continue;
 			}
 			bytes = head.header_bytes + (size_t)head.stride * head.height;
 			buffer = malloc(bytes);
 			if (buffer == NULL) {
+				CFRelease(active);
 				say("no memory for a frame of %zu bytes", bytes);
 				break;
 			}
-			say("frames of %ux%u from the kernel (the %s)", head.width, head.height, s->camera->name);
+			say("frames of %ux%u from the kernel (sensor %u: %s)", head.width, head.height, head.sensor, s->camera->name);
+			CFRelease(active);
 			continue;
 		}
 		uint64_t r0 = mach_absolute_time();
 		n = read(device, buffer, bytes);
 		uint64_t r1 = mach_absolute_time();
-
 		const struct darwin_camera_frame *f = (const void *)buffer;
 
-		/*
-		 * (each frame the shape the buffer was sized for: a sensor or mode changed meanwhile -- another opener's
-		 * DARWIN_CAMERA_SENSOR -- would have the ISP read past the buffer's end. Back to the header, sized anew.
-		 * A smaller frame comes as a short read, its header whole: that is a change of shape too, not a failure --
-		 * five of them in a row ended the frames for good)
-		 */
 		if (n >= (ssize_t)sizeof(head) && !same_shape(f, &head)) {
 			say("the kernel's frames changed shape (%ux%u, camera %u): sized again", f->width, f->height, f->sensor);
 			free(buffer);
 			buffer = NULL;
+			CFRelease(active);
 			continue;
 		}
 		if (n != (ssize_t)bytes) {
+			CFRelease(active);
 			if (n < 0 && errno == EIO) {
 				say("the kernel's camera has had a fault: no more frames");
 				__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
@@ -1805,6 +2252,46 @@ worker(void *context)
 		}
 		failures = 0;
 
+		/* Re-check active stream after blocking read() in case PrimaryStream changed mid-frame. */
+		CFRelease(active);
+		active = hw_get_active();
+		s = active != NULL ? stream_of(active) : NULL;
+		if (s == NULL) {
+			continue;
+		}
+
+		uint32_t want_sensor = sensor_of(s->camera, f);
+		if (f->sensor != want_sensor) {
+			/* Save outgoing sensor ISP/AF state before switching physical sensor. */
+			if (f->sensor < MAX_PHYS_SENSORS && tuned_for == f->sensor) {
+				struct sensor_state *st_save = &cache[f->sensor];
+
+				st_save->valid = true;
+				memcpy(st_save->wb, isp.wb, sizeof(st_save->wb));
+				st_save->wb_ready = isp.wb_ready;
+				st_save->digital = isp.digital;
+				st_save->lux = lux;
+				st_save->cct = cct;
+				st_save->exposure_lines = f->exposure_lines;
+				st_save->gain = f->gain;
+				st_save->frame_lines = f->frame_lines;
+				st_save->has_af = f->focus != DARWIN_CAMERA_NO_FOCUS;
+				st_save->af_at = af.at;
+			}
+			if (switching_to != want_sensor || ++switch_wait >= 60) {
+				struct darwin_camera_command sc = { .command = DARWIN_CAMERA_SENSOR, .a = want_sensor, .b = ~0u };
+
+				say("primary stream %s: switching sensor %u -> %u", s->camera->name, f->sensor, want_sensor);
+				(void)write(device, &sc, sizeof(sc));
+				switching_to = want_sensor;
+				switch_wait = 0;
+			}
+			CFRelease(active);
+			continue;
+		}
+		switching_to = ~0u;
+		switch_wait = 0;
+
 		const uint8_t *raw = buffer + f->header_bytes;
 		struct darwin_camera_command c;
 
@@ -1812,88 +2299,204 @@ worker(void *context)
 		t_wait += r0 - mark;
 		t_read += r1 - r0;
 		if (f->sensor != tuned_for) {
+			uint32_t macro_sensor = back_macro_of(f);
+
 			tuned_for = f->sensor;
+			macro_dwell = 0;
 			load_tuning(&isp, f);
-			isp.wb_ready = false;
-			isp.wb[0] = isp.wb[1] = isp.wb[2] = 1;
-			isp.digital = 1.0f;
 			isp.asked_lines = 0;
 			isp.asked_gain = 0;
 			isp.asked_frame_lines = 0;
 			isp.asked = false;
 			isp.max_frame_lines = 0;
-			lux = -1;
-			cct = -1;
 			memset(&af, 0, sizeof(af));
-		}
-		uint32_t want_sensor = f->sensor;
-		float req_zoom = s->zoom_asked > 0 ? s->zoom_asked : s->zoom;
-		float isp_zoom = s->zoom;
+			if (f->sensor < MAX_PHYS_SENSORS && cache[f->sensor].valid) {
+				const struct sensor_state *saved = &cache[f->sensor];
 
-		back_zoom_plan(s, req_zoom, local_frames, f, &want_sensor, &isp_zoom);
-		if (switching_to != ~0u) {
-			if (f->sensor == switching_to || ++switch_wait >= 90) {
-				switching_to = ~0u;
-				switch_wait = 0;
-			}
-		} else if (want_sensor != f->sensor) {
-			if (want_sensor == pending_sensor) {
-				pending_frames++;
+				memcpy(isp.wb, saved->wb, sizeof(isp.wb));
+				isp.wb_ready = saved->wb_ready;
+				isp.digital = saved->digital > 0 ? saved->digital : 1.0f;
+				lux = saved->lux;
+				cct = saved->cct;
+				if (saved->exposure_lines > 0 && saved->gain > 0) {
+					struct darwin_camera_command ec = {
+						.command = DARWIN_CAMERA_EXPOSURE,
+						.a = saved->exposure_lines,
+						.b = saved->gain,
+						.c = saved->frame_lines,
+					};
+					(void)write(device, &ec, sizeof(ec));
+				}
+				if (saved->has_af && f->focus != DARWIN_CAMERA_NO_FOCUS && saved->af_at >= AF_NEAR && saved->af_at <= AF_FAR) {
+					uint32_t restore_at = saved->af_at;
+
+					/*
+					 * Avoid restoring an extreme boundary position across a lens/macro switch:
+					 *   - Entering Telemacro: start mid-range and run an immediate sweep;
+					 *   - Returning to Wide from past-infinity (<260) or macro close-up (>=480):
+					 *     start at indoor mid-far (300) and refocus immediately.
+					 */
+					if (macro_sensor != DARWIN_CAMERA_NONE && f->sensor == macro_sensor && restore_at <= MACRO_EXIT_BLUR_DAC) {
+						restore_at = 400;
+					} else if (f->sensor == f->darwin_back && (restore_at < 260 || restore_at >= MACRO_ENTER_BLUR_DAC)) {
+						restore_at = 300;
+						af.state = AF_STEADY;
+						af.now = true;
+					}
+					struct darwin_camera_command fc = { .command = DARWIN_CAMERA_FOCUS, .a = restore_at };
+
+					af.at = af.target = restore_at;
+					(void)write(device, &fc, sizeof(fc));
+				}
 			} else {
-				pending_sensor = want_sensor;
-				pending_frames = 1;
+				isp.wb_ready = false;
+				isp.wb[0] = isp.wb[1] = isp.wb[2] = 1;
+				isp.digital = 1.0f;
+				lux = -1;
+				cct = -1;
 			}
-			if (pending_frames >= 3) {
-				struct darwin_camera_command sc = { .command = DARWIN_CAMERA_SENSOR, .a = want_sensor, .b = ~0u };
-
-				say("zoom %.2fx (%.2fx): switching camera %u -> %u", req_zoom, req_zoom * 0.5f, f->sensor, want_sensor);
-				(void)write(device, &sc, sizeof(sc));
-				switching_to = want_sensor;
-				switch_wait = 0;
-				pending_sensor = ~0u;
-				pending_frames = 0;
+			/* Always sweep DW9800 on entering Telemacro so close-up focus locks immediately. */
+			if (macro_sensor != DARWIN_CAMERA_NONE && f->sensor == macro_sensor && f->focus != DARWIN_CAMERA_NO_FOCUS) {
+				af.state = AF_STEADY;
+				af.now = true;
+				af.sweep = true;
 			}
-		} else {
-			pending_sensor = ~0u;
-			pending_frames = 0;
 		}
+
 		isp_measure(&isp, f, raw, &st);
 		isp_awb(&isp, &st);
-		/*
-		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it
-		 * picks changes what the white balance sees, and the colour matrix makes every swing of it plain.
-		 */
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
-		isp.zoom = isp_zoom;
+		{
+			float eff_zoom = s->zoom;
+
+			if (__atomic_load_n(&sync_group_active, __ATOMIC_ACQUIRE) && s->zoom_asked > 0) {
+				if (s->camera->role == CAM_BACK_WIDE) {
+					eff_zoom = s->zoom_asked / 2.0f;
+				} else if (s->camera->role == CAM_BACK_ULTRA) {
+					eff_zoom = __atomic_load_n(&macro_routing_active, __ATOMIC_ACQUIRE) ?
+					    s->zoom_asked / 2.0f : s->zoom_asked;
+				} else if (s->camera->role == CAM_BACK_TELE) {
+					eff_zoom = s->zoom_asked / 3.8117f;
+				}
+			}
+			isp.zoom = eff_zoom < 1.0f ? 1.0f : eff_zoom > MAX_ZOOM ? (float)MAX_ZOOM : eff_zoom;
+		}
+		isp.exposure_bias = s->exposure_bias;
 		isp.turned = f->upside_down;
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
 		if (s->af_now) {
 			s->af_now = false;
-			/* (whatever it was doing: at once, from the next frame) */
 			af.state = AF_STEADY;
 			af.now = true;
 			af.sweep = true;
+			af.escalated = false;
 		}
 		uint64_t a0 = mach_absolute_time();
 		t_stats += a0 - r1;
-		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
+		/* Project AF ROI into the active digital-zoom crop so 2x-10x zoom focuses on what is on screen. */
+		{
+			float af_win[4];
+			float iz = isp.zoom > 1.0f ? isp.zoom : 1.0f;
+
+			for (int k = 0; k < 2; k++) {
+				float c0 = 0.5f + (s->af_window[k] - 0.5f) / iz;
+				float c1 = 0.5f + (s->af_window[k + 2] - 0.5f) / iz;
+
+				if (c1 - c0 < 0.06f) {
+					float mid = 0.5f * (c0 + c1);
+					c0 = mid - 0.03f;
+					c1 = mid + 0.03f;
+				}
+				if (c0 < 0.0f) { c1 -= c0; c0 = 0.0f; }
+				if (c1 > 1.0f) { c0 -= (c1 - 1.0f); c1 = 1.0f; }
+				af_win[k] = c0 < 0.0f ? 0.0f : c0;
+				af_win[k + 2] = c1 > 1.0f ? 1.0f : c1;
+			}
+			af_frame(device, &af, f, raw, af_win, s->af_locked);
+		}
 		t_af += mach_absolute_time() - a0;
+
+		/* Smart macro state machine: switch Wide -> Telemacro only on close-up focus, and back on distant focus. */
+		{
+			unsigned gen = __atomic_load_n(&macro_reset_gen, __ATOMIC_ACQUIRE);
+			uint32_t macro_sensor = back_macro_of(f);
+
+			if (gen != last_macro_gen) {
+				last_macro_gen = gen;
+				macro_dwell = 0;
+				macro_cooldown = 0;
+			}
+			if (macro_cooldown > 0) {
+				macro_cooldown--;
+			} else if (macro_sensor != DARWIN_CAMERA_NONE && f->focus != DARWIN_CAMERA_NO_FOCUS &&
+			    af.state == AF_WATCH && af.sharpness > 0) {
+				bool active_macro = __atomic_load_n(&macro_scene_active, __ATOMIC_ACQUIRE);
+
+				if (!active_macro && f->sensor == f->darwin_back) {
+					float near_peak = af.sharpness > af.sweep_near_sharp ? af.sharpness : af.sweep_near_sharp;
+					bool stop_rise = af.at >= MACRO_ENTER_STOP_DAC && af.level >= 15.0f &&
+					    af.sharpness >= MACRO_ENTER_STOP_SHARP &&
+					    (!af.sweep_done || near_peak > af.sweep_inf_sharp * 1.15f);
+					bool wants_macro = (af.at >= MACRO_ENTER_HIGH_DAC && af.sharpness >= MACRO_ENTER_MIN_SHARP) ||
+					    stop_rise ||
+					    (af.sweep_done && af.at >= MACRO_ENTER_BLUR_DAC &&
+					     af.level >= 15.0f && af.sweep_near_rising);
+
+					if (wants_macro) {
+						if (++macro_dwell >= MACRO_ENTER_FRAMES) {
+							__atomic_store_n(&macro_scene_active, true, __ATOMIC_RELEASE);
+							macro_dwell = 0;
+							macro_cooldown = MACRO_COOLDOWN_FRAMES;
+							say("macro: close-up detected (wide AF=%u, sharpness=%.3f, inf=%.4f, rise=%d) -> flower",
+							    af.at, af.sharpness, af.sweep_inf_sharp, af.sweep_near_rising ? 1 : 0);
+						}
+					} else {
+						macro_dwell = 0;
+					}
+				} else if (active_macro && f->sensor == macro_sensor) {
+					bool wants_wide = (af.at <= MACRO_EXIT_LOW_DAC) ||
+					    (af.at <= MACRO_EXIT_BLUR_DAC && af.sharpness < MACRO_EXIT_BLUR_SHARP) ||
+					    (af.sweep_done && af.sharpness < MACRO_EXIT_FLAT_SHARP);
+
+					if (wants_wide) {
+						if (++macro_dwell >= MACRO_EXIT_FRAMES) {
+							__atomic_store_n(&macro_scene_active, false, __ATOMIC_RELEASE);
+							macro_dwell = 0;
+							macro_cooldown = MACRO_COOLDOWN_FRAMES;
+							say("macro: distant scene detected (telemacro AF=%u, sharpness=%.3f, sweep=%d) -> Wide",
+							    af.at, af.sharpness, af.sweep_done ? 1 : 0);
+						}
+					} else {
+						macro_dwell = 0;
+					}
+				} else if (active_macro && f->sensor == f->darwin_back) {
+					/* User tapped yellow flower OFF: keep slashed flower until phone pulls away to normal focus. */
+					if (af.at <= MACRO_WIDE_CLEAR_DAC && af.sharpness >= MACRO_WIDE_CLEAR_SHARP) {
+						if (++macro_dwell >= MACRO_EXIT_FRAMES) {
+							__atomic_store_n(&macro_scene_active, false, __ATOMIC_RELEASE);
+							macro_dwell = 0;
+							macro_cooldown = MACRO_COOLDOWN_FRAMES;
+							say("macro: pulled away on Wide (AF=%u, sharpness=%.3f) -> clear flower",
+							    af.at, af.sharpness);
+						}
+					} else {
+						macro_dwell = 0;
+					}
+				} else {
+					macro_dwell = 0;
+				}
+			} else {
+				macro_dwell = 0;
+			}
+		}
 		s->frames++;
-		local_frames++;
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, s);
 
-		/*
-		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
-		 * to multiStreamCameraSourceNode_sendBufferToBufferServicingThread, which reaches into the
-		 * source node's innards: called before the graph is started (or after it has been torn down)
-		 * it walks a pointer that is not there yet and mediaserverd dies of SIGSEGV. The frames
-		 * before that are read and thrown away, which is also what settles the exposure.
-		 */
 		if (metadata != NULL) {
 			pthread_mutex_lock(&s->metadata_lock);
 			if (s->metadata != NULL) {
@@ -1903,28 +2506,31 @@ worker(void *context)
 			pthread_mutex_unlock(&s->metadata_lock);
 		}
 		pthread_mutex_lock(&s->lock);
-		uint64_t d_first = mach_absolute_time();
 		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
-
-			/*
-			 * The scalers' outputs are the moving picture and are given every frame. The still image
-			 * output is the whole sensor (4032x3024) and is the photograph: a frame goes to it only
-			 * when the graph has asked for one, which is not something to make thirty times a second.
-			 */
 			bool still = strcmp(out->name, "StillImage") == 0;
 
 			if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0)) {
 				continue;
 			}
-			if (still && s->stills_wanted == 0) {
-				continue;
+			if (still) {
+				if (s->stills_wanted == 0) {
+					s->still_af_wait = 0;
+					continue;
+				}
+				/* Hold shutter briefly (up to 12 frames ~0.4 s) if contrast AF is mid-search. */
+				bool af_busy = f->focus != DARWIN_CAMERA_NO_FOCUS &&
+				    (af.state == AF_CLIMB || af.state == AF_SWEEP || af.state == AF_FINE_SEARCH || af.state == AF_SETTLE);
+				if (af_busy && s->still_af_wait < 12) {
+					s->still_af_wait++;
+					continue;
+				}
+				s->still_af_wait = 0;
 			}
 			uint64_t d0 = mach_absolute_time();
 			if (still && still_queue(s, out, &isp, f, raw, metadata)) {
-				say("a photograph queued");
+				say("a photograph queued (%s, sensor %ux%u)", s->camera->name, f->width, f->height);
 			} else if (still) {
-				/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
 				if (deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE)) {
 					say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&s->stills_given, 1,
 					    __ATOMIC_RELAXED));
@@ -1938,8 +2544,6 @@ worker(void *context)
 			n_out[i]++;
 			if (still) {
 				s->stills_wanted--;
-				trace_frames = 90;
-				trace_from = mach_absolute_time();
 			}
 		}
 		pthread_mutex_unlock(&s->lock);
@@ -1947,17 +2551,6 @@ worker(void *context)
 			CFRelease(metadata);
 		}
 		mark = mach_absolute_time();
-		/* (after a photograph, each frame said: where the next seconds' time goes) */
-		if (trace_frames > 0) {
-			double k1 = (double)tb.numer / tb.denom / 1e6;
-
-			trace_frames--;
-			say("after the photograph: frame %llu at %.1f ms: read %.1f, statistics and focus %.1f, pictures %.1f (processor %.1f, "
-			    "%.1f cores)", (unsigned long long)f->sequence, (double)(mark - trace_from) * k1, (double)(r1 - r0) * k1,
-			    (double)(d_first - r1) * k1, (double)(mark - d_first) * k1, (double)(render_cpu_ns - trace_cpu) / 1e6,
-			    render_wall - trace_wall ? (double)(render_busy - trace_busy) / (render_wall - trace_wall) : 0.0);
-		}
-		trace_cpu = render_cpu_ns, trace_busy = render_busy, trace_wall = render_wall;
 		if (++window_frames == 60) {
 			double span = (double)(mark - window_start) * tb.numer / tb.denom / 1e9, k = (double)tb.numer / tb.denom / 1e6 / 60;
 
@@ -1975,40 +2568,39 @@ worker(void *context)
 			for (int i = 0; i < OUTPUTS; i++) t_out[i] = n_out[i] = 0;
 		}
 		if (s->frames == 1 || s->frames % 300 == 0) {
-			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; white balance R %.2f "
-			    "B %.2f, lux index %.0f, about %.0f K", f->sequence, f->exposure_lines * (double)f->line_ns / 1e6,
-			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
+			say("%s frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, zoom %.2fx (asked %.2fx), green %.0f above black; WB R %.2f "
+			    "B %.2f, lux %.0f, %.0f K", s->camera->name, (unsigned long long)f->sequence,
+			    f->exposure_lines * (double)f->line_ns / 1e6, (double)f->gain / f->gain_unity, isp.digital,
+			    isp.zoom, s->zoom_asked, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
 		}
+		CFRelease(active);
 	}
 	free(buffer);
 	close(device);
 	if (isp.tuning != NULL) {
-		/* (isp_load_tuning()'s: else a start of the camera's -- a turn to the other one -- leaves a tuning behind each time) */
 		free(isp.tuning->file);
 		free(isp.tuning);
 	}
-	say("the frames stopped (%llu)", s->frames);
-	/* (ended by itself -- faults, reads that kept failing -- or asked to: either way ended, so a start starts it again) */
-	__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&macro_scene_active, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&macro_routing_active, false, __ATOMIC_RELEASE);
+	say("the frames stopped");
+	hw_mark_workers_done();
 	return NULL;
 }
 
-/*
- * Reading frames from the kernel and giving them to the graph are two things: the first begins when
- * the capture graph reserves the stream (`graph` false, from the device's RequestStreams: the sensor
- * takes a moment to settle and the exposure longer), the second only when the graph starts the
- * stream itself (`graph` true, the FigCaptureStream start method).
- */
-static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
-/*
- * The starts and stops of both streams, one at a time, each whole: they come from the capture graph's threads,
- * the device's RequestStreams and the streams' finalizing, and a start stops the other stream's frames. Two at
- * once, each reading "running" before the other had written it, could make two workers of a stream (one of them
- * never joined, reading frames into a stream freed under it) or join one twice. The workers never take it: a stop
- * waits for its worker with it held. Also all_streams[] is changed only under it.
- */
-static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
-static void stream_stop_locked(CMBaseObjectRef o);
+static void
+hw_stop_locked(void)
+{
+	__atomic_store_n(&hw_running, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&sync_group_active, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&macro_scene_active, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&macro_routing_active, false, __ATOMIC_RELEASE);
+	hw_set_active(NULL);
+	if (hw_worker_started) {
+		pthread_join(hw_thread, NULL);
+		hw_worker_started = false;
+	}
+}
 
 static OSStatus
 stream_begin(CMBaseObjectRef o, bool graph)
@@ -2016,56 +2608,74 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	struct stream *s = stream_of(o);
 	OSStatus status = 0;
 
-	pthread_mutex_lock(&run_lock);
-	if (graph) {
-		pthread_mutex_lock(&s->lock);
-		s->graph_running = true;
-		pthread_mutex_unlock(&s->lock);
-		say("stream: the graph starts the stream (format %d)", s->format_index);
-	}
-	if (s->worker_started && !__atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE)) {
-		pthread_mutex_unlock(&run_lock);
-		return 0;               /* (its frames are coming) */
-	}
+	pthread_mutex_lock(&hw_lock);
 	if (__atomic_load_n(&kernel_fault, __ATOMIC_ACQUIRE)) {
 		static bool said;
 
-		if (s->worker_started) {
-			pthread_join(s->worker, NULL);
-			s->worker_started = false;
+		if (hw_worker_started) {
+			hw_stop_locked();
 		}
 		if (!said) {
 			said = true;
 			say("stream: the kernel's camera has had a fault: no frames for the rest of the run");
 		}
-		pthread_mutex_unlock(&run_lock);
+		pthread_mutex_unlock(&hw_lock);
 		return ERR_NOT_AVAILABLE;
 	}
-	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
-	for (int i = 0; i < 2; i++) {
-		struct stream *other = all_streams[i] != NULL && all_streams[i] != o ? stream_of(all_streams[i]) : NULL;
+	s->wanted = true;
+	if (graph) {
+		pthread_mutex_lock(&s->lock);
+		s->graph_running = true;
+		pthread_mutex_unlock(&s->lock);
+		say("stream: the graph starts %s (format %d)", s->camera->name, s->format_index);
+	}
 
-		if (other != NULL && other->worker_started && !__atomic_load_n(&other->worker_done, __ATOMIC_ACQUIRE)) {
-			say("stream: the %s's frames stop for the %s's", other->camera->name, s->camera->name);
-			stream_stop_locked(all_streams[i]);
+	/*
+	 * Choose which stream owns the single physical IFE pipeline:
+	 *   - Front camera (outside back sync group) always takes ownership immediately.
+	 *   - Back sync streams respect hw_sync_primary so starting secondary slave streams
+	 *     in Back Triple Camera does not yank the hardware away from the primary wide lens.
+	 */
+	pthread_mutex_lock(&active_lock);
+	CMBaseObjectRef cur = hw_active_stream;
+	struct stream *cur_s = cur != NULL ? stream_of(cur) : NULL;
+	bool cur_valid = cur_s != NULL && cur_s->wanted;
+	if (!is_back_sync_stream(s)) {
+		hw_active_stream = o;
+	} else if (!cur_valid || !is_back_sync_stream(cur_s)) {
+		if (hw_sync_primary != NULL && stream_of(hw_sync_primary)->wanted) {
+			hw_active_stream = hw_sync_primary;
+		} else {
+			hw_active_stream = o;
+		}
+	} else if (o == hw_sync_primary) {
+		hw_active_stream = o;
+	}
+	pthread_mutex_unlock(&active_lock);
+
+	if (hw_worker_started && !__atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_unlock(&hw_lock);
+		return 0;
+	}
+	if (hw_worker_started) {
+		pthread_join(hw_thread, NULL);
+		hw_worker_started = false;
+	}
+	for (int i = 0; i < num_streams; i++) {
+		if (all_streams[i] != NULL) {
+			__atomic_store_n(&stream_of(all_streams[i])->worker_done, false, __ATOMIC_RELEASE);
 		}
 	}
-	if (s->worker_started) {
-		/* (a worker that ended by itself: taken back before the next is made) */
-		pthread_join(s->worker, NULL);
-		s->worker_started = false;
-	}
-	__atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
-	__atomic_store_n(&s->worker_done, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&hw_running, true, __ATOMIC_RELEASE);
 	s->frames = 0;
-	say("stream: frames begin (format %d)", s->format_index);
-	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
-		__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
+	say("stream: frames begin (%s, format %d)", s->camera->name, s->format_index);
+	if (pthread_create(&hw_thread, NULL, hw_worker, NULL) != 0) {
+		__atomic_store_n(&hw_running, false, __ATOMIC_RELEASE);
 		status = ERR_UNSUPPORTED;
 	} else {
-		s->worker_started = true;
+		hw_worker_started = true;
 	}
-	pthread_mutex_unlock(&run_lock);
+	pthread_mutex_unlock(&hw_lock);
 	return status;
 }
 
@@ -2075,37 +2685,73 @@ stream_start(CMBaseObjectRef o)
 	return stream_begin(o, true);
 }
 
-/* a stop, with run_lock held (by a stop, or by a start stopping the other stream's frames) */
 static void
 stream_stop_locked(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
+	bool was_graph = s->graph_running;
 
-	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
-	    (unsigned long long)s->out[0].delivered);
+	if (s->wanted || was_graph) {
+		say("stream: stop %s (%llu frames, %llu pictures given)", s->camera->name, (unsigned long long)s->frames,
+		    (unsigned long long)s->out[0].delivered);
+	}
 	/* (a photograph still being made gets its buffer and handler as it was asked for, at most five seconds' wait) */
 	for (int waited = 0; __atomic_load_n(&s->stills_pending, __ATOMIC_ACQUIRE) != 0 && waited < 5000; waited++) {
 		usleep(1000);
 	}
 	pthread_mutex_lock(&s->lock);
 	s->graph_running = false;
+	s->stills_wanted = 0;
+	s->still_af_wait = 0;
 	for (int i = 0; i < OUTPUTS; i++) {
 		let_go(&s->out[i]);
 	}
 	pthread_mutex_unlock(&s->lock);
-	__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
-	if (s->worker_started) {
-		pthread_join(s->worker, NULL);
-		s->worker_started = false;
+	s->wanted = false;
+
+	/* Pick another running stream, or stop the shared hardware pump if no active stream remains. */
+	CMBaseObjectRef next = NULL;
+	bool any_graph = false;
+	for (int i = 0; i < num_streams; i++) {
+		CMBaseObjectRef cand = all_streams[i];
+
+		if (cand == NULL || cand == o) {
+			continue;
+		}
+		if (stream_of(cand)->graph_running) {
+			any_graph = true;
+			if (cand == hw_sync_primary || next == NULL) {
+				next = cand;
+			}
+		} else if (!was_graph && stream_of(cand)->wanted && next == NULL) {
+			next = cand;
+		}
+	}
+	if (was_graph && !any_graph) {
+		/* Session stopped: clear leftover RequestStreams reservations and power down the sensor. */
+		for (int i = 0; i < num_streams; i++) {
+			if (all_streams[i] != NULL) {
+				stream_of(all_streams[i])->wanted = false;
+			}
+		}
+		hw_stop_locked();
+	} else if (next != NULL) {
+		pthread_mutex_lock(&active_lock);
+		if (hw_active_stream == o) {
+			hw_active_stream = next;
+		}
+		pthread_mutex_unlock(&active_lock);
+	} else {
+		hw_stop_locked();
 	}
 }
 
 static OSStatus
 stream_stop(CMBaseObjectRef o)
 {
-	pthread_mutex_lock(&run_lock);
+	pthread_mutex_lock(&hw_lock);
 	stream_stop_locked(o);
-	pthread_mutex_unlock(&run_lock);
+	pthread_mutex_unlock(&hw_lock);
 	return 0;
 }
 
@@ -2178,15 +2824,17 @@ stream_finalize(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
 
-	/* (stopped and out of the streams' list in one go: the other stream's next start would look at it after it is freed) */
-	pthread_mutex_lock(&run_lock);
+	pthread_mutex_lock(&hw_lock);
 	stream_stop_locked(o);
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < MAX_STREAMS; i++) {
 		if (all_streams[i] == o) {
 			all_streams[i] = NULL;
 		}
 	}
-	pthread_mutex_unlock(&run_lock);
+	if (hw_sync_primary == o) {
+		hw_sync_primary = NULL;
+	}
+	pthread_mutex_unlock(&hw_lock);
 	for (int i = 0; i < OUTPUTS; i++) {
 		if (s->out[i].config) {
 			CFRelease(s->out[i].config);
@@ -2215,8 +2863,9 @@ stream_finalize(CMBaseObjectRef o)
 static CFStringRef
 stream_description(CMBaseObjectRef o)
 {
-	(void)o;
-	return CFRetain(CFSTR("<DarwinCaptureStream: the wide camera>"));
+	struct stream *s = stream_of(o);
+
+	return CFStringCreateWithFormat(NULL, NULL, CFSTR("<DarwinCaptureStream: %s>"), s->camera->name);
 }
 
 static const struct base_class stream_base = {
@@ -2268,10 +2917,324 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	return o;
 }
 
+/* ---- FigCaptureSynchronizedStreamsGroup (D431 Back Triple Camera) ------------------------------------ */
+
+struct sync_group {
+	CFArrayRef      streams;                /* [wide, ultra, tele] (retained) */
+	CMBaseObjectRef sync_primary;           /* synchronization primary stream (kept alive by streams) */
+	CFArrayRef      active_streams;         /* last ActiveStreams array (retained) */
+	CMBaseObjectRef primary_stream;         /* last PrimaryStream selected (unretained, in streams) */
+	CFDictionaryRef base_zoom_factors;      /* BaseZoomFactorsByPortType (retained) */
+	CFDictionaryRef extrinsics;             /* Extrinsics: { portA: { portB: 48-byte 3x4 identity } } */
+	CFDictionaryRef supported;
+	pthread_mutex_t lock;
+};
+
+static bool
+sync_group_has_stream(const struct sync_group *g, CMBaseObjectRef st)
+{
+	if (g == NULL || g->streams == NULL || st == NULL) {
+		return false;
+	}
+	CFIndex n = CFArrayGetCount(g->streams);
+	for (CFIndex i = 0; i < n; i++) {
+		if ((CMBaseObjectRef)CFArrayGetValueAtIndex(g->streams, i) == st) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static OSStatus
+sync_group_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
+{
+	struct sync_group *g = derived_storage(o);
+	CFTypeRef value = NULL;
+
+	(void)allocator;
+	if (key_is(key, "SupportedPropertiesDictionary")) {
+		value = CFRetain(g->supported);
+	} else if (key_is(key, "SupportedStreams")) {
+		value = CFRetain(g->streams);
+	} else if (key_is(key, "SynchronizationPrimaryStream")) {
+		pthread_mutex_lock(&g->lock);
+		value = CFRetain(g->sync_primary);
+		pthread_mutex_unlock(&g->lock);
+	} else if (key_is(key, "ActiveStreams")) {
+		pthread_mutex_lock(&g->lock);
+		value = CFRetain(g->active_streams != NULL ? g->active_streams : g->streams);
+		pthread_mutex_unlock(&g->lock);
+	} else if (key_is(key, "PrimaryStreamConfiguration")) {
+		CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
+
+		pthread_mutex_lock(&g->lock);
+		CMBaseObjectRef p = g->primary_stream != NULL ? g->primary_stream : g->sync_primary;
+		pthread_mutex_unlock(&g->lock);
+		if (p != NULL) {
+			put(d, "PrimaryStream", CFRetain(p));
+		}
+		value = d;
+	} else if (key_is(key, "PrimaryStreamConfigurationSupportedKeys")) {
+		/* Required by BWFigVideoCaptureSynchronizedStreamsGroup initWithSynchronizedStreamsGroup:... */
+		const void *keys[] = {
+			CFSTR("PrimaryStream"),
+			CFSTR("SecondaryStreamConfigurationByPortType"),
+			CFSTR("AutoFocusControlStream"),
+			CFSTR("AutoExposureControlStream"),
+			CFSTR("AutoWhiteBalanceControlStream"),
+		};
+		value = CFArrayCreate(NULL, keys, 5, &kCFTypeArrayCallBacks);
+	} else if (key_is(key, "BaseZoomFactorsByPortType")) {
+		/* Required by BWFigVideoCaptureSynchronizedStreamsGroup initWithSynchronizedStreamsGroup:... */
+		pthread_mutex_lock(&g->lock);
+		value = CFRetain(g->base_zoom_factors);
+		pthread_mutex_unlock(&g->lock);
+	} else if (key_is(key, "Extrinsics")) {
+		/*
+		 * Required by BWFigVideoCaptureSynchronizedStreamsGroup init when streams do not expose
+		 * per-stream CameraViewMatrix: reads 48-byte (3x4 float) rigid-transform matrices indexed
+		 * by [portA][portB]. Without this key, getProperty:@"Extrinsics" returns -12783 and aborts
+		 * BWFigVideoCaptureSynchronizedStreamsGroup init for all back streams (triple and single).
+		 */
+		value = CFRetain(g->extrinsics);
+	} else {
+		say_once("sync_group: no answer for", key, NULL);
+		return ERR_NOT_AVAILABLE;
+	}
+	*(CFTypeRef *)out = value;
+	return 0;
+}
+
+static OSStatus
+sync_group_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+{
+	struct sync_group *g = derived_storage(o);
+
+	if (key_is(key, "SynchronizationPrimaryStream")) {
+		CMBaseObjectRef st = (CMBaseObjectRef)value;
+
+		if (st != NULL && sync_group_has_stream(g, st)) {
+			pthread_mutex_lock(&g->lock);
+			g->sync_primary = st;
+			pthread_mutex_unlock(&g->lock);
+		}
+		return 0;
+	}
+	if (key_is(key, "BaseZoomFactorsByPortType")) {
+		if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+			pthread_mutex_lock(&g->lock);
+			if (g->base_zoom_factors != NULL) {
+				CFRelease(g->base_zoom_factors);
+			}
+			g->base_zoom_factors = CFRetain(value);
+			pthread_mutex_unlock(&g->lock);
+		}
+		return 0;
+	}
+
+	if (key_is(key, "ActiveStreams")) {
+		if (value == NULL || CFGetTypeID(value) != CFArrayGetTypeID()) {
+			return 0;
+		}
+		CMBaseObjectRef target = NULL;
+
+		pthread_mutex_lock(&g->lock);
+		if (g->active_streams != NULL) {
+			CFRelease(g->active_streams);
+		}
+		g->active_streams = CFRetain(value);
+		CFIndex n = CFArrayGetCount(value);
+		if (n == 1) {
+			CMBaseObjectRef only = (CMBaseObjectRef)CFArrayGetValueAtIndex(value, 0);
+
+			if (sync_group_has_stream(g, only)) {
+				target = only;
+			}
+		} else if (n > 1) {
+			/* Keep current primary_stream if still active, else prefer sync_primary (wide), else [0]. */
+			for (CFIndex i = 0; i < n; i++) {
+				CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(value, i);
+
+				if (st == g->primary_stream) {
+					target = st;
+					break;
+				}
+				if (st == g->sync_primary && target == NULL) {
+					target = st;
+				}
+			}
+			if (target == NULL) {
+				CMBaseObjectRef first = (CMBaseObjectRef)CFArrayGetValueAtIndex(value, 0);
+
+				if (sync_group_has_stream(g, first)) {
+					target = first;
+				}
+			}
+		}
+		pthread_mutex_unlock(&g->lock);
+		if (target != NULL) {
+			__atomic_store_n(&sync_group_active, n > 1, __ATOMIC_RELEASE);
+			pthread_mutex_lock(&hw_lock);
+			hw_sync_primary = target;
+			pthread_mutex_lock(&active_lock);
+			if (hw_active_stream == NULL || is_back_sync_stream(stream_of(hw_active_stream))) {
+				hw_active_stream = target;
+			}
+			pthread_mutex_unlock(&active_lock);
+			pthread_mutex_unlock(&hw_lock);
+		}
+		return 0;
+	}
+	if (key_is(key, "PrimaryStreamConfiguration")) {
+		if (value == NULL || CFGetTypeID(value) != CFDictionaryGetTypeID()) {
+			return 0;
+		}
+		CMBaseObjectRef prim = (CMBaseObjectRef)CFDictionaryGetValue(value, CFSTR("PrimaryStream"));
+
+		if (prim != NULL && sync_group_has_stream(g, prim)) {
+			bool changed = false, multi = true;
+
+			pthread_mutex_lock(&g->lock);
+			if (g->active_streams != NULL && CFArrayGetCount(g->active_streams) <= 1) {
+				multi = false;
+			}
+			if (g->primary_stream != prim) {
+				g->primary_stream = prim;
+				changed = true;
+			}
+			pthread_mutex_unlock(&g->lock);
+			__atomic_store_n(&sync_group_active, multi, __ATOMIC_RELEASE);
+			pthread_mutex_lock(&hw_lock);
+			hw_sync_primary = prim;
+			pthread_mutex_lock(&active_lock);
+			if (stream_of(prim)->camera->role != CAM_BACK_ULTRA) {
+				/* Clear macro routing atomically with stream switch so Telemacro -> Wide hops 3 -> 0 directly. */
+				__atomic_store_n(&macro_routing_active, false, __ATOMIC_RELEASE);
+			}
+			if (hw_active_stream == NULL || is_back_sync_stream(stream_of(hw_active_stream))) {
+				hw_active_stream = prim;
+			}
+			pthread_mutex_unlock(&active_lock);
+			pthread_mutex_unlock(&hw_lock);
+			if (changed) {
+				say("sync_group: primary stream -> %s", stream_of(prim)->camera->name);
+			}
+		}
+		return 0;
+	}
+	say_once("sync_group: set (not used)", key, value);
+	return 0;
+}
+
+static OSStatus
+sync_group_invalidate(CMBaseObjectRef o)
+{
+	(void)o;
+	return 0;
+}
+
+static void
+sync_group_finalize(CMBaseObjectRef o)
+{
+	struct sync_group *g = derived_storage(o);
+
+	if (g->active_streams) {
+		CFRelease(g->active_streams);
+	}
+	if (g->base_zoom_factors) {
+		CFRelease(g->base_zoom_factors);
+	}
+	if (g->extrinsics) {
+		CFRelease(g->extrinsics);
+	}
+	if (g->streams) {
+		CFRelease(g->streams);
+	}
+	if (g->supported) {
+		CFRelease(g->supported);
+	}
+}
+
+static CFStringRef
+sync_group_description(CMBaseObjectRef o)
+{
+	(void)o;
+	return CFRetain(CFSTR("<DarwinSynchronizedStreamsGroup: back triple>"));
+}
+
+static const struct base_class sync_group_base = {
+	1, sizeof(struct sync_group), NULL, sync_group_invalidate, sync_group_finalize, sync_group_description,
+	sync_group_copy_property, sync_group_set_property, NULL, NULL, NULL
+};
+static const struct sync_group_class sync_group_derived = { 1 };
+static const struct vtable sync_group_vtable = { NULL, &sync_group_base, &sync_group_derived };
+
+static CMBaseObjectRef
+sync_group_create(CFAllocatorRef allocator, const CMBaseObjectRef *streams, CFIndex count)
+{
+	CMBaseObjectRef o = NULL;
+	struct sync_group *g;
+
+	if (sync_group_class_id == NULL || count < 2) {
+		return NULL;
+	}
+	if (derived_create(allocator, &sync_group_vtable, sync_group_class_id(), &o) != 0 || o == NULL) {
+		say("the synchronized streams group cannot be made");
+		return NULL;
+	}
+	g = derived_storage(o);
+	memset(g, 0, sizeof(*g));
+	pthread_mutex_init(&g->lock, NULL);
+	g->streams = CFArrayCreate(NULL, (const void **)streams, count, &kCFTypeArrayCallBacks);
+	g->sync_primary = streams[0];
+	g->primary_stream = streams[0];
+	/* Native D431 Back Triple base zoom factors (matching AVCaptureSession.plist overrides). */
+	{
+		CFMutableDictionaryRef bzf = (CFMutableDictionaryRef)new_dict();
+		CFNumberRef z_sw = number_f(1.0);
+		CFNumberRef z_w = number_f(1.929);
+		CFNumberRef z_t = number_f(3.811704);
+
+		CFDictionarySetValue(bzf, port_super_wide, z_sw);
+		CFDictionarySetValue(bzf, port_back, z_w);
+		CFDictionarySetValue(bzf, port_telephoto, z_t);
+		CFRelease(z_sw);
+		CFRelease(z_w);
+		CFRelease(z_t);
+		g->base_zoom_factors = bzf;
+	}
+	/* 3x4 row-major identity rigid transform (48 bytes = 12 floats) for every back port pair. */
+	{
+		static const float identity_3x4[12] = {
+			1.0f, 0.0f, 0.0f, 0.0f,
+			0.0f, 1.0f, 0.0f, 0.0f,
+			0.0f, 0.0f, 1.0f, 0.0f,
+		};
+		CFDataRef id_mat = CFDataCreate(NULL, (const UInt8 *)identity_3x4, sizeof(identity_3x4));
+		CFStringRef back_ports[3] = { port_back, port_super_wide, port_telephoto };
+		CFMutableDictionaryRef ext = (CFMutableDictionaryRef)new_dict();
+
+		for (int i = 0; i < 3; i++) {
+			CFMutableDictionaryRef inner = (CFMutableDictionaryRef)new_dict();
+
+			for (int j = 0; j < 3; j++) {
+				CFDictionarySetValue(inner, back_ports[j], id_mat);
+			}
+			CFDictionarySetValue(ext, back_ports[i], inner);
+			CFRelease(inner);
+		}
+		CFRelease(id_mat);
+		g->extrinsics = ext;
+	}
+	g->supported = supported(sync_group_props, sizeof(sync_group_props) / sizeof(sync_group_props[0]));
+	return o;
+}
+
 /* ---- the device ------------------------------------------------------------------------------------- */
 
 struct device {
 	CFArrayRef      streams;
+	CFArrayRef      sync_groups;
 	CFDictionaryRef supported;
 };
 
@@ -2289,7 +3252,8 @@ device_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
 		value = CFRetain(d->supported);
 	} else if (key_is(key, "SupportedSynchronizedStreamsGroups")) {
-		value = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+		value = d->sync_groups != NULL ? CFRetain(d->sync_groups) :
+		    CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
 	} else if (key_is(key, "SupportedISPProcessionSessionTypes")) {
 		/*
 		 * (Apple's spelling.) iOS 26/27's -[BWFigCaptureDevice supportsISPProcessingSessionType:error:] asks,
@@ -2324,13 +3288,6 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 			say_once("device: the request's options", CFSTR("RequestStreams"), options);
 		}
 	}
-	/*
-	 * Requesting a stream is this device's cue to begin producing: mediaserverd's capture graph
-	 * configures the stream (it installs the PrimaryScaler PixelBufferHandler) and then reserves the
-	 * streams through here, but it never calls the FigCaptureStream start method, so start the stream's
-	 * frame worker from the reservation. stream_start is idempotent (it no-ops when already running),
-	 * and relinquish does not stop the worker, so the reservation thrash does not tear it down.
-	 */
 	if (streams != NULL) {
 		CFIndex n = CFArrayGetCount(streams);
 
@@ -2370,6 +3327,19 @@ device_finalize(CMBaseObjectRef o)
 {
 	struct device *d = derived_storage(o);
 
+	/* Join the shared hardware worker BEFORE releasing d->streams so stream objects outlive hw_worker. */
+	pthread_mutex_lock(&hw_lock);
+	hw_stop_locked();
+	hw_sync_primary = NULL;
+	for (int i = 0; i < MAX_STREAMS; i++) {
+		all_streams[i] = NULL;
+	}
+	num_streams = 0;
+	pthread_mutex_unlock(&hw_lock);
+
+	if (d->sync_groups) {
+		CFRelease(d->sync_groups);
+	}
 	if (d->streams) {
 		CFRelease(d->streams);
 	}
@@ -2382,7 +3352,7 @@ static CFStringRef
 device_description(CMBaseObjectRef o)
 {
 	(void)o;
-	return CFRetain(CFSTR("<DarwinCaptureDevice: the back camera>"));
+	return CFRetain(CFSTR("<DarwinCaptureDevice: D431 quad-stream>"));
 }
 
 static const struct base_class device_base = {
@@ -2399,8 +3369,10 @@ OSStatus
 darwin_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
 	static bool found, usable;
-	CMBaseObjectRef device = NULL, stream[2];
+	CMBaseObjectRef device = NULL, stream[MAX_STREAMS] = { NULL };
+	CMBaseObjectRef group = NULL;
 	struct device *d;
+	int n = 0;
 
 	(void)options;
 	if (!found) {
@@ -2410,6 +3382,31 @@ darwin_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if (!usable || out == NULL) {
 		return ERR_UNSUPPORTED;
 	}
+#ifdef DARWIN_IOS27
+	if (sync_group_class_id != NULL) {
+		CFStringRef ports[4] = { port_back, port_super_wide, port_telephoto, port_front };
+
+		for (int i = 0; i < 4; i++) {
+			if ((stream[i] = stream_create(allocator, &cameras[i], ports[i])) == NULL) {
+				for (int j = 0; j < i; j++) {
+					CFRelease(stream[j]);
+				}
+				return ERR_UNSUPPORTED;
+			}
+		}
+		n = 4;
+		group = sync_group_create(allocator, stream, 3);
+	} else {
+		if ((stream[0] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
+			return ERR_UNSUPPORTED;
+		}
+		if ((stream[1] = stream_create(allocator, &cameras[3], port_front)) == NULL) {
+			CFRelease(stream[0]);
+			return ERR_UNSUPPORTED;
+		}
+		n = 2;
+	}
+#else
 	if ((stream[0] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
 		return ERR_UNSUPPORTED;
 	}
@@ -2417,23 +3414,39 @@ darwin_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 		CFRelease(stream[0]);
 		return ERR_UNSUPPORTED;
 	}
+	n = 2;
+#endif
 	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
-		CFRelease(stream[0]);
-		CFRelease(stream[1]);
+		if (group != NULL) {
+			CFRelease(group);
+		}
+		for (int i = 0; i < n; i++) {
+			CFRelease(stream[i]);
+		}
 		say("the device cannot be made");
 		return ERR_UNSUPPORTED;
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, 2, &kCFTypeArrayCallBacks);
-	pthread_mutex_lock(&run_lock);
-	all_streams[0] = stream[0];             /* (kept by the device's array) */
-	all_streams[1] = stream[1];
-	pthread_mutex_unlock(&run_lock);
+	d->streams = CFArrayCreate(NULL, (const void **)stream, n, &kCFTypeArrayCallBacks);
+	if (group != NULL) {
+		d->sync_groups = CFArrayCreate(NULL, (const void **)&group, 1, &kCFTypeArrayCallBacks);
+		CFRelease(group);
+	} else {
+		d->sync_groups = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+	}
+	pthread_mutex_lock(&hw_lock);
+	for (int i = 0; i < MAX_STREAMS; i++) {
+		all_streams[i] = i < n ? stream[i] : NULL;
+	}
+	num_streams = n;
+	hw_sync_primary = stream[0];
+	pthread_mutex_unlock(&hw_lock);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
-	CFRelease(stream[0]);
-	CFRelease(stream[1]);
+	for (int i = 0; i < n; i++) {
+		CFRelease(stream[i]);
+	}
 	*out = device;
-	say("the device made: two streams, the back camera and the front one");
+	say("the device made: %d streams%s", n, n == 4 ? " (D431 wide/ultra/tele sync group + front)" : " (back + front)");
 	return 0;
 }

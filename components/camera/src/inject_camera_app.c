@@ -1,18 +1,29 @@
 /*
- * libdarwin-camapp.dylib: Camera.app's preview given a size (iOS 26/27; etc/inject.conf names Camera).
+ * libdarwin-camapp.dylib: Camera.app preview sublayer guard and native Auto-Macro capability enablement
+ * (iOS 26/27; etc/inject.conf names Camera).
  *
- * The preview is an AVSpatialOverCaptureVideoPreviewLayer whose one sublayer shows the session's image queue
- * (contents a CASlotProxy). AVFoundation sizes that sublayer from the over-capture geometry: the wide camera's
- * frame within the ultra wide's, from their base zoom factors -- and there is one camera here, whose camera
- * information has no base zoom factor (cameracaptured's preview stitcher reads it as 0 too). The size came out
- * 0x0 at the layer's centre (a layer dump on com.darwin.layers, logs/041316-run.log in hakios-sm7325): the frames
- * reached the image queue about 8 a second, cameracaptured and the window server did their work, and the preview
- * was black. A sublayer of the preview layer given an empty or NaN size takes the preview layer's bounds instead:
- * the picture fills the preview, as AVLayerVideoGravityResizeAspectFill would with one camera.
+ * 1. Preview sublayer bounds guard:
+ *    The preview is an AVSpatialOverCaptureVideoPreviewLayer whose one sublayer shows the session's image
+ *    queue (contents a CASlotProxy). AVFoundation can initially size that sublayer to 0x0 or NaN before
+ *    the first preview image-queue update arrives; falling back to the preview layer's bounds keeps the
+ *    viewfinder visible. Preview aspect ratio itself is handled system-wide inside cameracaptured
+ *    (libdarwin-capture.dylib) without per-app layer transform hacks.
+ *
+ * 2. Native Apple Auto-Macro (yellow flower CAMAutoMacroButton) & non-overcapture viewfinder layout:
+ *    D431 (iPhone 11 Pro Max) has AVGQDeviceSupportsSuperWideAutoMacro=0 in AVFCapture's device table
+ *    because the stock iPhone 11 Pro Max Ultra Wide lens was fixed-focus. On Xiaomi Mi 11 (venus),
+ *    cameracaptured's BWBravoStreamSelector grafts Apple's official SuperWide Auto-Macro state machine
+ *    onto the dedicated AF Telemacro lens (S5K5E9YX04 + DW9800). Enabling CAMCaptureCapabilities'
+ *    isSuperWideAutoMacroSupported / macroControlEnabledByDefault and including the Ultra Wide constituent
+ *    in AVCaptureFigVideoDevice's supportedFallbackPrimaryConstituentDevices unlocks Apple's stock yellow
+ *    flower Macro Control button (auto-pop on close-up, default ON, one-tap toggle OFF/ON) natively.
+ *    Returning NO from Spatial Over-Capture capability queries AND nil from -[CAMFullscreenViewfinder
+ *    _overCapturePreviewLayer] restores Apple's native non-overcapture viewfinder framing (414x552 exact
+ *    1.000x 4:3 in Photo, 414x736 native 16:9 in Video) so 4:3 preview is never over-cropped by 1.623x
+ *    into a full-screen 19.5:9 over-capture container.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <fcntl.h>
-#include <mach-o/dyld.h>
 #include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -24,7 +35,6 @@
 #include <unistd.h>
 
 typedef struct { double x, y, w, h; } rect;
-typedef struct { double a, b, c, d, tx, ty; } affine;
 
 static void
 say(const char *format, ...)
@@ -65,42 +75,6 @@ is_preview(id layer)
 	return false;
 }
 
-static void
-apply_aspect_transform(id sub, rect bounds)
-{
-	static int told;
-	SEL get_t = sel_registerName("affineTransform");
-	SEL set_t = sel_registerName("setAffineTransform:");
-	double sy;
-	affine cur, want;
-
-	if (!usable(bounds) || bounds.h <= 0) {
-		return;
-	}
-	/* Sensor buffer is 4:3 (3:4 once turned portrait), stretched into bounds (e.g. 414x896); squash Y to 3:4. */
-	sy = (bounds.w * 4.0 / 3.0) / bounds.h;
-	if (sy > 0.99 && sy < 1.01) {
-		return;
-	}
-	cur = ((affine (*)(id, SEL))objc_msgSend)(sub, get_t);
-	double sx = fabs(cur.a) > 0.05 ? cur.a : 1.0;
-	double sign_y = cur.d < 0 ? -1.0 : 1.0;
-	double want_d = sign_y * fabs(sx) * sy;
-
-	if (fabs(cur.d - want_d) < 0.001 && fabs(cur.a - sx) < 0.001) {
-		return;
-	}
-	want = cur;
-	want.a = sx;
-	want.d = want_d;
-	((void (*)(id, SEL, affine))objc_msgSend)(sub, set_t, want);
-	if (told < 6) {
-		told++;
-		say("darwin: Camera: the preview sublayer %p gets affineTransform a=%.4f d=%.4f->%.4f (%gx%g -> %gx%g)\n",
-		    sub, sx, cur.d, want_d, bounds.w, bounds.h, bounds.w, bounds.w * 4.0 / 3.0);
-	}
-}
-
 static bool
 fix(id self, rect *r, const char *what)
 {
@@ -125,7 +99,6 @@ fix(id self, rect *r, const char *what)
 		    r->x, r->y, r->w, r->h, bounds.w, bounds.h);
 	}
 	*r = bounds;
-	apply_aspect_transform(self, bounds);
 	return true;
 }
 
@@ -167,19 +140,16 @@ fix_sublayers(id self)
 		rect b = ((rect (*)(id, SEL))objc_msgSend)(sub, sel_registerName("bounds"));
 		struct { double x, y; } centre = { bounds.x + bounds.w / 2, bounds.y + bounds.h / 2 };
 
-		if (!usable(b)) {
-			if (told < 3) {
-				rect fr = ((rect (*)(id, SEL))objc_msgSend)(self, sel_registerName("frame"));
-
-				told++;
-				say("darwin: Camera: the preview's sublayer %s had bounds %g,%g %gx%g at layout (preview frame %g,%g %gx%g): "
-				    "the preview's %gx%g instead\n", object_getClassName(sub), b.x, b.y, b.w, b.h,
-				    fr.x, fr.y, fr.w, fr.h, bounds.w, bounds.h);
-			}
-			original_set_bounds(sub, sel_registerName("setBounds:"), (rect){ 0, 0, bounds.w, bounds.h });
-			((void (*)(id, SEL, typeof(centre)))objc_msgSend)(sub, sel_registerName("setPosition:"), centre);
+		if (usable(b)) {
+			continue;
 		}
-		apply_aspect_transform(sub, bounds);
+		if (told < 3) {
+			told++;
+			say("darwin: Camera: the preview's sublayer %s had bounds %g,%g %gx%g at layout: the preview's %gx%g instead\n",
+			    object_getClassName(sub), b.x, b.y, b.w, b.h, bounds.w, bounds.h);
+		}
+		original_set_bounds(sub, sel_registerName("setBounds:"), (rect){ 0, 0, bounds.w, bounds.h });
+		((void (*)(id, SEL, typeof(centre)))objc_msgSend)(sub, sel_registerName("setPosition:"), centre);
 	}
 }
 
@@ -258,157 +228,222 @@ hook_layout(void)
 	}
 }
 
-static double (*original_fmt_max_zoom)(id, SEL);
-static double (*original_dev_max_zoom)(id, SEL);
-static double (*original_cap_max_zoom)(id, SEL, long, long, long, long, bool);
-static double (*original_default_zoom)(id, SEL, id, long);
-static bool (*original_apply_continuous_zoom)(id, SEL, long, long, long, long, bool, id *, id *);
-static int camera_ui_hooked;
+/* ---- Native Apple Auto-Macro (yellow flower CAMAutoMacroButton) ----------------------------------- */
 
-static inline bool
-is_back_cam_device(long device)
+static BOOL
+macro_yes(__unused id self, __unused SEL sel)
 {
-	return device == 0 || (device >= 2 && device <= 7);
+	return YES;
 }
 
-static inline bool
-is_continuous_zoom_mode(long mode)
+static BOOL
+macro_no(__unused id self, __unused SEL sel)
 {
-	return mode == 0 || mode == 1 || mode == 2 || mode == 4;
+	return NO;
 }
 
-static double
-hooked_fmt_max_zoom(id self, SEL sel)
+static long
+overcapture_none(__unused id self, __unused SEL sel, __unused long mode, __unused long device)
 {
-	double z = original_fmt_max_zoom(self, sel);
-
-	/* Keep Back formats (video >= 3x, photo >= 5x) up to 30x (15x display with 0.5x base). */
-	return (z >= 2.9 && z < 30.0) ? 30.0 : z;
-}
-
-static double
-hooked_dev_max_zoom(id self, SEL sel)
-{
-	double z = original_dev_max_zoom(self, sel);
-	SEL pos_sel = sel_registerName("position");
-	long pos = ((bool (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), pos_sel)
-	    ? ((long (*)(id, SEL))objc_msgSend)(self, pos_sel) : 0;
-
-	return (pos == 1 && z < 30.0) ? 30.0 : z;
-}
-
-static double
-hooked_cap_max_zoom(id self, SEL sel, long mode, long device, long video_cfg, long stab, bool resolve)
-{
-	double z = original_cap_max_zoom(self, sel, mode, device, video_cfg, stab, resolve);
-
-	if (is_back_cam_device(device) && is_continuous_zoom_mode(mode) && z >= 2.9 && z < 30.0)
-		return 30.0;
-	return z;
+	return 0;
 }
 
 static id
-make_double_array(const double *vals, long n)
+overcapture_nil(__unused id self, __unused SEL sel)
 {
-	Class num_cls = objc_getClass("NSNumber");
-	Class arr_cls = objc_getClass("NSArray");
-	SEL num_sel = sel_registerName("numberWithDouble:");
-	SEL arr_sel = sel_registerName("arrayWithObjects:count:");
-	id objs[8];
-
-	if (num_cls == Nil || arr_cls == Nil || n <= 0 || n > 8)
-		return nil;
-	for (long i = 0; i < n; i++)
-		objs[i] = ((id (*)(Class, SEL, double))objc_msgSend)(num_cls, num_sel, vals[i]);
-	return ((id (*)(Class, SEL, const id *, long))objc_msgSend)(arr_cls, arr_sel, objs, n);
+	return nil;
 }
 
-static bool
-hooked_apply_continuous_zoom(id self, SEL sel, long mode, long device,
-    long video_cfg, long stab, bool multi_cam, id *out_zooms, id *out_displays)
+typedef void (*populate_fb_fn)(id, SEL);
+static populate_fb_fn original_populate_fallback;
+static Ivar ivar_sup_fallback, ivar_cur_fallback;
+
+static id
+array_with_object_if_missing(id existing, id obj)
 {
-	bool orig = original_apply_continuous_zoom(self, sel, mode, device,
-	    video_cfg, stab, multi_cam, out_zooms, out_displays);
+	SEL sel_contains = sel_registerName("containsObject:");
 
-	if (is_back_cam_device(device) && is_continuous_zoom_mode(mode)) {
-		static const double k_zooms[4] = { 1.0, 2.0, 6.4, 30.0 };
-		static const double k_disps[4] = { 0.5, 1.0, 3.2, 15.0 };
-		id z = make_double_array(k_zooms, 4);
-		id d = make_double_array(k_disps, 4);
+	if (existing != nil && ((BOOL (*)(id, SEL, id))objc_msgSend)(existing, sel_contains, obj)) {
+		return nil;     /* already present */
+	}
+	id mut;
 
-		if (z != nil && d != nil) {
-			if (out_zooms != NULL)
-				*out_zooms = z;
-			if (out_displays != NULL)
-				*out_displays = d;
-			return true;
+	if (existing != nil) {
+		mut = ((id (*)(id, SEL))objc_msgSend)(existing, sel_registerName("mutableCopy"));
+	} else {
+		Class mcls = objc_getClass("NSMutableArray");
+		mut = mcls != Nil ? ((id (*)(id, SEL))objc_msgSend)((id)mcls, sel_registerName("alloc")) : nil;
+		mut = mut != nil ? ((id (*)(id, SEL))objc_msgSend)(mut, sel_registerName("init")) : nil;
+	}
+	if (mut == nil) {
+		return nil;
+	}
+	((void (*)(id, SEL, id))objc_msgSend)(mut, sel_registerName("addObject:"), obj);
+	id copy = ((id (*)(id, SEL))objc_msgSend)(mut, sel_registerName("copy"));
+	((void (*)(id, SEL))objc_msgSend)(mut, sel_registerName("release"));
+	return copy;    /* +1 retained NSArray */
+}
+
+static void
+populate_supported_fallback(id self, SEL sel)
+{
+	original_populate_fallback(self, sel);
+	if (ivar_sup_fallback == NULL) {
+		return;
+	}
+	SEL sel_const = sel_registerName("constituentDevices");
+	if (!class_respondsToSelector(object_getClass(self), sel_const)) {
+		return;
+	}
+	id constituents = ((id (*)(id, SEL))objc_msgSend)(self, sel_const);
+	if (constituents == nil) {
+		return;
+	}
+	long n = ((long (*)(id, SEL))objc_msgSend)(constituents, sel_registerName("count"));
+	id ultra = nil;
+
+	for (long i = 0; i < n; i++) {
+		id dev = ((id (*)(id, SEL, long))objc_msgSend)(constituents, sel_registerName("objectAtIndex:"), i);
+		CFTypeRef dtype = dev != nil ? ((CFTypeRef (*)(id, SEL))objc_msgSend)(dev, sel_registerName("deviceType")) : NULL;
+
+		if (dtype != NULL && CFGetTypeID(dtype) == CFStringGetTypeID() &&
+		    CFEqual((CFStringRef)dtype, CFSTR("AVCaptureDeviceTypeBuiltInUltraWideCamera"))) {
+			ultra = dev;
+			break;
 		}
 	}
-	return orig;
-}
-
-static double
-hooked_default_zoom(id self, SEL sel, id graph_cfg, long orientation)
-{
-	double z = original_default_zoom(self, sel, graph_cfg, orientation);
-	long mode = graph_cfg != nil ? ((long (*)(id, SEL))objc_msgSend)(graph_cfg, sel_registerName("mode")) : -1;
-	long dev = graph_cfg != nil ? ((long (*)(id, SEL))objc_msgSend)(graph_cfg, sel_registerName("device")) : -1;
-
-	if (is_back_cam_device(dev) && is_continuous_zoom_mode(mode))
-		return 2.0;
-	return z;
-}
-
-static void
-hook_camera_ui_once(void)
-{
-	Class zu = objc_getClass("CAMZoomControlUtilities");
-	Class cap = objc_getClass("CAMCaptureCapabilities");
-	Class vf = objc_getClass("CAMViewfinderViewController");
-	Class fmt = objc_getClass("AVCaptureDeviceFormat");
-	Class dev = objc_getClass("AVCaptureFigVideoDevice");
-	Method m;
-
-	if (camera_ui_hooked || zu == Nil)
+	if (ultra == nil) {
 		return;
-	camera_ui_hooked = 1;
-	if (fmt != Nil) {
-		m = class_getInstanceMethod(fmt, sel_registerName("videoMaxZoomFactor"));
-		if (m != NULL)
-			original_fmt_max_zoom = (double (*)(id, SEL))method_setImplementation(m, (IMP)hooked_fmt_max_zoom);
 	}
-	if (dev != Nil) {
-		m = class_getInstanceMethod(dev, sel_registerName("maxAvailableVideoZoomFactor"));
-		if (m != NULL)
-			original_dev_max_zoom = (double (*)(id, SEL))method_setImplementation(m, (IMP)hooked_dev_max_zoom);
+	ptrdiff_t sup_off = ivar_getOffset(ivar_sup_fallback);
+	id old_sup = *(id *)((char *)self + sup_off);
+	id new_sup = array_with_object_if_missing(old_sup, ultra);
+
+	if (new_sup != nil) {
+		*(id *)((char *)self + sup_off) = new_sup;
+		if (old_sup != nil) {
+			((void (*)(id, SEL))objc_msgSend)(old_sup, sel_registerName("release"));
+		}
 	}
-	if (cap != Nil) {
-		m = class_getInstanceMethod(cap,
-		    sel_registerName("maximumZoomFactorForMode:device:videoConfiguration:videoStabilizationStrength:shouldResolveDevice:"));
-		if (m != NULL)
-			original_cap_max_zoom = (double (*)(id, SEL, long, long, long, long, bool))
-			    method_setImplementation(m, (IMP)hooked_cap_max_zoom);
+	if (ivar_cur_fallback != NULL) {
+		ptrdiff_t cur_off = ivar_getOffset(ivar_cur_fallback);
+		id old_cur = *(id *)((char *)self + cur_off);
+		id new_cur = array_with_object_if_missing(old_cur, ultra);
+
+		if (new_cur != nil) {
+			*(id *)((char *)self + cur_off) = new_cur;
+			if (old_cur != nil) {
+				((void (*)(id, SEL))objc_msgSend)(old_cur, sel_registerName("release"));
+			}
+		}
 	}
-	if (vf != Nil) {
-		m = class_getInstanceMethod(vf,
-		    sel_registerName("_defaultZoomFactorForGraphConfiguration:captureOrientation:"));
-		if (m != NULL)
-			original_default_zoom = (double (*)(id, SEL, id, long))
-			    method_setImplementation(m, (IMP)hooked_default_zoom);
-	}
-	m = class_getClassMethod(zu,
-	    sel_registerName("shouldApplyContinuousZoomForMode:device:videoConfiguration:videoStabilizationStrength:frontRearSimultaneousVideoEnabled:zoomFactors:displayZoomFactors:"));
-	if (m != NULL)
-		original_apply_continuous_zoom = (bool (*)(id, SEL, long, long, long, long, bool, id *, id *))
-		    method_setImplementation(m, (IMP)hooked_apply_continuous_zoom);
 }
 
 static void
-on_image_added(const struct mach_header *mh, intptr_t slide)
+native_macro_init(void)
 {
-	(void)mh;
-	(void)slide;
-	hook_camera_ui_once();
+	Class caps = objc_getClass("CAMCaptureCapabilities");
+	Class fig_dev = objc_getClass("AVCaptureFigVideoDevice");
+	bool ok_caps = false, ok_fb = false, ok_oc = false;
+
+	/*
+	 * Seed Apple's default Auto-Macro mode ON (1) on fresh launch unless the user enabled
+	 * Settings -> Camera -> Preserve Settings -> Macro Control. Without this, missing
+	 * CAMUserPreferenceAutoMacroMode defaults to 0 (OFF) on D431 and sends flower=OFF at startup.
+	 */
+	{
+		CFTypeRef preserve = CFPreferencesCopyAppValue(CFSTR("CAMUserPreferencePreserveSuperWideAutoMacro"),
+		    kCFPreferencesCurrentApplication);
+		bool keep = (preserve != NULL && CFGetTypeID(preserve) == CFBooleanGetTypeID() &&
+		    CFBooleanGetValue((CFBooleanRef)preserve));
+
+		if (preserve != NULL) {
+			CFRelease(preserve);
+		}
+		if (!keep) {
+			int one = 1;
+			CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &one);
+
+			if (num != NULL) {
+				CFPreferencesSetAppValue(CFSTR("CAMUserPreferenceAutoMacroMode"), num,
+				    kCFPreferencesCurrentApplication);
+				CFRelease(num);
+			}
+		}
+	}
+
+	if (caps != Nil) {
+		Method m1 = class_getInstanceMethod(caps, sel_registerName("isSuperWideAutoMacroSupported"));
+		Method m2 = class_getInstanceMethod(caps, sel_registerName("macroControlEnabledByDefault"));
+		Method m3 = class_getInstanceMethod(caps, sel_registerName("shouldPerformSuperWideAutoMacroMigration"));
+		/*
+		 * Match cameracaptured's single-IFE Spatial Over-Capture disablement inside Camera.app:
+		 * D431's spatialOverCaptureSupportForMode:device: returns 3 in Photo mode and 0 in Video mode.
+		 * Leaving it enabled in Camera.app caused Photo mode's AVSpatialOverCaptureVideoPreviewLayer
+		 * to scale the 4:3 preview into full-screen 19.5:9 (~1.62x crop on both 0.5x and 1x) while
+		 * Video mode framed at true 1.00x. Disabling Spatial Over-Capture here aligns Photo 1x == Video 1x.
+		 */
+		Method oc0 = class_getInstanceMethod(caps, sel_registerName("isSpatialOverCaptureSupported"));
+		Method oc1 = class_getInstanceMethod(caps, sel_registerName("isBackSpatialOverCaptureSupported"));
+		Method oc2 = class_getInstanceMethod(caps, sel_registerName("isFrontSpatialOverCaptureSupported"));
+		Method oc3 = class_getInstanceMethod(caps, sel_registerName("spatialOverCaptureSupportForMode:device:"));
+
+		if (m1 != NULL) {
+			method_setImplementation(m1, (IMP)macro_yes);
+			ok_caps = true;
+		}
+		if (m2 != NULL) {
+			method_setImplementation(m2, (IMP)macro_yes);
+		}
+		if (m3 != NULL) {
+			method_setImplementation(m3, (IMP)macro_yes);
+		}
+		if (oc0 != NULL) {
+			method_setImplementation(oc0, (IMP)macro_no);
+			ok_oc = true;
+		}
+		if (oc1 != NULL) {
+			method_setImplementation(oc1, (IMP)macro_no);
+			ok_oc = true;
+		}
+		if (oc2 != NULL) {
+			method_setImplementation(oc2, (IMP)macro_no);
+		}
+		if (oc3 != NULL) {
+			method_setImplementation(oc3, (IMP)overcapture_none);
+			ok_oc = true;
+		}
+	}
+	if (fig_dev != Nil) {
+		Method mf = class_getInstanceMethod(fig_dev, sel_registerName("_populateSupportedFallbackPrimaryConstituentDevices"));
+
+		ivar_sup_fallback = class_getInstanceVariable(fig_dev, "_supportedFallbackPrimaryConstituentDevices");
+		ivar_cur_fallback = class_getInstanceVariable(fig_dev, "_fallbackPrimaryConstituentDevices");
+		if (mf != NULL && ivar_sup_fallback != NULL) {
+			original_populate_fallback = (populate_fb_fn)method_setImplementation(mf, (IMP)populate_supported_fallback);
+			ok_fb = true;
+		}
+	}
+	/*
+	 * -[CAMFullscreenViewfinder _frameForPreviewView] ignores isSpatialOverCaptureSupported and instead
+	 * checks `[self _overCapturePreviewLayer] != nil`: when non-nil it returns full-screen 414x896
+	 * (19.5:9), forcing AVLayerVideoGravityResizeAspectFill to zoom a 4:3 (1242x1656) preview by 1.623x.
+	 * Returning nil from _overCapturePreviewLayer switches CAMFullscreenViewfinder to Apple's native
+	 * non-overcapture viewport layout (414x552 for 4:3 Photo -> exact 1.000x uncropped fit!).
+	 */
+	Class vf = objc_getClass("CAMFullscreenViewfinder");
+	bool ok_vf = false;
+
+	if (vf != Nil) {
+		Method m_oc = class_getInstanceMethod(vf, sel_registerName("_overCapturePreviewLayer"));
+
+		if (m_oc != NULL) {
+			method_setImplementation(m_oc, (IMP)overcapture_nil);
+			ok_vf = true;
+		}
+	}
+	say("darwin: Camera: native Auto-Macro flower UI %s (caps=%d fallback=%d overcapture_off=%d vf_non_oc=%d)\n",
+	    ok_caps && ok_fb ? "enabled" : "partial", ok_caps ? 1 : 0, ok_fb ? 1 : 0, ok_oc ? 1 : 0, ok_vf ? 1 : 0);
 }
 
 __attribute__((constructor))
@@ -432,8 +467,6 @@ camera_app_init(void)
 	original_set_bounds = (void (*)(id, SEL, rect))method_setImplementation(bounds, (IMP)set_bounds);
 	original_set_frame = (void (*)(id, SEL, rect))method_setImplementation(frame, (IMP)set_frame);
 	hook_layout();
-	hook_camera_ui_once();
-	if (!camera_ui_hooked)
-		_dyld_register_func_for_add_image(on_image_added);
+	native_macro_init();
 	say("darwin: Camera: a sublayer of the preview layer without a size takes the preview's\n");
 }

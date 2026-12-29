@@ -4061,7 +4061,9 @@ static uint32_t darwin_started_mode;
 static bool
 darwin_session(void)
 {
+	static unsigned stall_restarts;
 	int writing = 0, next = 0;      /* (place 0's address is the write master's from ife_config(): taken at the first SOF) */
+	bool timed_out = false;
 	uint64_t last_frame;
 
 	if (!darwin_start()) {
@@ -4094,7 +4096,18 @@ darwin_session(void)
 			if (now - last_frame > MAX(FRAME_TIMEOUT_MS,
 			    2 * (uint64_t)darwin_longest_lines * darwin_line_ns / 1000000)) {
 				show_paths("no frame");
-				give_up("no frame in its time");
+				/*
+				 * A transient C-PHY CRC burst or RDI0 FIFO overflow under heavy thermal/DDR load
+				 * can stall WM0_DONE even with zero SMMU faults. Cleanly restart the sensor/IFE
+				 * session up to 3 consecutive times before permanently faulting /dev/darwin-camera.
+				 */
+				if ((rd(smmu_context + SMMU_CB_FSR) & SMMU_FSR_ALL) == 0 && stall_restarts < 3) {
+					stall_restarts++;
+					timed_out = true;
+					say("camera: no frame in its time (CSID/IFE stall): restarting session (%u/3)\n", stall_restarts);
+				} else {
+					give_up("no frame in its time");
+				}
 				break;
 			}
 			if (now - darwin_last_read > IDLE_MS) {
@@ -4111,6 +4124,9 @@ darwin_session(void)
 
 			last_frame = now;
 			darwin_frames_done++;
+			if (darwin_frames_done == 30) {
+				stall_restarts = 0;
+			}
 			{
 				static uint64_t first_at, from_frame;
 				uint64_t t = mach_absolute_time();
@@ -4188,7 +4204,7 @@ darwin_session(void)
 			}
 		}
 	}
-	darwin_stop(broken ? "a fault" : darwin_stopping ? "the run is ending" : !darwin_open ? "closed" : darwin_switch_to != 0 ? "another sensor asked for" : "nobody reads");
+	darwin_stop(broken ? "a fault" : timed_out ? "CSID/IFE stall, restarting" : darwin_stopping ? "the run is ending" : !darwin_open ? "closed" : darwin_switch_to != 0 ? "another sensor asked for" : "nobody reads");
 	return true;
 }
 
@@ -4591,23 +4607,39 @@ camdev_make(void)
 }
 
 /*
- * A mode the sessions take: at most 13 megapixels and 30 frames a second (31 with what a table rounds). The
- * ring is three of its frames, wired; a mode past that, asked for by any process that opens the node, would
- * take hundreds of megabytes of the phone's memory.
+ * Maximum pixel count accepted by /dev/darwin-camera sessions:
+ *   - Default 14 MP (14,000,000): unlocks full-sensor standard-Bayer ultra-wide modes (e.g. OV13B10
+ *     4208x3120 = 13.13 MP) while keeping 20 MP 2x2 Tetracell front sensors (e.g. S5K3T2 5184x3880,
+ *     which emits un-remosaiced quad-Bayer) safely on their hardware 2x2-binned standard-Bayer mode
+ *     (2592x1940).
+ *   - S5KHMX (108 MP 2x2 Tetracell wide): allow up to 28 MP so automatic mode selection picks its
+ *     hardware 2x2-binned standard-Bayer mode 1 (6016x4512 @ 30 fps, 27.14 MP) instead of 4x4-binned
+ *     3008x2256 (6.78 MP), while still rejecting un-remosaiced 108 MP mode 0 (12032x9024).
+ * The ring is three wired non-contiguous frames mapped via SMMU (~102 MB at 27 MP).
  */
-#define DARWIN_MOST_PIXELS      13000000ull
-#define DARWIN_MOST_FPS_MILLI   31000u
+#define DARWIN_MOST_PIXELS          14000000ull
+#define DARWIN_MOST_PIXELS_S5KHMX   28000000ull
+#define DARWIN_MOST_FPS_MILLI       31000u
+
+static uint64_t
+darwin_most_pixels(void)
+{
+	if (hw != NULL && hw->chip != NULL && strcmp(hw->chip, "S5KHMX") == 0) {
+		return DARWIN_MOST_PIXELS_S5KHMX;
+	}
+	return DARWIN_MOST_PIXELS;
+}
 
 static bool
 darwin_mode_fits(const struct ctab_mode *o)
 {
-	return (uint64_t)o->width * o->height <= DARWIN_MOST_PIXELS && o->fps_milli <= DARWIN_MOST_FPS_MILLI;
+	return (uint64_t)o->width * o->height <= darwin_most_pixels() && o->fps_milli <= DARWIN_MOST_FPS_MILLI;
 }
 
 /*
  * The sensor (and its mode) the sessions take: its tables, the mode asked for or else the one with
- * the most pixels of those at 4:3 that darwin_mode_fits() (the wide one's 4000x3000, the front one's
- * 2304x1728, the ultra-wide's 3264x2448, the macro's 1600x1200), the colour bars' source (cam_pattern),
+ * the most pixels of those at 4:3 that darwin_mode_fits() (e.g. S5KHMX 6016x4512, OV13B10 4208x3120,
+ * S5K3T2 2592x1940, S5K5E9YX04 2592x1944), the colour bars' source (cam_pattern),
  * the first exposure. False if the sensor cannot be used, or the mode asked for is past those limits.
  */
 static bool
@@ -4638,7 +4670,7 @@ darwin_select(unsigned index, uint32_t mode_n)
 	if (!darwin_mode_fits(&ctab_modes[mode_n])) {
 		say("camera: mode %u (%ux%u, %u.%03u frames/s) is more than the sessions take (%llu pixels, %u.%03u frames/s at most)\n", mode_n,
 		    ctab_modes[mode_n].width, ctab_modes[mode_n].height, ctab_modes[mode_n].fps_milli / 1000, ctab_modes[mode_n].fps_milli % 1000,
-		    DARWIN_MOST_PIXELS, DARWIN_MOST_FPS_MILLI / 1000, DARWIN_MOST_FPS_MILLI % 1000);
+		    darwin_most_pixels(), DARWIN_MOST_FPS_MILLI / 1000, DARWIN_MOST_FPS_MILLI % 1000);
 		return false;
 	}
 	darwin_mode_n = mode_n;

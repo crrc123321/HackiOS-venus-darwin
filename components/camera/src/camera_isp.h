@@ -72,6 +72,7 @@ struct isp {
 	float           wb[3];          /* the white balance's gains, green 1 */
 	bool            wb_ready;       /* true once first non-dark AWB sample has snapped wb[] */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
+	float           exposure_bias;  /* EV compensation in stops (ExposureBias, clamped to [-3, +3]) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
 	float           ccm[3][3];      /* the colour matrix, camera RGB (white balanced) to linear sRGB; rows sum to 1 */
@@ -128,6 +129,18 @@ void isp_render_still_nv12(const struct isp *isp, const struct darwin_camera_fra
     bool video_range);
 void isp_render_full_nv12(const struct isp *isp, const struct darwin_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);
+/*
+ * Gain-adaptive 2D edge-preserving noise reduction on NV12 Y (luma) and UV (interleaved Cb/Cr) planes.
+ * Constant-weight clamped-bilateral kernels (shift-only, zero integer division) can be run either per
+ * row-slice in parallel across dispatch_apply_f workers (_pass functions) or in one convenience call
+ * (isp_denoise_nv12_y / isp_denoise_nv12_uv).
+ */
+void isp_denoise_nv12_y_pass(const uint8_t *src, size_t src_stride, uint8_t *dst, size_t dst_stride, uint32_t width,
+    uint32_t height, uint32_t y0, uint32_t y1, int thr, bool vertical, bool tap5);
+void isp_denoise_nv12_uv_pass(const uint8_t *src, size_t src_stride, uint8_t *dst, size_t dst_stride, uint32_t uv_w,
+    uint32_t uv_h, uint32_t y0, uint32_t y1, int jthr, bool vertical, bool tap7);
+void isp_denoise_nv12_y(uint8_t *y, size_t y_stride, uint32_t width, uint32_t height, float gain_x, bool strong);
+void isp_denoise_nv12_uv(uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, float gain_x);
 /*
  * Lens shading measured from a frame of a flat field (a white sheet held over the lens, evenly lit):
  * each colour's level at each grid point (a block's mean) over the brightest of its own; false if

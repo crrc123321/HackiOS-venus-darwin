@@ -338,6 +338,139 @@ scenario_no_memory(void)
 	free(fr.raw);
 }
 
+/* OIS-friendly AE curve: 30 fps up to 4x gain, 50 ms knee before raising gain >4x, 2.0x digital cap. */
+static void
+scenario_ae_ois_curve(void)
+{
+	struct darwin_camera_frame f = {
+		.format = 1, .width = 6016, .height = 4512, .stride = 7520,
+		.exposure_lines = 4500, .frame_lines_min = 4508, .margin = 8,
+		.gain = 4 * 32, .gain_unity = 32, .gain_max = 16 * 32,
+	};
+	struct isp_stats st = { .mean = { 40, 40, 40 }, .bright = 80 };
+	struct darwin_camera_command c;
+
+	isp_init(&isp);
+	/* Regime 3: moderately dim (~1.3x more exposure needed) extends lines toward 50 ms while holding ~4x gain. */
+	st.mean[1] = 100;
+	st.bright = 180;
+	CHECK(isp_ae(&isp, &f, &st, &c), "AE adjusts in dim indoor light");
+	CHECK(c.a > 4500 && c.a <= 6750, "exposure extends towards 50 ms knee: %u", c.a);
+	CHECK(c.b <= 5 * 32 && c.b <= f.gain_max, "gain stays near 4x knee while extending exposure: %u", c.b);
+	CHECK(c.c == c.a + f.margin, "frame_lines tracks extended exposure: %u", c.c);
+
+	/* Regime 4: darker indoor holds 50 ms (6750 lines) and raises gain (~6.5x instead of 9.8x at 33 ms). */
+	isp_init(&isp);
+	st.mean[1] = 40;
+	st.bright = 80;
+	CHECK(isp_ae(&isp, &f, &st, &c), "AE adjusts in darker indoor light");
+	CHECK(c.a == 6750 && c.b > 4 * 32 && c.b <= 8 * 32, "holds 50 ms knee with lower ISO: lines=%u gain=%u", c.a, c.b);
+
+	/* In extreme dark, digital gain is capped at 2.0x and analog gain never exceeds gain_max. */
+	isp_init(&isp);
+	f.exposure_lines = 9000;
+	f.gain = f.gain_max;
+	st.mean[1] = 2;
+	st.bright = 5;
+	CHECK(isp_ae(&isp, &f, &st, &c), "AE adjusts in extreme dark");
+	CHECK(c.b == f.gain_max, "analog gain clamped to gain_max: %u", c.b);
+	CHECK(isp.digital > 1.0f && isp.digital <= 2.0f, "digital gain capped at 2.0x: %.2f", isp.digital);
+}
+
+/* 2D bilateral chroma NR: no-op below 2x, reduces flat chroma noise at >=2x, preserves hard edge, OOM-safe. */
+static void
+scenario_chroma_denoise(void)
+{
+	const uint32_t w = 64, h = 48;
+	const uint32_t uw = w / 2, uh = h / 2;
+	const size_t stride = (size_t)uw * 2 + 8;
+	uint8_t *uv = malloc(stride * uh);
+	uint8_t *orig = malloc(stride * uh);
+
+	for (uint32_t y = 0; y < uh; y++) {
+		for (uint32_t x = 0; x < uw; x++) {
+			int noise = ((int)((x * 37 + y * 53) % 17) - 8);
+			uint8_t base_cb = x < uw / 2 ? 128 : 210;
+			uint8_t base_cr = x < uw / 2 ? 128 : 60;
+
+			uv[y * stride + 2 * x] = (uint8_t)(base_cb + noise);
+			uv[y * stride + 2 * x + 1] = (uint8_t)(base_cr - noise);
+		}
+	}
+	memcpy(orig, uv, stride * uh);
+
+	/* Below 2x gain: exact no-op, zero allocations. */
+	allocations = 0;
+	isp_denoise_nv12_uv(uv, stride, w, h, 1.5f);
+	CHECK(memcmp(uv, orig, stride * uh) == 0 && allocations == 0, "below 2x is an exact no-op");
+
+	/* OOM fallback: graceful no-op, zero leak. */
+	allocations = 0;
+	refuse = 1;
+	isp_denoise_nv12_uv(uv, stride, w, h, 8.0f);
+	refuse = 0;
+	CHECK(memcmp(uv, orig, stride * uh) == 0 && outstanding == 0, "OOM leaves UV untouched and leaks nothing");
+
+	/* At 8x gain: flat region variance drops sharply while hard color boundary stays sharp. */
+	isp_denoise_nv12_uv(uv, stride, w, h, 8.0f);
+	int sum_err_before = 0, sum_err_after = 0;
+	for (uint32_t y = 4; y < uh - 4; y++) {
+		for (uint32_t x = 4; x < uw / 2 - 4; x++) {
+			sum_err_before += abs((int)orig[y * stride + 2 * x] - 128);
+			sum_err_after += abs((int)uv[y * stride + 2 * x] - 128);
+		}
+	}
+	CHECK(sum_err_after * 3 < sum_err_before, "flat chroma noise reduced >3x: %d -> %d", sum_err_before, sum_err_after);
+	int left_cb = uv[(uh / 2) * stride + 2 * (uw / 2 - 1)];
+	int right_cb = uv[(uh / 2) * stride + 2 * (uw / 2)];
+	CHECK(right_cb - left_cb > 60, "sharp chroma edge preserved: left=%d right=%d", left_cb, right_cb);
+	CHECK(outstanding == 0, "zero leaks after chroma NR: %ld", outstanding);
+	free(orig);
+	free(uv);
+
+	/* Also verify 2D bilateral luma NR (both 3-tap preview and 5-tap still modes) + edge preservation. */
+	uint8_t *yp = malloc(w * h);
+	uint8_t *yorig = malloc(w * h);
+	for (uint32_t y = 0; y < h; y++) {
+		for (uint32_t x = 0; x < w; x++) {
+			int noise = ((int)((x * 29 + y * 43) % 15) - 7);
+			uint8_t base = x < w / 2 ? 90 : 180;
+			yp[y * w + x] = (uint8_t)(base + noise);
+		}
+	}
+	memcpy(yorig, yp, w * h);
+	isp_denoise_nv12_y(yp, w, w, h, 6.0f, true);
+	int ye_before = 0, ye_after = 0;
+	for (uint32_t y = 4; y < h - 4; y++) {
+		for (uint32_t x = 4; x < w / 2 - 4; x++) {
+			ye_before += abs((int)yorig[y * w + x] - 90);
+			ye_after += abs((int)yp[y * w + x] - 90);
+		}
+	}
+	CHECK(ye_after * 2 < ye_before, "flat luma noise reduced >2x: %d -> %d", ye_before, ye_after);
+	CHECK((int)yp[(h / 2) * w + (w / 2)] - (int)yp[(h / 2) * w + (w / 2 - 1)] > 70, "sharp luma edge preserved");
+	CHECK(outstanding == 0, "zero leaks after luma NR: %ld", outstanding);
+	free(yorig);
+	free(yp);
+}
+
+/* Preview 2x2 Bayer-cell averaging path (>=1.5x downscale): odd sizes, zero leaks. */
+static void
+scenario_preview_avg2x2(void)
+{
+	struct frame fr;
+	struct picture p;
+
+	isp_init(&isp);
+	frame_make(&fr, 192, 144, 240);
+	picture_make(&p, 49, 37);
+	isp_render_nv12(&isp, &fr.f, fr.raw, p.y, p.y_stride, p.uv, p.uv_stride, p.width, p.height, 0, p.height, false);
+	CHECK(!picture_untouched(&p), "2x2 averaged preview rendered");
+	CHECK(outstanding == 0, "zero leaks after preview avg2x2: %ld", outstanding);
+	picture_free(&p);
+	free(fr.raw);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -346,6 +479,9 @@ main(int argc, char **argv)
 		{ "odd_frames", scenario_odd_frames },
 		{ "still_in_pieces", scenario_still_in_pieces },
 		{ "no_memory", scenario_no_memory },
+		{ "ae_ois_curve", scenario_ae_ois_curve },
+		{ "chroma_denoise", scenario_chroma_denoise },
+		{ "preview_avg2x2", scenario_preview_avg2x2 },
 	};
 
 	if (argc < 2) {
